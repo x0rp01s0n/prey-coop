@@ -2324,6 +2324,9 @@ CoopEnemyControlPolicy::Context ModMain::BuildLocalEnemyControlPolicyContext(
     const IEntity& entity) const
 {
     CoopEnemyControlPolicy::Context context;
+    if (IsNativeOperatorDispensing(entity.GetId()))
+        return context;
+
     switch (m_networkMode)
     {
     case CoopNetworkMode::Host:
@@ -5012,6 +5015,19 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     const EnemyRosterRecord* rosterRecord = nullptr;
     if (const auto rosterIt = m_enemyRosterByNetId.find(enemyNetId); rosterIt != m_enemyRosterByNetId.end())
         rosterRecord = &rosterIt->second;
+    const uint64_t stableEnemyId = rosterRecord && rosterRecord->stableEnemyId != 0 ? rosterRecord->stableEnemyId : sourceGuid;
+    // Let the dispenser finish native movement before binding or creating a network body.
+    if (stableEnemyId != 0)
+    {
+        for (const auto& entry : m_nativeDispensingOperators)
+        {
+            const EntityId operatorId = entry.first;
+            const auto stable = m_enemyStableSpawnIdsByEntity.find(operatorId);
+            if (stable != m_enemyStableSpawnIdsByEntity.end() && stable->second == stableEnemyId &&
+                IsNativeOperatorDispensing(operatorId))
+                return nullptr;
+        }
+    }
     const bool storyCritical = rosterRecord &&
         (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagStoryCritical) != 0;
 
@@ -5167,7 +5183,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     auto bindEntity = [&](IEntity& entity, const char* reason) -> IEntity*
     {
         const EntityId entityId = entity.GetId();
-        if (entityId == INVALID_ENTITYID)
+        if (entityId == INVALID_ENTITYID || IsNativeOperatorDispensing(entityId))
             return nullptr;
 
         for (auto& entry : m_enemyAuthorities)
