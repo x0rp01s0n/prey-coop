@@ -8444,6 +8444,9 @@ static auto s_hookCEntitySystemDeleteEntity = CEntitySystem::FDeleteEntity.MakeH
 static PreyFunction<void*(void* const, uint64_t)> s_funcArkNpcAbilityManagerFindOwnerState(0x12D8BD0);
 static PreyFunction<void(void* const, uint64_t, void* const)> s_funcArkNpcAbilityManagerRemoveAbility(0x12DA820);
 static auto s_hookArkNpcAbilityManagerRemoveAbility = s_funcArkNpcAbilityManagerRemoveAbility.MakeHook();
+static PreyFunction<void*(void* const, ArkNpc*)> s_funcArkNpcAbilityManagerFindRegisteredNpc(0x12E2B60);
+static PreyFunction<void(void* const, ArkNpc*)> s_funcArkNpcAbilityManagerUnregisterNpc(0x12E28E0);
+static auto s_hookArkNpcAbilityManagerUnregisterNpc = s_funcArkNpcAbilityManagerUnregisterNpc.MakeHook();
 static PreyFunction<void(void* const, void* const)> s_funcArkNpcBodyStateStoreAction(0x1213670);
 static auto s_hookArkNpcBodyStateStoreAction = s_funcArkNpcBodyStateStoreAction.MakeHook();
 static PreyFunction<void*(void* const, void* const, int, int, void* const, int, int, int)> s_funcArkNpcAnimActionBaseConstruct(0x11E2E30);
@@ -15610,6 +15613,19 @@ static void ArkNpcAbilityManager_RemoveAbility_TransitionGuard_Hook(
     }
 
     s_hookArkNpcAbilityManagerRemoveAbility.InvokeOrig(manager, ownerKey, ability);
+}
+
+static void ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook(void* manager, ArkNpc* npc)
+{
+    // Native unregister treats the second registry's end marker as an owner when both lookups miss.
+    if (gMod && gMod->ShouldGuardArkNpcAbilityOwnerRemoval() &&
+        !s_funcArkNpcAbilityManagerFindRegisteredNpc(manager, npc))
+    {
+        LogCoop("skipped native NPC ability-owner unregister: NPC not registered");
+        return;
+    }
+
+    s_hookArkNpcAbilityManagerUnregisterNpc.InvokeOrig(manager, npc);
 }
 
 static void CEntitySystem_DeleteEntity_LifecycleTrace_Hook(CEntitySystem* entitySystem, CEntity* entity)
@@ -32694,6 +32710,8 @@ void ModMain::InitHooks()
     {
         s_hookArkNpcAbilityManagerRemoveAbility.SetHookFunc(
             &ArkNpcAbilityManager_RemoveAbility_TransitionGuard_Hook);
+        s_hookArkNpcAbilityManagerUnregisterNpc.SetHookFunc(
+            &ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook);
     }
     if (!EnvFlagEnabled("COOP_DISABLE_NPC_MANNEQUIN_TRACE"))
     {
