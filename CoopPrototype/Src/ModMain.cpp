@@ -3980,15 +3980,6 @@ std::filesystem::path BuildCoopProcessTempRoot()
     return error ? std::filesystem::path() : root;
 }
 
-std::filesystem::path BuildCoopClientSessionTempDirectory()
-{
-    const std::filesystem::path root = BuildCoopClientSessionSavesRoot();
-    if (root.empty())
-        return {};
-
-    return root / "temp";
-}
-
 std::filesystem::path BuildPreyCampaignTempDirectory(int campaignSlot)
 {
     const std::filesystem::path saveRoot = GetPreySaveGamesRoot();
@@ -4001,7 +3992,7 @@ std::filesystem::path BuildPreyCampaignTempDirectory(int campaignSlot)
     return saveRoot / campaignName / "temp";
 }
 
-std::filesystem::path BuildCoopReceivedSaveSlotDirectory(uint32_t transferId)
+std::filesystem::path BuildCoopReceivedSaveTransferDirectory(uint32_t transferId)
 {
     const std::filesystem::path root = BuildCoopClientSessionSavesRoot();
     if (root.empty())
@@ -4014,9 +4005,10 @@ std::filesystem::path BuildCoopReceivedSaveSlotDirectory(uint32_t transferId)
 
 std::string BuildCoopReceivedSavePath(uint32_t transferId)
 {
-    const std::filesystem::path slotPath = BuildCoopReceivedSaveSlotDirectory(transferId);
-    if (!slotPath.empty())
+    const std::filesystem::path transferDirectory = BuildCoopReceivedSaveTransferDirectory(transferId);
+    if (!transferDirectory.empty())
     {
+        const std::filesystem::path slotPath = transferDirectory / "slot";
         std::error_code error;
         std::filesystem::create_directories(slotPath, error);
         if (!error)
@@ -4125,6 +4117,20 @@ std::string SanitizePathComponent(std::string value)
         value.pop_back();
 
     return value.empty() ? std::string("Player") : value;
+}
+
+std::filesystem::path BuildCoopClientLevelStateDirectory(
+    uint64_t hostToken, const std::string& saveKey, uint64_t timelineId)
+{
+    if (hostToken == 0 || saveKey.empty() || saveKey == "unknown_save" || timelineId == 0)
+        return {};
+
+    const std::filesystem::path root = BuildCoopClientSessionSavesRoot();
+    if (root.empty())
+        return {};
+
+    return root / "LevelState" / ("host_" + Hex64(hostToken)) /
+        SanitizePathComponent(saveKey) / Hex64(timelineId);
 }
 
 uint32_t GetEnvUIntClamped(const char* name, uint32_t defaultValue, uint32_t minValue, uint32_t maxValue)
@@ -6060,16 +6066,22 @@ bool ExtractCoopSavePackageToSlot(const std::string& packagePath, uint32_t trans
         return false;
     }
 
-    const std::filesystem::path slotDir = BuildCoopReceivedSaveSlotDirectory(transferId);
-    if (slotDir.empty())
+    const std::filesystem::path transferDirectory = BuildCoopReceivedSaveTransferDirectory(transferId);
+    if (transferDirectory.empty())
     {
         outSummary = "received save slot unavailable";
         return false;
     }
 
+    // Native LoadGame uses a temp directory beside the slot. Reset both on a new transfer.
+    const std::filesystem::path slotDir = transferDirectory / "slot";
     std::error_code error;
-    std::filesystem::remove_all(slotDir, error);
-    error.clear();
+    std::filesystem::remove_all(transferDirectory, error);
+    if (error)
+    {
+        outSummary = "received save transfer reset failed";
+        return false;
+    }
     std::filesystem::create_directories(slotDir, error);
     if (error)
     {
@@ -7999,9 +8011,8 @@ static auto s_hookArkStationWorldUIOnPasswordSuccess = ArkStationWorldUI::FOnPas
 static auto s_hookArkStationWorldUIOnHackingFinished = ArkStationWorldUI::FOnHackingFinished.MakeHook();
 static auto s_hookArkOperatorDispenserSetLocked = ArkOperatorDispenser::FSetLocked.MakeHook();
 static auto s_hookArkOperatorDispenserSetState = ArkOperatorDispenser::FSetState.MakeHook();
-static auto s_hookArkOperatorDispenserTriggerSpawn = ArkOperatorDispenser::FTriggerSpawn.MakeHook();
-static auto s_hookArkOperatorDispenserUpdate = ArkOperatorDispenser::FUpdate.MakeHook();
 static auto s_hookArkOperatorDispenserAssignOperator = ArkOperatorDispenser::FAssignOperator.MakeHook();
+static auto s_hookArkOperatorDispenserMovementDesireCallback = ArkOperatorDispenser::FMovementDesireCallback.MakeHook();
 static auto s_hookArkOperatorDispenserPostSerialize = ArkOperatorDispenser::FPostSerialize.MakeHook();
 static auto s_hookArkKeypadSetLocked = ArkKeypad::FSetLocked.MakeHook();
 static auto s_hookArkKeypadSetState = ArkKeypad::FSetState.MakeHook();
@@ -12240,6 +12251,21 @@ static bool TryReadArkOperatorDispenserState(
         return false;
 
     return TryGuardedCall(label, [dispenser]() { return dispenser->m_state; }, state, reason);
+}
+
+static bool IsLocalOperatorDispenserState(EArkDispenserState state)
+{
+    return state == EArkDispenserState::Processing || state == EArkDispenserState::Error;
+}
+
+static bool ShouldSyncOperatorDispenserState(EArkDispenserState before, EArkDispenserState after)
+{
+    if (IsLocalOperatorDispenserState(after))
+        return false;
+
+    // Completing a dispense returns to the local lock state. Explicit locks use SetLocked.
+    return !IsLocalOperatorDispenserState(before) ||
+        (after != EArkDispenserState::Locked && after != EArkDispenserState::Unlocked);
 }
 
 static ArkOperatorDispenser* FindNearestArkOperatorDispenserForCoop(EntityId* outEntityId, uint64_t* outGuid, float* outDistance, std::string* outDetail)
@@ -21624,8 +21650,25 @@ static void ArkOperatorDispenser_SetLocked_Hook(ArkOperatorDispenser* dispenser,
             "ArkOperatorDispenser::SetLocked");
 }
 
+static thread_local ArkOperatorDispenser* s_applyingRemoteDispenserLock = nullptr;
+
 static void ArkOperatorDispenser_SetState_Hook(ArkOperatorDispenser* dispenser, EArkDispenserState state, bool force)
 {
+    // Let SetLocked notify the flowgraph and change the lock. Vanilla selects the
+    // idle state after egress; changing it now would cancel the movement callbacks.
+    if (dispenser && dispenser == s_applyingRemoteDispenserLock &&
+        dispenser->m_state == EArkDispenserState::Processing &&
+        (state == EArkDispenserState::Locked || state == EArkDispenserState::Unlocked))
+    {
+        return;
+    }
+
+    if (IsLocalOperatorDispenserState(state))
+    {
+        s_hookArkOperatorDispenserSetState.InvokeOrig(dispenser, state, force);
+        return;
+    }
+
     EArkDispenserState before = EArkDispenserState::Invalid;
     EArkDispenserState after = state;
     std::string reason;
@@ -21634,52 +21677,13 @@ static void ArkOperatorDispenser_SetState_Hook(ArkOperatorDispenser* dispenser, 
     s_hookArkOperatorDispenserSetState.InvokeOrig(dispenser, state, force);
 
     const bool afterOk = TryReadArkOperatorDispenserState(dispenser, after, "area object operator dispenser state after", &reason);
-    if (gMod && dispenser)
+    if (gMod && afterOk && ShouldSyncOperatorDispenserState(before, after))
         gMod->OnLocalAreaObjectOperatorDispenserStateChanged(
             dispenser,
             CoopProtocol::kAreaObjectEventOperatorDispenserState,
             static_cast<uint16_t>(after),
-            (beforeOk && afterOk && before != after) || (!beforeOk && afterOk),
+            !beforeOk || before != after,
             "ArkOperatorDispenser::SetState");
-}
-
-static bool ArkOperatorDispenser_TriggerSpawn_Hook(ArkOperatorDispenser* dispenser)
-{
-    EArkDispenserState before = EArkDispenserState::Invalid;
-    EArkDispenserState after = EArkDispenserState::Invalid;
-    std::string reason;
-    const bool beforeOk = TryReadArkOperatorDispenserState(dispenser, before, "area object operator dispenser trigger state before", &reason);
-
-    const bool result = s_hookArkOperatorDispenserTriggerSpawn.InvokeOrig(dispenser);
-
-    const bool afterOk = TryReadArkOperatorDispenserState(dispenser, after, "area object operator dispenser trigger state after", &reason);
-    if (gMod && dispenser)
-        gMod->OnLocalAreaObjectOperatorDispenserStateChanged(
-            dispenser,
-            CoopProtocol::kAreaObjectEventOperatorDispenserState,
-            static_cast<uint16_t>(after),
-            result && ((beforeOk && afterOk && before != after) || (!beforeOk && afterOk)),
-            "ArkOperatorDispenser::TriggerSpawn");
-    return result;
-}
-
-static void ArkOperatorDispenser_Update_Hook(ArkOperatorDispenser* dispenser, SEntityUpdateContext& context, int updateSlot)
-{
-    EArkDispenserState before = EArkDispenserState::Invalid;
-    EArkDispenserState after = EArkDispenserState::Invalid;
-    std::string reason;
-    const bool beforeOk = TryReadArkOperatorDispenserState(dispenser, before, "area object operator dispenser update state before", &reason);
-
-    s_hookArkOperatorDispenserUpdate.InvokeOrig(dispenser, context, updateSlot);
-
-    const bool afterOk = TryReadArkOperatorDispenserState(dispenser, after, "area object operator dispenser update state after", &reason);
-    if (gMod && dispenser)
-        gMod->OnLocalAreaObjectOperatorDispenserStateChanged(
-            dispenser,
-            CoopProtocol::kAreaObjectEventOperatorDispenserState,
-            static_cast<uint16_t>(after),
-            (beforeOk && afterOk && before != after) || (!beforeOk && afterOk),
-            "ArkOperatorDispenser::Update");
 }
 
 static int ArkOperatorDispenser_AssignOperator_Hook(ArkOperatorDispenser* dispenser, unsigned operatorId, bool dispensed)
@@ -21692,6 +21696,37 @@ static int ArkOperatorDispenser_AssignOperator_Hook(ArkOperatorDispenser* dispen
             slotIndex,
             "ArkOperatorDispenser::AssignOperator");
     return slotIndex;
+}
+
+static void ArkOperatorDispenser_MovementDesireCallback_Hook(
+    ArkOperatorDispenser* dispenser, EArkNpcMovementDesireCallbackEvent event)
+{
+    const bool fulfilled = event == EArkNpcMovementDesireCallbackEvent::fulfilled;
+    const bool failed = event == EArkNpcMovementDesireCallbackEvent::failed;
+    const int index = dispenser && (fulfilled || failed) ? dispenser->m_spawningIndex : -1;
+    const EntityId operatorId = index >= 0 && static_cast<size_t>(index) < dispenser->m_spawnedOperators.size()
+        ? dispenser->m_spawnedOperators[index].m_operatorId : INVALID_ENTITYID;
+    const bool trace = operatorId != INVALID_ENTITYID && gMod && gMod->ShouldTraceNativeNpcSpawn() &&
+        gEnv && gEnv->pEntitySystem;
+    if (trace)
+        gMod->RecordNativeNpcSpawnTrace("ArkOperatorDispenser::MovementDesireCallback",
+            gEnv->pEntitySystem->GetEntity(operatorId), fulfilled ? "fulfilled" : "failed");
+
+    s_hookArkOperatorDispenserMovementDesireCallback.InvokeOrig(dispenser, event);
+
+    // The first fulfilled waypoint can just align the operator inside the dispenser.
+    if (gMod && fulfilled && operatorId != INVALID_ENTITYID &&
+        static_cast<size_t>(index) < dispenser->m_spawnedOperators.size())
+    {
+        const auto& slot = dispenser->m_spawnedOperators[index];
+        if (slot.m_operatorId == operatorId && slot.m_bExited)
+        {
+            gMod->OnOperatorDispenserExitCompletedForHook(operatorId);
+            if (trace)
+                gMod->RecordNativeNpcSpawnTrace("ArkOperatorDispenser::ExitCompleted",
+                    gEnv->pEntitySystem->GetEntity(operatorId), "slot_exited");
+        }
+    }
 }
 
 static void ArkOperatorDispenser_PostSerialize_Hook(ArkOperatorDispenser* dispenser)
@@ -25930,11 +25965,12 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
         // binding after OnRemove can therefore hand remote locomotion to an
         // unrelated NPC which later receives the same id.
         const auto netIt = m_enemyNetIdsByEntity.find(removedEntityId);
+        m_nativeDispensingOperators.erase(removedEntityId);
+        m_enemyStableSpawnIdsByEntity.erase(removedEntityId);
         if (netIt != m_enemyNetIdsByEntity.end())
         {
             const uint64_t enemyNetId = netIt->second;
             m_enemyNetIdsByEntity.erase(netIt);
-            m_enemyStableSpawnIdsByEntity.erase(removedEntityId);
             ClearRemoteEnemyMovementDesire(enemyNetId, "enemy entity removed");
 
             if (const auto authorityIt = m_enemyAuthorities.find(enemyNetId);
@@ -26363,6 +26399,7 @@ void ModMain::ResetRuntimeWorldRefsForLoad(const char* reason)
     ClearAllRemoteEnemyMovementDesires("reset runtime world refs");
     m_enemyNetIdsByEntity.clear();
     m_enemyStableSpawnIdsByEntity.clear();
+    m_nativeDispensingOperators.clear();
     m_enemyRaisedFromCorpseSourcesByEntity.clear();
     m_enemyEthericDoppelgangerSourcesByEntity.clear();
     m_enemyEthericDoppelgangerGenerationsByEntity.clear();
@@ -30814,7 +30851,24 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
 
     const std::filesystem::path saveFile = CoopFilesystem::FromUtf8(savePath);
     const std::filesystem::path slotDirectory = saveFile.parent_path();
-    const std::filesystem::path tempDirectory = BuildCoopClientSessionTempDirectory();
+    if (m_clientCoopArkTempBridgeNeedsCleanup)
+        CleanupClientCoopLevelStateBridge("before host save import");
+
+    std::filesystem::path tempDirectory = BuildCoopClientLevelStateDirectory(
+        GetSessionHostAccountToken(), m_currentHostSaveStateKey, m_currentHostTimelineId);
+    if (tempDirectory.empty())
+    {
+        // A direct import can arrive before an identity. Use scratch storage, never another save's cache.
+        const std::filesystem::path scratch = BuildCoopProcessTempRoot();
+        if (!scratch.empty())
+        {
+            const std::filesystem::path importDirectory = scratch / "ClientLevelState";
+            std::error_code error;
+            std::filesystem::remove_all(importDirectory, error);
+            if (!error)
+                tempDirectory = importDirectory;
+        }
+    }
     if (slotDirectory.empty() || tempDirectory.empty())
     {
         ++m_clientLevelStateBridgeFailures;
@@ -30832,6 +30886,7 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
 
     m_lastClientLevelStateBridgeEvent =
         "activated coop save slot transfer=" + std::to_string(transferId) +
+        " saveKey=" + (m_currentHostSaveStateKey.empty() ? "-" : m_currentHostSaveStateKey) +
         " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown"));
     LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
     SeedClientCoopLevelStateFromSaveSlot(reason && reason[0] ? reason : "activate");
@@ -32385,9 +32440,8 @@ void ModMain::InitHooks()
         InstallCoopWorkstationViewHooks();
         s_hookArkOperatorDispenserSetLocked.SetHookFunc(&ArkOperatorDispenser_SetLocked_Hook);
         s_hookArkOperatorDispenserSetState.SetHookFunc(&ArkOperatorDispenser_SetState_Hook);
-        s_hookArkOperatorDispenserTriggerSpawn.SetHookFunc(&ArkOperatorDispenser_TriggerSpawn_Hook);
-        s_hookArkOperatorDispenserUpdate.SetHookFunc(&ArkOperatorDispenser_Update_Hook);
         s_hookArkOperatorDispenserAssignOperator.SetHookFunc(&ArkOperatorDispenser_AssignOperator_Hook);
+        s_hookArkOperatorDispenserMovementDesireCallback.SetHookFunc(&ArkOperatorDispenser_MovementDesireCallback_Hook);
         s_hookArkOperatorDispenserPostSerialize.SetHookFunc(&ArkOperatorDispenser_PostSerialize_Hook);
         s_hookArkKeypadSetLocked.SetHookFunc(&ArkKeypad_SetLocked_Hook);
         s_hookArkKeypadSetState.SetHookFunc(&ArkKeypad_SetState_Hook);
@@ -59625,6 +59679,27 @@ void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retain
     {
         m_localInventoryDirtySaveKey = saveKey;
     }
+    if (retainPrevious && m_networkMode == CoopNetworkMode::Client &&
+        !m_activeClientCoopLevelStateDirectory.empty())
+    {
+        const uint64_t hostToken = GetSessionHostAccountToken();
+        const auto previous = BuildCoopClientLevelStateDirectory(
+            hostToken, m_currentHostSaveStateKey, m_currentHostTimelineId);
+        const auto next = BuildCoopClientLevelStateDirectory(hostToken, saveKey, m_currentHostTimelineId);
+        if (!previous.empty() && !next.empty() && previous != next &&
+            CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory) == previous)
+        {
+            // A save in the same live timeline does not start a new world.
+            std::error_code error;
+            std::filesystem::create_directories(next.parent_path(), error);
+            if (!error)
+                std::filesystem::rename(previous, next, error);
+            if (!error)
+                m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(next);
+            else
+                LogCoop("client levelstate bridge kept previous cache after checkpoint: " + error.message());
+        }
+    }
     m_currentHostSaveStateKey = saveKey;
     ReconcileLocalInventoryDirtyForSaveKey(saveKey);
 }
@@ -63702,6 +63777,23 @@ static uint64_t BuildOperatorDispenserStableSpawnId(uint64_t dispenserGuid, uint
     return hash == 0 ? 1 : hash;
 }
 
+bool ModMain::IsNativeOperatorDispensing(EntityId operatorId) const
+{
+    const auto pending = m_nativeDispensingOperators.find(operatorId);
+    if (pending == m_nativeDispensingOperators.end() || !gEnv || !gEnv->pEntitySystem)
+        return false;
+
+    const auto& binding = pending->second;
+    ArkOperatorDispenser* dispenser = GetArkOperatorDispenserExtensionFromEntity(
+        gEnv->pEntitySystem->GetEntity(binding.dispenserId));
+    if (!dispenser || dispenser->m_state != EArkDispenserState::Processing ||
+        binding.slotIndex >= dispenser->m_spawnedOperators.size())
+        return false;
+
+    const auto& slot = dispenser->m_spawnedOperators[binding.slotIndex];
+    return slot.m_operatorId == operatorId && slot.m_bDispensed && !slot.m_bExited;
+}
+
 void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
     ArkOperatorDispenser* dispenser,
     EntityId operatorId,
@@ -63710,6 +63802,18 @@ void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
 {
     if (!dispenser || operatorId == INVALID_ENTITYID || slotIndex < 0 || !gEnv || !gEnv->pEntitySystem)
         return;
+
+    if (static_cast<size_t>(slotIndex) < dispenser->m_spawnedOperators.size())
+    {
+        const auto& slot = dispenser->m_spawnedOperators[slotIndex];
+        if (slot.m_operatorId == operatorId)
+        {
+            if (slot.m_bDispensed && !slot.m_bExited)
+                m_nativeDispensingOperators[operatorId] = {dispenser->GetEntityId(), static_cast<size_t>(slotIndex)};
+            else
+                m_nativeDispensingOperators.erase(operatorId);
+        }
+    }
 
     std::string stableDetail;
     const uint64_t dispenserGuid = GetArkOperatorDispenserStableIdForCoop(dispenser, &stableDetail);
@@ -63752,6 +63856,9 @@ void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
         return;
 
     m_enemyStableSpawnIdsByEntity[operatorId] = stableSpawnId;
+    if (ShouldTraceNativeNpcSpawn())
+        RecordNativeNpcSpawnTrace("ArkOperatorDispenser::RegisterSlot", operatorEntity,
+            m_nativeDispensingOperators.count(operatorId) != 0 ? "native_exit_pending" : "exit_not_pending");
     if (const auto netIt = m_enemyNetIdsByEntity.find(operatorId); netIt != m_enemyNetIdsByEntity.end())
     {
         if (auto authorityIt = m_enemyAuthorities.find(netIt->second); authorityIt != m_enemyAuthorities.end())
@@ -63765,6 +63872,11 @@ void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
         "_arch_" + std::to_string(archetypeId) +
         "_stable_" + std::to_string(stableSpawnId) +
         "_reason_" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+}
+
+void ModMain::OnOperatorDispenserExitCompletedForHook(EntityId operatorId)
+{
+    m_nativeDispensingOperators.erase(operatorId);
 }
 
 uint32_t ModMain::RefreshOperatorDispenserStableSpawnIdsForHook(ArkOperatorDispenser* dispenser, const char* reason)
@@ -65724,6 +65836,12 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
     if (packet.eventKind == CoopProtocol::kAreaObjectEventOperatorDispenserState)
     {
         const uint16_t rawState = packet.value;
+        const EArkDispenserState desired = static_cast<EArkDispenserState>(rawState);
+        if (IsLocalOperatorDispenserState(desired))
+        {
+            detail = "ignored_local_operator_dispenser_state_" + std::to_string(rawState);
+            return true;
+        }
         if (rawState < static_cast<uint16_t>(EArkDispenserState::Locked) ||
             rawState > static_cast<uint16_t>(EArkDispenserState::Overridden))
         {
@@ -65749,7 +65867,6 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
             return false;
         }
 
-        const EArkDispenserState desired = static_cast<EArkDispenserState>(rawState);
         EArkDispenserState before = EArkDispenserState::Invalid;
         EArkDispenserState after = EArkDispenserState::Invalid;
         std::string reason;
@@ -65758,6 +65875,12 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
             before,
             "area object apply operator dispenser state before",
             &reason);
+        if (beforeOk && before == EArkDispenserState::Processing &&
+            (desired == EArkDispenserState::Locked || desired == EArkDispenserState::Unlocked))
+        {
+            detail = "kept_local_operator_dispenser_spawn_guid_" + std::to_string(dispenserGuid);
+            return true;
+        }
         if (beforeOk && before == desired)
         {
             detail =
@@ -65822,10 +65945,13 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
             return true;
         }
 
+        ArkOperatorDispenser* previousRemoteLock = s_applyingRemoteDispenserLock;
+        s_applyingRemoteDispenserLock = dispenser;
         const bool callOk = TryGuardedVoidCall(
             "area object apply operator dispenser SetLocked",
             [dispenser, desired]() { dispenser->SetLocked(desired, true); },
             &reason);
+        s_applyingRemoteDispenserLock = previousRemoteLock;
         TryReadArkOperatorDispenserLocked(dispenser, after, "area object apply operator dispenser read after", &reason);
         detail = callOk && after == desired
             ? ("applied_operator_dispenser_locked_" + std::to_string(desired ? 1 : 0) +
@@ -75714,7 +75840,6 @@ bool ModMain::TryLoadReceivedHostSave()
     m_lastSaveTransferEvent = "loading received host save";
     LogCoop(m_lastSaveTransferEvent + ": " + m_saveTransferReceivePath);
     SaveLocalPlayerSidecar("backup before received host save import");
-    ActivateClientCoopSaveSlot(m_saveTransferReceivePath, m_saveTransferId, "received host save import");
     m_pendingPlayerSidecarApply = false;
     m_clientAwaitingHostPlayerState = true;
     m_joinOverlayStageOverride = "Loading host map";
@@ -75762,6 +75887,8 @@ bool ModMain::TryStartReceivedHostSaveAfterTransfers(const char* reason)
     if (!PrepareReceivedPlayerStateForHostLoad(reason))
         return false;
 
+    // The native player merge may use a different file. Area state comes from the received slot.
+    ActivateClientCoopSaveSlot(m_saveTransferReceivePath, m_saveTransferId, "received host save import");
     if (ShouldUseNativePlayerStatePreloadMerge())
         PrepareReceivedHostSaveForNativePlayerMerge(reason);
     else
@@ -80081,7 +80208,6 @@ void ModMain::HandleSaveTransfer(const CoopProtocol::SaveTransferPacket& packet)
         }
 
         m_saveTransferReceivePath = extractedSavePath;
-        ActivateClientCoopSaveSlot(extractedSavePath, packet.transferId, "save package extract");
         m_saveTransferComplete = true;
         m_pendingHostWorldLoadAfterPlayerState = true;
         m_clientAwaitingHostPlayerState = true;

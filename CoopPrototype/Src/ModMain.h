@@ -1729,6 +1729,7 @@ public:
         uint64_t preferredElevatorGuid = 0);
     void ArmKnownKioskActionRecovery(ArkKiosk* kiosk, int button, const char* reason);
     void RegisterOperatorDispenserAssignedOperatorForHook(ArkOperatorDispenser* dispenser, EntityId operatorId, int slotIndex, const char* reason);
+    void OnOperatorDispenserExitCompletedForHook(EntityId operatorId);
     uint32_t RefreshOperatorDispenserStableSpawnIdsForHook(ArkOperatorDispenser* dispenser, const char* reason);
     uint64_t ResolveOperatorDispenserStableSpawnIdForEnemy(EntityId operatorId, const char* reason);
     void OnLocalAreaObjectKeypadStateChanged(ArkKeypad* keypad, uint16_t eventKind, bool value, bool changed, const char* reason);
@@ -4514,6 +4515,13 @@ private:
     std::unordered_map<EntityId, PendingEnemyDamageSignal> m_pendingEnemyDamageSignals;
     std::unordered_map<EntityId, uint64_t> m_enemyNetIdsByEntity;
     std::unordered_map<EntityId, uint64_t> m_enemyStableSpawnIdsByEntity;
+    struct NativeDispenserSlot
+    {
+        EntityId dispenserId;
+        size_t slotIndex;
+    };
+    std::unordered_map<EntityId, NativeDispenserSlot> m_nativeDispensingOperators;
+    bool IsNativeOperatorDispensing(EntityId operatorId) const;
     std::unordered_map<EntityId, uint64_t> m_enemyRaisedFromCorpseSourcesByEntity;
     std::unordered_map<EntityId, uint64_t> m_enemyEthericDoppelgangerSourcesByEntity;
     std::unordered_map<EntityId, uint32_t> m_enemyEthericDoppelgangerGenerationsByEntity;
