@@ -38,6 +38,7 @@ set(SOURCE_FILES
 	CoopHudPostFx.cpp
 	CoopHazardSync.cpp
 	CoopDialogueSync.cpp
+	CoopDialogueWire.h
 	CoopTimeDilationSync.cpp
 	CoopWorkstationSync.cpp
 	CoopWorkstationSync.h

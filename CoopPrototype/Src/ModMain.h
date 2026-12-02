@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "CoopProtocol.h"
+#include "CoopDialogueWire.h"
 #include "CoopPlayerStateStore.h"
 #include "CoopSharedDropDelivery.h"
 #include "CoopReliableReorderBuffer.h"
@@ -1917,7 +1918,7 @@ private:
     bool SendSharedDropTo(const CoopProtocol::SharedDropPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendSharedStorageTo(const CoopProtocol::SharedStoragePacket& packet, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendHazardEventTo(const CoopProtocol::HazardEventPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix);
-    bool SendDialogueLeaseTo(const CoopProtocol::DialogueLeasePacket& packet, uint32_t address, uint16_t port, const char* failurePrefix);
+    bool SendDialogueLeaseTo(const CoopProtocol::DialogueLease& packet, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendTimeDilationTo(const CoopProtocol::TimeDilationPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendEnemyDamageRequestTo(const CoopProtocol::EnemyDamageRequestPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendEnemyDeathPresentationTo(const CoopProtocol::EnemyDeathPresentationPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix);
@@ -2000,7 +2001,7 @@ private:
     void HandleSharedDrop(const CoopProtocol::SharedDropPacket& packet);
     void HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packet);
     void HandleHazardEvent(const CoopProtocol::HazardEventPacket& packet);
-    void HandleDialogueLease(const CoopProtocol::DialogueLeasePacket& packet);
+    void HandleDialogueLease(const CoopProtocol::DialogueLease& packet);
     void HandleTimeDilation(const CoopProtocol::TimeDilationPacket& packet);
     void HandleEnemyDamageRequest(const CoopProtocol::EnemyDamageRequestPacket& packet);
     void HandleEnemyInteraction(const CoopProtocol::EnemyInteractionPacket& packet);
@@ -2163,12 +2164,12 @@ private:
         const char* reason);
     void TickPendingEnemyDeathCommits(float frameTime);
     bool BuildDialogueLeasePacket(
-        CoopProtocol::DialogueLeasePacket& packet,
+        CoopProtocol::DialogueLease& packet,
         CoopProtocol::DialogueLeaseCommand command,
         uint64_t dialogueId,
         uint64_t targetPeerHash = 0) const;
     bool CaptureDialogueTriggerPacket(
-        CoopProtocol::DialogueLeasePacket& packet,
+        CoopProtocol::DialogueLease& packet,
         ArkSpeakerBase* speaker,
         ArkConversation* conversation,
         uint64_t ruleId,
@@ -2188,11 +2189,11 @@ private:
         int32_t& resolvedPaChannel,
         std::string& detail) const;
     bool RequestDialogueLease(
-        const CoopProtocol::DialogueLeasePacket& request,
+        const CoopProtocol::DialogueLease& request,
         const char* reason);
     bool ReleaseLocalDialogueLease(const char* reason);
     bool ReplayGrantedDialogue(
-        const CoopProtocol::DialogueLeasePacket& packet,
+        const CoopProtocol::DialogueLease& packet,
         std::string& detail);
     ArkSpeakerBase* ResolveDialogueSpeaker(
         uint64_t speakerEntityGuid,
@@ -3464,8 +3465,9 @@ private:
     float m_pendingRemoteDialogueReplaySeconds = 0.0f;
     bool m_dialogueLeasePendingCompletion = false;
     bool m_pendingRemoteDialogueReplayActive = false;
-    CoopProtocol::DialogueLeasePacket m_dialogueLeaseDescriptor = {};
-    CoopProtocol::DialogueLeasePacket m_pendingRemoteDialogueReplay = {};
+    CoopProtocol::DialogueLease m_dialogueLeaseDescriptor = {};
+    CoopProtocol::DialogueLease m_pendingRemoteDialogueReplay = {};
+    CoopDialogueWire::Receiver m_dialogueWireReceiver;
     std::unordered_set<uint64_t> m_appliedDialogueLeaseEventIds;
     std::unordered_set<uint64_t> m_appliedDialogueTriggerIds;
     std::unordered_set<uint64_t> m_remoteDialogueRuntimeIds;

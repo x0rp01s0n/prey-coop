@@ -24471,9 +24471,17 @@ static bool ArkSpeakerBase_PlayResponse_Hook(
             &reason);
     }
 
-    if (gMod->IsReplayingRemoteDialogue() ||
-        gMod->IsRemoteDialogueRuntimeId(
-            runtimeConversationId))
+    const bool remotePlayback = gMod->IsReplayingRemoteDialogue() ||
+        gMod->IsRemoteDialogueRuntimeId(runtimeConversationId);
+    static const bool tracePlayback = EnvFlagEnabled("COOP_TRACE_DIALOGUE_PLAYBACK");
+    if (tracePlayback)
+    {
+        LogCoop("dialogue native playback rule=" + std::to_string(ruleId) +
+            " response=" + std::to_string(responseId) +
+            " runtime=" + std::to_string(runtimeConversationId) +
+            " origin=" + (remotePlayback ? "remote" : "local"));
+    }
+    if (remotePlayback)
     {
         return result;
     }
@@ -69996,12 +70004,18 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::DialogueLease:
     {
-        if (payloadSize != sizeof(CoopProtocol::DialogueLeasePacket) || !IsSessionGameplayReady())
+        if (!IsSessionGameplayReady())
             return;
 
-        CoopProtocol::DialogueLeasePacket packet = {};
-        std::memcpy(&packet, payload, sizeof(packet));
-        HandleDialogueLease(packet);
+        CoopProtocol::DialogueLease packet;
+        if (m_dialogueWireReceiver.Consume(
+                payload,
+                payloadSize,
+                m_activePacketSourceAccountToken,
+                packet))
+        {
+            HandleDialogueLease(packet);
+        }
         return;
     }
     case CoopProtocol::PacketType::TimeDilation:
@@ -71421,6 +71435,7 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
     m_deferredHostPlayerStateUploadRequestSaveKeys.erase(accountToken);
     RemoveChatSender(accountToken);
     m_chatTextRates.erase(accountToken);
+    m_dialogueWireReceiver.RemovePeer(accountToken);
     if (peer.runtimeSessionNonce != 0 || peer.lastSessionHelloSequence != 0)
     {
         // Keep the accepted Hello frontier after removal so delayed retries do not look like first admission.

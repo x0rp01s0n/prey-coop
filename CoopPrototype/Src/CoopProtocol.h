@@ -8,7 +8,7 @@
 namespace CoopProtocol
 {
 constexpr uint32_t kPacketMagic = 0x504F4F43; // "COOP" on little endian
-constexpr uint16_t kProtocolVersion = 261;
+constexpr uint16_t kProtocolVersion = 269;
 constexpr uint32_t kModBuild = 20260725;
 constexpr size_t kUsernameSize = 32;
 constexpr size_t kPasswordSize = 32;
@@ -982,8 +982,6 @@ struct HazardEventPacket
     float scalar = 0.0f;
 };
 constexpr size_t kDialogueConceptBytes = 96;
-constexpr size_t kDialogueQueryStringBytes = 64;
-constexpr size_t kMaxDialogueQueryFacts = 10;
 
 enum DialogueTriggerFlags : uint16_t
 {
@@ -1006,20 +1004,6 @@ constexpr uint16_t kDialogueSpecialSpeakerMask =
     kDialogueSpeakerDiscRifle |
     kDialogueSpeakerTranscribe |
     kDialogueSpeakerPA;
-
-struct DialogueQueryFactWire
-{
-    uint64_t key = 0;
-
-    // Raw ArkResponseValue::num bits. This preserves both integer and double
-    // query values without guessing the criterion's runtime value type.
-    uint64_t numberBits = 0;
-
-    uint16_t stringLength = 0;
-    uint16_t reserved16 = 0;
-    uint32_t reserved32 = 0;
-    char stringValue[kDialogueQueryStringBytes] = {};
-};
 
 struct DialogueLeasePacket
 {
@@ -1063,11 +1047,8 @@ struct DialogueLeasePacket
     int32_t priority = 0;
 
     uint16_t queryFactCount = 0;
-    uint16_t reserved16 = 0;
-    uint32_t reserved32 = 0;
 
     char conceptText[kDialogueConceptBytes] = {};
-    DialogueQueryFactWire queryFacts[kMaxDialogueQueryFacts] = {};
 };
 
 struct TimeDilationPacket
@@ -1658,8 +1639,6 @@ static_assert(sizeof(CorpsePhantomRequestPacket) <= kReliablePayloadSize);
 static_assert(sizeof(SharedDropPacket) <= kReliablePayloadSize);
 static_assert(sizeof(SharedStoragePacket) <= kReliablePayloadSize);
 static_assert(sizeof(HazardEventPacket) <= kReliablePayloadSize);
-static_assert(std::is_standard_layout_v<DialogueQueryFactWire>);
-static_assert(std::is_trivially_copyable_v<DialogueQueryFactWire>);
 static_assert(std::is_standard_layout_v<DialogueLeasePacket>);
 static_assert(std::is_trivially_copyable_v<DialogueLeasePacket>);
 static_assert(sizeof(DialogueLeasePacket) <= kReliablePayloadSize);
