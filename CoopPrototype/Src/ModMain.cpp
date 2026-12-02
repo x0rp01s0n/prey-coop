@@ -3980,15 +3980,6 @@ std::filesystem::path BuildCoopProcessTempRoot()
     return error ? std::filesystem::path() : root;
 }
 
-std::filesystem::path BuildCoopClientSessionTempDirectory()
-{
-    const std::filesystem::path root = BuildCoopClientSessionSavesRoot();
-    if (root.empty())
-        return {};
-
-    return root / "temp";
-}
-
 std::filesystem::path BuildPreyCampaignTempDirectory(int campaignSlot)
 {
     const std::filesystem::path saveRoot = GetPreySaveGamesRoot();
@@ -4001,7 +3992,7 @@ std::filesystem::path BuildPreyCampaignTempDirectory(int campaignSlot)
     return saveRoot / campaignName / "temp";
 }
 
-std::filesystem::path BuildCoopReceivedSaveSlotDirectory(uint32_t transferId)
+std::filesystem::path BuildCoopReceivedSaveTransferDirectory(uint32_t transferId)
 {
     const std::filesystem::path root = BuildCoopClientSessionSavesRoot();
     if (root.empty())
@@ -4014,9 +4005,10 @@ std::filesystem::path BuildCoopReceivedSaveSlotDirectory(uint32_t transferId)
 
 std::string BuildCoopReceivedSavePath(uint32_t transferId)
 {
-    const std::filesystem::path slotPath = BuildCoopReceivedSaveSlotDirectory(transferId);
-    if (!slotPath.empty())
+    const std::filesystem::path transferDirectory = BuildCoopReceivedSaveTransferDirectory(transferId);
+    if (!transferDirectory.empty())
     {
+        const std::filesystem::path slotPath = transferDirectory / "slot";
         std::error_code error;
         std::filesystem::create_directories(slotPath, error);
         if (!error)
@@ -4125,6 +4117,20 @@ std::string SanitizePathComponent(std::string value)
         value.pop_back();
 
     return value.empty() ? std::string("Player") : value;
+}
+
+std::filesystem::path BuildCoopClientLevelStateDirectory(
+    uint64_t hostToken, const std::string& saveKey, uint64_t timelineId)
+{
+    if (hostToken == 0 || saveKey.empty() || saveKey == "unknown_save" || timelineId == 0)
+        return {};
+
+    const std::filesystem::path root = BuildCoopClientSessionSavesRoot();
+    if (root.empty())
+        return {};
+
+    return root / "LevelState" / ("host_" + Hex64(hostToken)) /
+        SanitizePathComponent(saveKey) / Hex64(timelineId);
 }
 
 uint32_t GetEnvUIntClamped(const char* name, uint32_t defaultValue, uint32_t minValue, uint32_t maxValue)
@@ -6060,16 +6066,22 @@ bool ExtractCoopSavePackageToSlot(const std::string& packagePath, uint32_t trans
         return false;
     }
 
-    const std::filesystem::path slotDir = BuildCoopReceivedSaveSlotDirectory(transferId);
-    if (slotDir.empty())
+    const std::filesystem::path transferDirectory = BuildCoopReceivedSaveTransferDirectory(transferId);
+    if (transferDirectory.empty())
     {
         outSummary = "received save slot unavailable";
         return false;
     }
 
+    // Native LoadGame uses a temp directory beside the slot. Reset both on a new transfer.
+    const std::filesystem::path slotDir = transferDirectory / "slot";
     std::error_code error;
-    std::filesystem::remove_all(slotDir, error);
-    error.clear();
+    std::filesystem::remove_all(transferDirectory, error);
+    if (error)
+    {
+        outSummary = "received save transfer reset failed";
+        return false;
+    }
     std::filesystem::create_directories(slotDir, error);
     if (error)
     {
@@ -30814,7 +30826,24 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
 
     const std::filesystem::path saveFile = CoopFilesystem::FromUtf8(savePath);
     const std::filesystem::path slotDirectory = saveFile.parent_path();
-    const std::filesystem::path tempDirectory = BuildCoopClientSessionTempDirectory();
+    if (m_clientCoopArkTempBridgeNeedsCleanup)
+        CleanupClientCoopLevelStateBridge("before host save import");
+
+    std::filesystem::path tempDirectory = BuildCoopClientLevelStateDirectory(
+        GetSessionHostAccountToken(), m_currentHostSaveStateKey, m_currentHostTimelineId);
+    if (tempDirectory.empty())
+    {
+        // A direct import can arrive before an identity. Use scratch storage, never another save's cache.
+        const std::filesystem::path scratch = BuildCoopProcessTempRoot();
+        if (!scratch.empty())
+        {
+            const std::filesystem::path importDirectory = scratch / "ClientLevelState";
+            std::error_code error;
+            std::filesystem::remove_all(importDirectory, error);
+            if (!error)
+                tempDirectory = importDirectory;
+        }
+    }
     if (slotDirectory.empty() || tempDirectory.empty())
     {
         ++m_clientLevelStateBridgeFailures;
@@ -30832,6 +30861,7 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
 
     m_lastClientLevelStateBridgeEvent =
         "activated coop save slot transfer=" + std::to_string(transferId) +
+        " saveKey=" + (m_currentHostSaveStateKey.empty() ? "-" : m_currentHostSaveStateKey) +
         " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown"));
     LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
     SeedClientCoopLevelStateFromSaveSlot(reason && reason[0] ? reason : "activate");
@@ -59625,6 +59655,27 @@ void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retain
     {
         m_localInventoryDirtySaveKey = saveKey;
     }
+    if (retainPrevious && m_networkMode == CoopNetworkMode::Client &&
+        !m_activeClientCoopLevelStateDirectory.empty())
+    {
+        const uint64_t hostToken = GetSessionHostAccountToken();
+        const auto previous = BuildCoopClientLevelStateDirectory(
+            hostToken, m_currentHostSaveStateKey, m_currentHostTimelineId);
+        const auto next = BuildCoopClientLevelStateDirectory(hostToken, saveKey, m_currentHostTimelineId);
+        if (!previous.empty() && !next.empty() && previous != next &&
+            CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory) == previous)
+        {
+            // A save in the same live timeline does not start a new world.
+            std::error_code error;
+            std::filesystem::create_directories(next.parent_path(), error);
+            if (!error)
+                std::filesystem::rename(previous, next, error);
+            if (!error)
+                m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(next);
+            else
+                LogCoop("client levelstate bridge kept previous cache after checkpoint: " + error.message());
+        }
+    }
     m_currentHostSaveStateKey = saveKey;
     ReconcileLocalInventoryDirtyForSaveKey(saveKey);
 }
@@ -75707,7 +75758,6 @@ bool ModMain::TryLoadReceivedHostSave()
     m_lastSaveTransferEvent = "loading received host save";
     LogCoop(m_lastSaveTransferEvent + ": " + m_saveTransferReceivePath);
     SaveLocalPlayerSidecar("backup before received host save import");
-    ActivateClientCoopSaveSlot(m_saveTransferReceivePath, m_saveTransferId, "received host save import");
     m_pendingPlayerSidecarApply = false;
     m_clientAwaitingHostPlayerState = true;
     m_joinOverlayStageOverride = "Loading host map";
@@ -75755,6 +75805,8 @@ bool ModMain::TryStartReceivedHostSaveAfterTransfers(const char* reason)
     if (!PrepareReceivedPlayerStateForHostLoad(reason))
         return false;
 
+    // The native player merge may use a different file. Area state comes from the received slot.
+    ActivateClientCoopSaveSlot(m_saveTransferReceivePath, m_saveTransferId, "received host save import");
     if (ShouldUseNativePlayerStatePreloadMerge())
         PrepareReceivedHostSaveForNativePlayerMerge(reason);
     else
@@ -80074,7 +80126,6 @@ void ModMain::HandleSaveTransfer(const CoopProtocol::SaveTransferPacket& packet)
         }
 
         m_saveTransferReceivePath = extractedSavePath;
-        ActivateClientCoopSaveSlot(extractedSavePath, packet.transferId, "save package extract");
         m_saveTransferComplete = true;
         m_pendingHostWorldLoadAfterPlayerState = true;
         m_clientAwaitingHostPlayerState = true;
