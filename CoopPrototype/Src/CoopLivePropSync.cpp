@@ -1021,9 +1021,12 @@ void ModMain::ReceiveScriptedCorpseRoot(const CoopProtocol::LivePropTransformPac
     rotation.Normalize();
     root.position = position;
     root.rotation = rotation;
-    root.armed = false;
-    root.receiving = true;
     root.atRest = (packet.flags & CoopProtocol::kLivePropTransformFlagActive) == 0;
+    // Keep an active ejection armed if this peer takes over the area before it settles.
+    root.armed = !root.atRest;
+    root.published = false;
+    root.settledSends = 0;
+    root.receiving = true;
     root.applyUntil = -1.0f;
     AppendLivePropDebugTrace("corpse.receive", packet.guid, root.entityId, nullptr, "root only");
 }
@@ -3505,6 +3508,16 @@ IEntity* ModMain::ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, 
 
     if (IsStableCorpseLivePropGuid(guid))
     {
+        if (const auto bound = m_scriptedCorpseRoots.find(guid); bound != m_scriptedCorpseRoots.end())
+        {
+            const EntityId entityId = bound->second.entityId;
+            IEntity* corpse = entityId != INVALID_ENTITYID ? gEnv->pEntitySystem->GetEntity(entityId) : nullptr;
+            if (corpse && IsLivePropCorpseEntity(*corpse, IsLocalPlayerCarryingEntity(entityId), reason))
+                return corpse;
+            reason = "bound scripted corpse not found";
+            return nullptr;
+        }
+
         auto matchesStableCorpse = [this, guid, &reason](IEntity* candidate)
         {
             if (!candidate)

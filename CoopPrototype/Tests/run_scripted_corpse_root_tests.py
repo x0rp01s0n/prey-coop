@@ -98,12 +98,14 @@ struct IEntityClass
 };
 struct SEntityEvent { uintptr_t nParam[4] = {}; };
 struct ArkNpc { bool dead = true; bool IsDead() const { return dead; } };
+struct IEntityArchetype { uint64_t GetId() const { return 2000; } };
 struct IEntity
 {
     uint64_t guid;
     EntityId id = 0;
     const char* name;
     IEntityClass type;
+    IEntityArchetype archetype;
     ArkNpc npc;
     IEntity* parent = nullptr;
     IPhysicalEntity physics;
@@ -112,6 +114,7 @@ struct IEntity
     unsigned writes = 0, lastWrite = 0;
     IEntity(uint64_t guid, const char* name, const char* className) : guid(guid), name(name), type{className} {}
     const IEntityClass* GetClass() const { return &type; }
+    const IEntityArchetype* GetArchetype() const { return &archetype; }
     uint64_t GetGuid() const { return guid; }
     EntityId GetId() const { return id; }
     IEntity* GetParent() const { return parent; }
@@ -129,20 +132,38 @@ struct IEntity
     }
 };
 namespace EntityUtils { ArkNpc* GetArkNpc(IEntity* entity) { return &entity->npc; } }
+using EntityMap = std::unordered_map<EntityId, IEntity*>;
+struct IEntityIt
+{
+    const EntityMap& entities;
+    EntityMap::const_iterator current;
+    void MoveFirst() { current = entities.begin(); }
+    bool IsEnd() const { return current == entities.end(); }
+    IEntity* Next() { return (current++)->second; }
+    void Release() { delete this; }
+};
 struct EntitySystem
 {
-    std::unordered_map<EntityId, IEntity*> entities;
+    EntityMap entities;
     IEntity* GetEntity(EntityId id) const
     {
         const auto it = entities.find(id);
         return it == entities.end() ? nullptr : it->second;
     }
+    IEntityIt* GetEntityIterator() const { return new IEntityIt{entities, entities.begin()}; }
 };
 struct Env { EntitySystem* pEntitySystem = nullptr; } env;
 Env* gEnv = &env;
 enum class CoopNetworkMode { Off, Host, Client };
 template<class F>
 bool TryGuardedVoidCall(const char*, F call, std::string*) { call(); return true; }
+template<class F, class T>
+bool TryGuardedCall(const char*, F call, T& result, std::string*) { result = call(); return true; }
+bool IsLivePropCorpseNpc(ArkNpc* npc, bool, std::string&) { return npc->IsDead(); }
+bool IsLivePropCorpseEntity(IEntity& entity, bool carried, std::string& reason)
+{
+    return IsLivePropCorpseNpc(EntityUtils::GetArkNpc(&entity), carried, reason);
+}
 
 struct ModMain
 {
@@ -184,6 +205,10 @@ struct ModMain
     bool IsEnemyReplicationGameplayReady() { return gameplayReady; }
     bool IsClientAreaAuthorityActive() { return areaAuthority; }
     bool IsLocalPlayerCarryingEntity(EntityId id) { return id == carried; }
+    uint64_t ResolveEnemyStableId(IEntity& entity, uint64_t archetype, uint64_t guid)
+    {
+        return guid ? guid : archetype + entity.GetId();
+    }
     bool IsKnownSameLevel(const std::string& a, const std::string& b) { return a == b; }
     std::string NormalizeLevelName(std::string level) { return level; }
     uint64_t GetLocalAccountToken() { return account; }
@@ -213,18 +238,25 @@ struct ModMain
     void NoteScriptedCorpseImpulse(IEntity&);
     void TickScriptedCorpseRoots(float);
     void ReceiveScriptedCorpseRoot(const CoopProtocol::LivePropTransformPacket&);
+    IEntity* ResolveLivePropEntity(uint64_t, EntityId, std::string&);
     void HandleLivePropTransform(const CoopProtocol::LivePropTransformPacket&);
     bool BuildLivePropTransformPacket(CoopProtocol::LivePropTransformPacket&, const LivePropState&);
 };
 
 std::string ReadLivePropLevelName(const CoopProtocol::LivePropTransformPacket& packet) { return packet.levelName; }
 """ + extract(source, "constexpr uint64_t kLivePropStableCorpseGuidTag =", "\n") + "\n" \
+        + extract(source, "constexpr uint64_t kLivePropStableCorpseGuidTagMask =", "\n") + "\n" \
         + extract(source, "constexpr uint64_t kLivePropStableCorpseGuidPayloadMask =", "\n") + "\n" \
         + extract(source, "constexpr float kLivePropMaxAbsCoordinate =", "\n") + "\n" \
-        + extract(source, "uint64_t BuildStableCorpseLivePropGuid(", "\nuint64_t BuildSyntheticLivePropGuid(") \
+        + extract(source, "bool IsStableCorpseLivePropGuid(", "\nuint64_t BuildSyntheticLivePropGuid(") \
         + extract(source, "bool IsFiniteFloat(", "\nbool IsReasonableScale(") \
         + extract(source, "bool RotationChangedEnough(", "\n}\n\nvoid ModMain::ResetLivePropSyncState") \
         + extract(source, "void ModMain::BindScriptedCorpse(", "\nvoid ModMain::PromoteAreaOverlayLiveProp(") \
+        + extract(source, "IEntity* ModMain::ResolveLivePropEntity(", "\n    if (IsSyntheticLivePropGuid(guid))") + r"""
+    assert(false && "fixture expects the stable corpse resolver");
+    return nullptr;
+}
+""" \
         + extract(source, "void ModMain::HandleLivePropTransform(", "\n    Vec3 packetPosition(") + r"""
     assert(false && "a root packet must never enter the ordinary prop transform lane");
 }
@@ -263,6 +295,14 @@ int main()
     const uint64_t key = host.m_scriptedCorpseKeys.at(7);
     assert(std::string_view(hostCorpse.name) != clientCorpse.name);
     assert(client.m_scriptedCorpseKeys.at(8) == key && "same spawner, different local names and entity IDs");
+    std::string reason;
+    assert(BuildStableCorpseLivePropGuid(client.ResolveEnemyStableId(clientCorpse, 2000, 0)) != key);
+    assert(client.ResolveLivePropEntity(key, 9, reason) == &clientCorpse && "carry resolves the native binding, not a local name or stale cached ID");
+    const uint64_t legacyKey = BuildStableCorpseLivePropGuid(client.ResolveEnemyStableId(unrelated, 2000, 0));
+    assert(client.ResolveLivePropEntity(legacyKey, INVALID_ENTITYID, reason) == &unrelated && "unbound bodies still use the ordinary resolver");
+    clientCorpse.npc.dead = false;
+    assert(!client.ResolveLivePropEntity(key, 9, reason) && "a stale binding cannot turn a living NPC into a carry target");
+    clientCorpse.npc.dead = true;
     EmitSpawn(client, spawner, 9);
     EmitSpawn(client, spawner, 8);
     assert(client.m_scriptedCorpseKeys.size() == 1 && client.m_scriptedCorpseRoots.at(key).entityId == 8);
@@ -360,6 +400,7 @@ int main()
     assert(clientCorpse.writes == 2 && clientCorpse.physics.sleeps == 1 && "starting a carry cancels correction and settle");
     client.RemoveScriptedCorpseBinding(8);
     EmitSpawn(client, spawner, 9);
+    assert(!client.ResolveLivePropEntity(key, 8, reason) && "late carry packets cannot remap a removed script corpse");
     ++altered.sequence;
     client.ReceiveScriptedCorpseRoot(altered);
     client.TickScriptedCorpseRoots(7);
@@ -389,6 +430,27 @@ int main()
     assert(areaOwner.sent.size() == 3 && areaOwner.sent.back().px == 6);
     assert(areaOwner.sent.back().flags == CoopProtocol::kLivePropTransformFlagCorpseRoot);
     assert(authoredCorpse.physics.sleeps == 0 && "the authority only reports native rest");
+
+    ModMain successor(CoopNetworkMode::Client, 45);
+    IEntity successorCorpse(0, "ArkHuman20", "ArkHuman");
+    successorCorpse.id = 10;
+    entities.entities.emplace(successorCorpse.id, &successorCorpse);
+    EmitSpawn(successor, spawner, successorCorpse.id);
+    successor.HandleLivePropTransform(moving);
+    successor.TickScriptedCorpseRoots(26);
+    assert(successor.sent.empty() && "observer cannot publish before the handoff");
+    successorCorpse.physics.root.pos = Vec3(13,20,30);
+    successor.areaAuthority = true;
+    successor.TickScriptedCorpseRoots(27);
+    assert(successor.sent.size() == 1 && successor.sent.back().px == 13 && "new owner publishes its current in-flight root without a second native impulse");
+    successorCorpse.physics.awake = false;
+    successor.TickScriptedCorpseRoots(28);
+    assert(successor.sent.size() == 2 && successor.sent.back().flags == CoopProtocol::kLivePropTransformFlagCorpseRoot);
+    successor.areaAuthority = false;
+    successor.HandleLivePropTransform(packet);
+    successor.areaAuthority = true;
+    successor.TickScriptedCorpseRoots(29);
+    assert(successor.sent.size() == 2 && "taking ownership of a settled corpse does not restart publication");
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-scripted-corpse-root-") as directory:
@@ -400,7 +462,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Scripted corpse root: binding, native motion, authority, ordering, carry and removal passed")
+    print("Scripted corpse root: binding, native motion, authority handoff, ordering, carry and removal passed")
 
 
 if __name__ == "__main__":
