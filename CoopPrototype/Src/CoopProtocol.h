@@ -8,7 +8,7 @@
 namespace CoopProtocol
 {
 constexpr uint32_t kPacketMagic = 0x504F4F43; // "COOP" on little endian
-constexpr uint16_t kProtocolVersion = 269;
+constexpr uint16_t kProtocolVersion = 270;
 constexpr uint32_t kModBuild = 20260725;
 constexpr size_t kUsernameSize = 32;
 constexpr size_t kPasswordSize = 32;
@@ -187,6 +187,7 @@ constexpr uint32_t kLivePropTransformFlagCarried = 1u << 2;
 constexpr uint32_t kLivePropTransformFlagActive = 1u << 3;
 constexpr uint32_t kLivePropTransformFlagImpulse = 1u << 4;
 constexpr uint32_t kLivePropTransformFlagClientAuthority = 1u << 5;
+constexpr uint32_t kLivePropTransformFlagCorpseRoot = 1u << 6;
 constexpr uint32_t kEnemyProjectileFlagCritical = 1u << 0;
 constexpr uint32_t kEnemyProjectileFlagPooled = 1u << 1;
 constexpr uint32_t kEnemyProjectileFlagSpawnFromCamera = 1u << 2;

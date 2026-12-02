@@ -782,6 +782,7 @@ public:
     std::string BuildCrashBreadcrumbs() const;
     std::string GetLastAreaObjectEvent() const;
     bool ShouldSuppressNativeSpawnInstrumentation() const noexcept;
+    void NoteScriptedCorpseImpulse(IEntity& entity);
     bool ShouldTraceNativeNpcSpawn() const;
 
     void BindDialogueRuntimeId(uint64_t runtimeId, uint64_t storyId);
@@ -2234,6 +2235,10 @@ private:
         const char* reason);
     void TickLivePropSync(float frameTime);
     void ResetLivePropSyncState(const char* reason);
+    void BindScriptedCorpse(IEntity& spawner, const SEntityEvent& event);
+    void RemoveScriptedCorpseBinding(EntityId entityId);
+    void TickScriptedCorpseRoots(float now);
+    void ReceiveScriptedCorpseRoot(const CoopProtocol::LivePropTransformPacket& packet);
     bool ApplyLivePropRemoteState(IEntity& entity, LivePropState& state, bool finalStep, std::string& reason);
     bool ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& state, std::string& reason);
     void ResetLivePropDebugTrace(uint64_t focusGuid, const char* reason);
@@ -4545,6 +4550,21 @@ private:
     std::vector<EntityId> m_debugSpawnedEnemyEntityIds;
     std::unordered_set<EntityId> m_pendingEnemyRegistryEntityIds;
     std::unordered_map<uint64_t, LivePropState> m_liveProps;
+    struct ScriptedCorpseRoot
+    {
+        EntityId entityId = INVALID_ENTITYID;
+        bool armed = false;
+        bool receiving = false;
+        bool atRest = false;
+        bool published = false;
+        unsigned settledSends = 0;
+        float applyUntil = -1.0f;
+        Vec3 position = Vec3(ZERO);
+        Quat rotation = Quat(IDENTITY);
+    };
+    std::unordered_map<EntityId, uint64_t> m_scriptedCorpseKeys;
+    std::unordered_map<uint64_t, ScriptedCorpseRoot> m_scriptedCorpseRoots;
+    float m_nextScriptedCorpseRootTick = 0.0f;
     std::unordered_map<uint64_t, std::unordered_map<uint64_t, uint32_t>> m_livePropSequencesBySource;
     std::unordered_set<uint64_t> m_areaOverlayLivePropCandidates;
     float m_areaOverlayLivePropCandidateUntilTime = -1000.0f;

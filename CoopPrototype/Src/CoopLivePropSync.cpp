@@ -748,6 +748,9 @@ bool RotationChangedEnough(const Quat& a, const Quat& b, float epsilon)
 void ModMain::ResetLivePropSyncState(const char* reason)
 {
     m_liveProps.clear();
+    m_scriptedCorpseKeys.clear();
+    m_scriptedCorpseRoots.clear();
+    m_nextScriptedCorpseRootTick = 0.0f;
     m_livePropSequencesBySource.clear();
     m_areaOverlayLivePropCandidates.clear();
     m_areaOverlayLivePropCandidateUntilTime = -1000.0f;
@@ -786,6 +789,243 @@ void ModMain::ResetLivePropSyncState(const char* reason)
     m_lastLivePropEvent = reason ? reason : "live prop reset";
     m_lastLivePropCarryEvent = m_lastLivePropEvent;
     ResetLivePropDebugTrace(0, reason ? reason : "live prop reset");
+}
+
+void ModMain::BindScriptedCorpse(IEntity& spawner, const SEntityEvent& event)
+{
+    if (m_networkMode == CoopNetworkMode::Off || !m_enableLivePropSync || !gEnv || !gEnv->pEntitySystem ||
+        m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_runtimeTransitionCleanupPrepared ||
+        event.nParam[1] != IEntityClass::EVT_INT || !event.nParam[0] || !event.nParam[2])
+    {
+        return;
+    }
+
+    const IEntityClass* entityClass = spawner.GetClass();
+    if (!entityClass || std::string_view(entityClass->GetName()) != "ArkNpcSpawner" ||
+        std::string_view(reinterpret_cast<const char*>(event.nParam[0])) != "SpawnedEntityId")
+    {
+        return;
+    }
+
+    const uint64_t sourceGuid = spawner.GetGuid();
+    // The native script event points to the spawner's temporary output value.
+    const EntityId id = *reinterpret_cast<const EntityId*>(event.nParam[2]);
+    IEntity* corpse = sourceGuid && id != INVALID_ENTITYID ? gEnv->pEntitySystem->GetEntity(id) : nullptr;
+    if (!corpse || m_scriptedCorpseKeys.find(id) != m_scriptedCorpseKeys.end())
+        return;
+
+    ArkNpc* npc = EntityUtils::GetArkNpc(corpse);
+    if (!npc || !npc->IsDead())
+        return;
+
+    const uint64_t nativeGuid = corpse->GetGuid();
+    const uint64_t key = nativeGuid ? nativeGuid : BuildStableCorpseLivePropGuid(sourceGuid);
+    const auto [it, inserted] = m_scriptedCorpseRoots.try_emplace(key);
+    // Never retarget a GUID-less spawner's key to a different life in the same world.
+    if (!inserted)
+        return;
+    it->second.entityId = id;
+    m_scriptedCorpseKeys.emplace(id, key);
+    LogCoop("scripted corpse bound source=" + std::to_string(sourceGuid) +
+        " key=" + std::to_string(key) + " entity=" + std::to_string(id));
+}
+
+void ModMain::RemoveScriptedCorpseBinding(EntityId entityId)
+{
+    const auto it = m_scriptedCorpseKeys.find(entityId);
+    if (it == m_scriptedCorpseKeys.end())
+        return;
+    m_scriptedCorpseRoots.at(it->second) = {};
+    m_scriptedCorpseKeys.erase(it);
+}
+
+void ModMain::NoteScriptedCorpseImpulse(IEntity& entity)
+{
+    if (m_scriptedCorpseKeys.empty())
+        return;
+    const EntityId entityId = entity.GetId();
+    const auto it = m_scriptedCorpseKeys.find(entityId);
+    if (it == m_scriptedCorpseKeys.end() ||
+        m_enemyNetIdsByEntity.find(entityId) != m_enemyNetIdsByEntity.end() ||
+        entity.GetParent())
+    {
+        return;
+    }
+
+    ScriptedCorpseRoot& root = m_scriptedCorpseRoots.at(it->second);
+    root.armed = true;
+    root.published = false;
+    root.settledSends = 0;
+    LogCoop("scripted corpse native impulse key=" + std::to_string(it->second) +
+        " entity=" + std::to_string(entityId));
+}
+
+void ModMain::TickScriptedCorpseRoots(float now)
+{
+    if (m_scriptedCorpseRoots.empty() || !m_enableLivePropSync || !gEnv || !gEnv->pEntitySystem ||
+        now < m_nextScriptedCorpseRootTick)
+        return;
+    m_nextScriptedCorpseRootTick = now + 0.05f;
+    const bool areaAuthority = m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive();
+    if (m_networkMode == CoopNetworkMode::Host &&
+        std::none_of(m_remotePeers.begin(), m_remotePeers.end(), [this](const auto& entry)
+        {
+            const RemotePeerSession& peer = entry.second;
+            return peer.sessionReady && peer.address != 0 && peer.port != 0 &&
+                IsKnownSameLevel(m_localLevelName, peer.levelName);
+        }))
+    {
+        return;
+    }
+    constexpr float correctionSeconds = 2.0f;
+    constexpr float samePositionSq = 0.01f * 0.01f;
+    constexpr float sameRotation = 0.00004f;
+
+    for (auto& entry : m_scriptedCorpseRoots)
+    {
+        const uint64_t key = entry.first;
+        ScriptedCorpseRoot& root = entry.second;
+        if (areaAuthority)
+            root.receiving = false;
+        if (areaAuthority ? !root.armed : !root.receiving)
+            continue;
+        IEntity* corpse = gEnv->pEntitySystem->GetEntity(root.entityId);
+        if (!corpse || corpse->GetParent() || IsLocalPlayerCarryingEntity(root.entityId) ||
+            m_liveProps.find(key) != m_liveProps.end())
+        {
+            root.armed = root.receiving = false;
+            continue;
+        }
+
+        IPhysicalEntity* physics = corpse->GetPhysics();
+        pe_status_pos nativeRoot;
+        if (!physics || physics->GetType() != PE_ARTICULATED ||
+            physics->GetStatus(&nativeRoot) <= 0 ||
+            !IsFiniteVec3(nativeRoot.pos) || !IsFiniteQuat(nativeRoot.q))
+        {
+            continue;
+        }
+
+        const bool moved = (nativeRoot.pos - root.position).GetLengthSquared() >= samePositionSq ||
+            RotationChangedEnough(nativeRoot.q, root.rotation, sameRotation);
+        pe_status_awake awakeStatus;
+        const bool awake = physics->GetStatus(&awakeStatus) > 0;
+        if (areaAuthority)
+        {
+            if (root.published && !moved && awake)
+                continue;
+
+            LivePropState snapshot;
+            snapshot.guid = key;
+            snapshot.entityId = root.entityId;
+            snapshot.levelId = m_localLevelId;
+            snapshot.levelName = m_localLevelName;
+            snapshot.position = nativeRoot.pos;
+            snapshot.rotation = nativeRoot.q;
+            snapshot.flags = CoopProtocol::kLivePropTransformFlagCorpseRoot;
+            if (awake)
+                snapshot.flags |= CoopProtocol::kLivePropTransformFlagActive;
+            snapshot.hasSnapshot = true;
+            CoopProtocol::LivePropTransformPacket packet;
+            if (!BuildLivePropTransformPacket(packet, snapshot))
+                continue;
+            uint32_t address = m_remoteAddress;
+            uint16_t port = m_remotePort;
+            if (m_networkMode == CoopNetworkMode::Client)
+            {
+                if (!ResolveSessionHostEndpoint(address, port))
+                    continue;
+                packet.authorityEpoch = m_areaLeaseEpoch;
+            }
+            if (!SendLivePropTransformTo(packet, address, port, "scripted corpse root send failed"))
+                continue;
+
+            root.position = snapshot.position;
+            root.rotation = snapshot.rotation;
+            root.published = true;
+            root.settledSends = awake ? 0 : root.settledSends + 1;
+            root.armed = root.settledSends < 3;
+            AppendLivePropDebugTrace("corpse.send", key, root.entityId, &snapshot, awake ? "moving" : "settled");
+            continue;
+        }
+
+        if (root.applyUntil < 0.0f)
+            root.applyUntil = now + correctionSeconds;
+        if (now >= root.applyUntil)
+            root.receiving = false;
+
+        const bool settle = root.atRest && awake;
+        if (moved || settle)
+        {
+            // Only place the native root; when the authority sleeps, end the local ejection too.
+            const Quat difference = root.rotation * nativeRoot.q.GetInverted();
+            const bool wasApplying = m_livePropApplyActive;
+            m_livePropApplyActive = true;
+            const bool applied = TryGuardedVoidCall("scripted corpse root",
+                [&]()
+                {
+                    if (moved)
+                    {
+                        const Vec3 offset = corpse->GetWorldPos() - nativeRoot.pos;
+                        corpse->SetPosRotScale(root.position + difference * offset,
+                            difference * corpse->GetWorldRotation(), corpse->GetScale(), ENTITY_XFORM_USER);
+                    }
+                    if (settle)
+                    {
+                        IPhysicalEntity* currentPhysics = corpse->GetPhysics();
+                        if (currentPhysics == physics)
+                        {
+                            pe_action_awake sleep;
+                            sleep.bAwake = 0;
+                            currentPhysics->Action(&sleep);
+                        }
+                    }
+                },
+                nullptr);
+            m_livePropApplyActive = wasApplying;
+            if (applied)
+            {
+                ++m_appliedLivePropPackets;
+                AppendLivePropDebugTrace("corpse.apply", key, root.entityId, nullptr,
+                    settle ? "root only, native rest" : "root only");
+            }
+        }
+        if (root.atRest && !awake && !moved)
+            root.receiving = false;
+    }
+}
+
+void ModMain::ReceiveScriptedCorpseRoot(const CoopProtocol::LivePropTransformPacket& packet)
+{
+    if (m_networkMode != CoopNetworkMode::Client || IsClientAreaAuthorityActive() ||
+        packet.sourceAccountToken == GetLocalAccountToken() ||
+        m_liveProps.find(packet.guid) != m_liveProps.end())
+    {
+        return;
+    }
+    const auto it = m_scriptedCorpseRoots.find(packet.guid);
+    if (it == m_scriptedCorpseRoots.end() || it->second.entityId == INVALID_ENTITYID)
+        return;
+
+    const Vec3 position(packet.px, packet.py, packet.pz);
+    Quat rotation(packet.qw, packet.qx, packet.qy, packet.qz);
+    if (!IsFiniteVec3(position) || !IsFiniteQuat(rotation))
+        return;
+    auto& sequences = m_livePropSequencesBySource[packet.sourceAccountToken];
+    const auto lastSequence = sequences.find(packet.guid);
+    if (lastSequence != sequences.end() && CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, lastSequence->second))
+        return;
+    CoopSerialSequence::Observe(packet.sequence, sequences[packet.guid]);
+
+    ScriptedCorpseRoot& root = it->second;
+    rotation.Normalize();
+    root.position = position;
+    root.rotation = rotation;
+    root.armed = false;
+    root.receiving = true;
+    root.atRest = (packet.flags & CoopProtocol::kLivePropTransformFlagActive) == 0;
+    root.applyUntil = -1.0f;
+    AppendLivePropDebugTrace("corpse.receive", packet.guid, root.entityId, nullptr, "root only");
 }
 
 void ModMain::PromoteAreaOverlayLiveProp(LivePropState&& snapshot, float authorityUntilTime)
@@ -1273,15 +1513,21 @@ bool ModMain::CaptureLivePropState(IEntity& entity, bool removed, LivePropState&
     }
     else if (corpseNpc)
     {
-        const IEntityArchetype* archetype = nullptr;
-        TryGuardedCall(
-            "live prop corpse archetype",
-            [&entity]() { return entity.GetArchetype(); },
-            archetype,
-            &reason);
-        const uint64_t archetypeId = archetype ? archetype->GetId() : 0;
-        outState.guid = BuildStableCorpseLivePropGuid(
-            ResolveEnemyStableId(entity, archetypeId, 0));
+        const auto bound = m_scriptedCorpseKeys.find(outState.entityId);
+        if (bound != m_scriptedCorpseKeys.end())
+            outState.guid = bound->second;
+        else
+        {
+            const IEntityArchetype* archetype = nullptr;
+            TryGuardedCall(
+                "live prop corpse archetype",
+                [&entity]() { return entity.GetArchetype(); },
+                archetype,
+                &reason);
+            const uint64_t archetypeId = archetype ? archetype->GetId() : 0;
+            outState.guid = BuildStableCorpseLivePropGuid(
+                ResolveEnemyStableId(entity, archetypeId, 0));
+        }
     }
     else
     {
@@ -3756,10 +4002,11 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     ++m_receivedLivePropPackets;
     m_receivedLivePropBytes += sizeof(CoopProtocol::LivePropTransformPacket);
 
+    const bool corpseRoot = (packet.flags & CoopProtocol::kLivePropTransformFlagCorpseRoot) != 0;
     if (!m_enableLivePropSync ||
         packet.guid == 0 ||
         packet.worldEpoch != m_localWorldEpoch ||
-        !IsSessionGameplayReady())
+        !(corpseRoot ? IsEnemyReplicationGameplayReady() : IsSessionGameplayReady()))
     {
         ++m_droppedLivePropPackets;
         return;
@@ -3770,6 +4017,12 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     {
         ++m_droppedLivePropPackets;
         m_lastLivePropEvent = "dropped live prop for level " + packetLevel;
+        return;
+    }
+
+    if (corpseRoot)
+    {
+        ReceiveScriptedCorpseRoot(packet);
         return;
     }
 
