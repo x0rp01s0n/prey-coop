@@ -88,60 +88,8 @@ bool CopyWireText(const std::string& value, char (&target)[N])
     return true;
 }
 
-bool EncodeDialogueQueryFact(
-    const ArkResponseFact& source,
-    CoopProtocol::DialogueQueryFactWire& target)
-{
-    target = {};
-    target.key = source.key;
-    target.numberBits = source.value.num.integer;
-
-    const std::string stringValue =
-        source.value.str.c_str()
-            ? std::string(source.value.str.c_str())
-            : std::string();
-
-    if (stringValue.size() >= CoopProtocol::kDialogueQueryStringBytes)
-        return false;
-
-    target.stringLength = static_cast<uint16_t>(stringValue.size());
-    if (!stringValue.empty())
-    {
-        std::memcpy(
-            target.stringValue,
-            stringValue.data(),
-            stringValue.size());
-    }
-    return true;
-}
-
-bool DecodeDialogueQueryFact(
-    const CoopProtocol::DialogueQueryFactWire& source,
-    ArkResponseFact& target)
-{
-    if (source.key == 0 ||
-        source.stringLength >= CoopProtocol::kDialogueQueryStringBytes)
-    {
-        return false;
-    }
-
-    target.key = source.key;
-    target.value.num.integer = source.numberBits;
-    if (source.stringLength != 0)
-    {
-        target.value.str.assign(
-            source.stringValue,
-            source.stringLength);
-    }
-    else
-    {
-        target.value.str.clear();
-    }
-    return true;
-}
-
 bool DialoguePacketCarriesTrigger(
-    const CoopProtocol::DialogueLeasePacket& packet)
+    const CoopProtocol::DialogueLease& packet)
 {
     const uint16_t specialSpeaker =
         packet.flags &
@@ -156,13 +104,11 @@ bool DialoguePacketCarriesTrigger(
         packet.ruleId != 0 &&
         (packet.speakerEntityGuid != 0 ||
             packet.speakerCharacterId != 0 ||
-            specialSpeakerValid) &&
-        packet.queryFactCount <=
-            CoopProtocol::kMaxDialogueQueryFacts;
+            specialSpeakerValid);
 }
 
 bool DialoguePacketConceptIsValid(
-    const CoopProtocol::DialogueLeasePacket& packet)
+    const CoopProtocol::DialogueLease& packet)
 {
     if ((packet.flags & CoopProtocol::kDialogueHasConcept) == 0)
         return true;
@@ -176,7 +122,7 @@ bool DialoguePacketConceptIsValid(
 } // namespace
 
 bool ModMain::BuildDialogueLeasePacket(
-    CoopProtocol::DialogueLeasePacket& packet,
+    CoopProtocol::DialogueLease& packet,
     CoopProtocol::DialogueLeaseCommand command,
     uint64_t dialogueId,
     uint64_t targetPeerHash) const
@@ -435,7 +381,7 @@ void ModMain::RememberDialogueSpeakerForHook(
 }
 
 bool ModMain::CaptureDialogueTriggerPacket(
-    CoopProtocol::DialogueLeasePacket& packet,
+    CoopProtocol::DialogueLease& packet,
     ArkSpeakerBase* speaker,
     ArkConversation* conversation,
     uint64_t ruleId,
@@ -566,6 +512,7 @@ bool ModMain::CaptureDialogueTriggerPacket(
 
     if (query)
     {
+        packet.flags |= CoopProtocol::kDialogueHasQuery;
         size_t factCount = 0;
         if (!TryGuardedCall(
                 "dialogue capture query fact count",
@@ -580,15 +527,7 @@ bool ModMain::CaptureDialogueTriggerPacket(
             return false;
         }
 
-        if (factCount >
-            CoopProtocol::kMaxDialogueQueryFacts)
-        {
-            detail =
-                "query_fact_count_exceeds_wire_" +
-                std::to_string(factCount);
-            return false;
-        }
-
+        size_t wireSize = sizeof(CoopProtocol::DialogueLeasePacket);
         for (size_t index = 0;
              index < factCount;
              ++index)
@@ -602,22 +541,26 @@ bool ModMain::CaptureDialogueTriggerPacket(
                     },
                     fact,
                     &detail) ||
-                !fact ||
-                !EncodeDialogueQueryFact(
-                    *fact,
-                    packet.queryFacts[index]))
+                !fact)
             {
                 detail =
                     "query_fact_encode_failed_" +
                     std::to_string(index);
                 return false;
             }
-        }
 
-        packet.queryFactCount =
-            static_cast<uint16_t>(factCount);
-        if (factCount != 0)
-            packet.flags |= CoopProtocol::kDialogueHasQuery;
+            const size_t textLength = fact->value.str.size();
+            if (!CoopDialogueWire::AppendFactSize(wireSize, textLength))
+            {
+                detail = "dialogue_query_exceeds_message_limit";
+                return false;
+            }
+            auto& target = packet.queryFacts.emplace_back();
+            target.key = fact->key;
+            target.numberBits = fact->value.num.integer;
+            if (textLength != 0)
+                target.stringValue.assign(fact->value.str.c_str(), textLength);
+        }
     }
 
     const ArkResponse* response = nullptr;
@@ -681,22 +624,31 @@ bool ModMain::CaptureDialogueTriggerPacket(
 }
 
 bool ModMain::SendDialogueLeaseTo(
-    const CoopProtocol::DialogueLeasePacket& packet,
+    const CoopProtocol::DialogueLease& packet,
     uint32_t address,
     uint16_t port,
     const char* failurePrefix)
 {
-    if (!SendReliablePayloadTo(
-            static_cast<uint16_t>(
-                CoopProtocol::PacketType::DialogueLease),
-            &packet,
-            sizeof(packet),
-            address,
-            port,
-            failurePrefix))
+    CoopDialogueWire::Fragments fragments;
+    if (!CoopDialogueWire::Split(packet, fragments))
     {
         ++m_dialogueLeaseDropped;
+        m_lastDialogueLeaseEvent = "dialogue_query_exceeds_message_limit";
         return false;
+    }
+    for (const auto& fragment : fragments)
+    {
+        if (!SendReliablePayloadTo(
+                static_cast<uint16_t>(CoopProtocol::PacketType::DialogueLease),
+                fragment.data(),
+                static_cast<uint16_t>(fragment.size()),
+                address,
+                port,
+                failurePrefix))
+        {
+            ++m_dialogueLeaseDropped;
+            return false;
+        }
     }
 
     ++m_dialogueLeaseSent;
@@ -704,7 +656,7 @@ bool ModMain::SendDialogueLeaseTo(
 }
 
 bool ModMain::RequestDialogueLease(
-    const CoopProtocol::DialogueLeasePacket& request,
+    const CoopProtocol::DialogueLease& request,
     const char* reason)
 {
     if (m_networkMode != CoopNetworkMode::Client ||
@@ -718,7 +670,7 @@ bool ModMain::RequestDialogueLease(
     // Every Request command needs a fresh command sequence/eventId. The
     // triggerEventId stays unchanged because it identifies the one native
     // TriggerRule instance across Request/Grant/Activity/Release.
-    CoopProtocol::DialogueLeasePacket packet = request;
+    CoopProtocol::DialogueLease packet = request;
     CoopSerialSequence::Advance(m_dialogueLeaseSequence);
     packet.sequence = m_dialogueLeaseSequence;
     packet.magic = CoopProtocol::kPacketMagic;
@@ -797,7 +749,7 @@ void ModMain::ObserveLocalDialogueTrigger(
     CoopSerialSequence::Advance(
         m_dialogueLeaseSequence);
 
-    CoopProtocol::DialogueLeasePacket packet;
+    CoopProtocol::DialogueLease packet;
     std::string detail;
     if (!CaptureDialogueTriggerPacket(
             packet,
@@ -1022,7 +974,7 @@ bool ModMain::ReleaseLocalDialogueLease(
     CoopSerialSequence::Advance(
         m_dialogueLeaseSequence);
 
-    CoopProtocol::DialogueLeasePacket packet;
+    CoopProtocol::DialogueLease packet;
     if (!BuildDialogueLeasePacket(
             packet,
             CoopProtocol::DialogueLeaseCommand::Release,
@@ -1489,7 +1441,7 @@ ArkSpeakerBase* ModMain::ResolveDialogueSpeaker(
 }
 
 bool ModMain::ReplayGrantedDialogue(
-    const CoopProtocol::DialogueLeasePacket& packet,
+    const CoopProtocol::DialogueLease& packet,
     std::string& detail)
 {
     detail.clear();
@@ -1524,22 +1476,14 @@ bool ModMain::ReplayGrantedDialogue(
     if ((packet.flags &
             CoopProtocol::kDialogueHasQuery) != 0)
     {
-        for (uint16_t index = 0;
-             index < packet.queryFactCount;
-             ++index)
+        for (const auto& source : packet.queryFacts)
         {
             ArkResponseFact fact;
-            if (!DecodeDialogueQueryFact(
-                    packet.queryFacts[index],
-                    fact))
-            {
-                detail =
-                    "dialogue_query_decode_failed_" +
-                    std::to_string(index);
-                return false;
-            }
-            rebuiltQuery.m_facts.push_back(
-                std::move(fact));
+            fact.key = source.key;
+            fact.value.num.integer = source.numberBits;
+            if (!source.stringValue.empty())
+                fact.value.str.assign(source.stringValue.data(), source.stringValue.size());
+            rebuiltQuery.m_facts.push_back(std::move(fact));
         }
         query = &rebuiltQuery;
     }
@@ -1554,7 +1498,7 @@ bool ModMain::ReplayGrantedDialogue(
         (packet.flags &
             CoopProtocol::kDialogueHasConcept) != 0
             ? packet.conceptText
-            : nullptr;
+            : (query ? "" : nullptr);
 
     ++m_remoteDialogueReplayDepth;
 
@@ -1700,7 +1644,7 @@ bool ModMain::ShouldSuppressRemoteDialogueRetrigger(
 }
 
 void ModMain::HandleDialogueLease(
-    const CoopProtocol::DialogueLeasePacket& packet)
+    const CoopProtocol::DialogueLease& packet)
 {
     ++m_dialogueLeaseReceived;
 
@@ -1733,8 +1677,6 @@ void ModMain::HandleDialogueLease(
         (packet.targetPeerHash != 0 &&
             packet.targetPeerHash != localPeer) ||
         !sourceMatchesTransport ||
-        packet.queryFactCount >
-            CoopProtocol::kMaxDialogueQueryFacts ||
         !DialoguePacketConceptIsValid(packet))
     {
         ++m_dialogueLeaseDropped;
@@ -1757,7 +1699,7 @@ void ModMain::HandleDialogueLease(
     }
 
     auto setActiveLease =
-        [&](const CoopProtocol::DialogueLeasePacket& grant)
+        [&](const CoopProtocol::DialogueLease& grant)
         {
             m_dialogueLeaseDialogueId =
                 grant.dialogueId;
@@ -1777,7 +1719,7 @@ void ModMain::HandleDialogueLease(
         };
 
     auto replayOrDefer =
-        [&](const CoopProtocol::DialogueLeasePacket& grant)
+        [&](const CoopProtocol::DialogueLease& grant)
         {
             if (grant.ownerPeerHash == localPeer)
             {
@@ -1858,7 +1800,7 @@ void ModMain::HandleDialogueLease(
             {
                 CoopSerialSequence::Advance(
                     m_dialogueLeaseSequence);
-                CoopProtocol::DialogueLeasePacket
+                CoopProtocol::DialogueLease
                     response =
                         m_dialogueLeaseDescriptor;
                 response.sequence =
@@ -1891,7 +1833,7 @@ void ModMain::HandleDialogueLease(
 
             CoopSerialSequence::Advance(
                 m_dialogueLeaseSequence);
-            CoopProtocol::DialogueLeasePacket
+            CoopProtocol::DialogueLease
                 response = packet;
             response.sequence =
                 m_dialogueLeaseSequence;
@@ -1931,7 +1873,7 @@ void ModMain::HandleDialogueLease(
 
         CoopSerialSequence::Advance(
             m_dialogueLeaseSequence);
-        CoopProtocol::DialogueLeasePacket
+        CoopProtocol::DialogueLease
             response = packet;
         response.sequence =
             m_dialogueLeaseSequence;
@@ -2082,7 +2024,7 @@ void ModMain::HandleDialogueLease(
 
             CoopSerialSequence::Advance(
                 m_dialogueLeaseSequence);
-            CoopProtocol::DialogueLeasePacket
+            CoopProtocol::DialogueLease
                 response =
                     m_dialogueLeaseDescriptor;
             response.sequence =
@@ -2257,7 +2199,7 @@ void ModMain::TickDialogueLease(float frameTime)
             {
                 CoopSerialSequence::Advance(
                     m_dialogueLeaseSequence);
-                CoopProtocol::DialogueLeasePacket
+                CoopProtocol::DialogueLease
                     activity;
                 if (BuildDialogueLeasePacket(
                         activity,
@@ -2291,7 +2233,7 @@ void ModMain::TickDialogueLease(float frameTime)
 
     CoopSerialSequence::Advance(
         m_dialogueLeaseSequence);
-    CoopProtocol::DialogueLeasePacket release;
+    CoopProtocol::DialogueLease release;
     if (BuildDialogueLeasePacket(
             release,
             CoopProtocol::DialogueLeaseCommand::Release,
@@ -2340,6 +2282,7 @@ void ModMain::ResetDialogueLeaseState(
     m_pendingRemoteDialogueReplayActive = false;
     m_dialogueLeaseDescriptor = {};
     m_pendingRemoteDialogueReplay = {};
+    m_dialogueWireReceiver.Clear();
     m_appliedDialogueLeaseEventIds.clear();
     m_appliedDialogueTriggerIds.clear();
     m_remoteDialogueRuntimeIds.clear();

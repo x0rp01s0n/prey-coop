@@ -1,6 +1,6 @@
 #include "CoopNetworkTelemetry.h"
 
-#include "CoopProtocol.h"
+#include "CoopDialogueWire.h"
 
 #include <algorithm>
 #include <chrono>
@@ -45,7 +45,7 @@ constexpr std::array<PacketDescriptor, 31> kPacketDescriptors = {{
     {CoopProtocol::PacketType::SharedDrop, "SharedDrop", sizeof(CoopProtocol::SharedDropPacket), "reliable"},
     {CoopProtocol::PacketType::SharedStorage, "SharedStorage", sizeof(CoopProtocol::SharedStoragePacket), "reliable"},
     {CoopProtocol::PacketType::HazardEvent, "HazardEvent", sizeof(CoopProtocol::HazardEventPacket), "reliable"},
-    {CoopProtocol::PacketType::DialogueLease, "DialogueLease", sizeof(CoopProtocol::DialogueLeasePacket), "reliable"},
+    {CoopProtocol::PacketType::DialogueLease, "DialogueLease", sizeof(CoopDialogueWire::FragmentHeader), "reliable-variable"},
     {CoopProtocol::PacketType::TimeDilation, "TimeDilation", sizeof(CoopProtocol::TimeDilationPacket), "reliable"},
     {CoopProtocol::PacketType::CorpsePhantomRequest, "CorpsePhantomRequest", sizeof(CoopProtocol::CorpsePhantomRequestPacket), "reliable"},
     {CoopProtocol::PacketType::TextChat, "TextChat", sizeof(CoopProtocol::TextChatPacket), "direct"},
