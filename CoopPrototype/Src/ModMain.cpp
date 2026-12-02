@@ -125,6 +125,7 @@
 #include <Prey/GameDll/ark/ArkListenerManager.h>
 #include <Prey/GameDll/ark/ArkGame.h>
 #include <Prey/GameDll/ark/ArkItemSystem.h>
+#include <Prey/GameDll/ark/ArkPostEffectManager.h>
 #include <Prey/GameDll/ark/ArkSpeakerExtension.h>
 #include <Prey/GameDll/ark/dialog/ArkDialogPlayerPA.h>
 #include <Prey/GameDll/ark/dialog/arkpadialogmanager.h>
@@ -37836,6 +37837,13 @@ bool ModMain::TryAutoReengageAfterLoadingScreen()
         gEnv->pGame->GetIGameFramework()->PauseGame(false, true, 0, false);
     if (gEnv && gEnv->pGame)
         gEnv->pGame->RequestPause(false);
+    if (m_autoSkipAfterLoadingScreenRequested)
+    {
+        // Autoskip bypasses the native menu exit that normally disables this preset.
+        constexpr uint64_t kMenuPauseEffectId = 9805661808544907835ull;
+        if (auto* postEffects = g_pGame->m_pArkPostEffectManager.get())
+            postEffects->DisableEffect(kMenuPauseEffectId, false);
+    }
     if (ArkPlayer::GetInstancePtr())
     {
         ArkPlayerInput& input = ArkPlayer::GetInstance().m_input;
