@@ -2778,13 +2778,14 @@ private:
         uint64_t damagePackageId,
         float damagePackageScale,
         float targetHealthBeforeHit);
+    enum class EnemyBindMode { Existing, SpawnMissing, NativeRoster };
     IEntity* TryBindClientLocalEnemyForLocomotion(
         uint64_t enemyNetId,
         uint64_t archetypeId,
         const Vec3& position,
         const Quat& rotation,
-        uint64_t sourceGuid = 0,
-        bool allowSpawn = true);
+        uint64_t sourceGuid,
+        EnemyBindMode mode);
     IEntity* SpawnDebugEnemyAt(uint64_t archetypeId, const Vec3& position, const Quat& rotation, const char* name);
     void SyncRemoteEnemyMovementDesire(
         IEntity& entity,

@@ -73138,6 +73138,13 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
             nullptr,
             nullptr,
             "reliable enemy roster death commit");
+    else if (storyCritical)
+    {
+        // A rejoining player can receive the roster before any movement.
+        TryBindClientLocalEnemyForLocomotion(
+            packet.enemyNetId, record.archetypeId, record.spawnPosition,
+            Quat::CreateIdentity(), record.stableEnemyId, EnemyBindMode::NativeRoster);
+    }
 }
 
 void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet)
@@ -74329,7 +74336,7 @@ void ModMain::HandleEnemyProjectileEvent(const CoopProtocol::EnemyProjectileEven
             position,
             Quat::CreateIdentity(),
             0,
-            false);
+            EnemyBindMode::Existing);
         state = FindEnemyAuthorityByNetId(packet.enemyNetId);
     }
 
@@ -74797,7 +74804,7 @@ void ModMain::HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventP
             position,
             Quat::CreateIdentity(),
             0,
-            false);
+            EnemyBindMode::Existing);
         state = FindEnemyAuthorityByNetId(packet.enemyNetId);
     }
 
