@@ -321,6 +321,7 @@ public:
     bool ShouldBypassNpcDesireHooksBeforeSession() const;
     bool ShouldTraceNativeEntityLifecycle(EntityId entityId) const;
     void RecordNativeEntityLifecycleTrace(const char* stage, EntityId entityId, ArkNpc* npc, const char* detail);
+    void NoteNativeEnemyKill(EntityId entityId, bool scripted);
     uint64_t BeginNativeEntityRemoveTrace(EntityId entityId, bool forceRemoveNow);
     void EndNativeEntityRemoveTrace(uint64_t previousState);
     void RecordRecyclerGrenadeTrace(const char* stage, EntityId projectileEntityId, EntityId targetEntityId, uint32_t flags, const char* detail);
@@ -985,6 +986,8 @@ private:
         // Set only by the native removal callback and consumed by an
         // immediate same-position Mimic body replacement.
         float mimicReplacementOrphanUntilSeconds = -1000.0f;
+        bool nativeScriptedKillPending = false;
+        EntityId pendingNativeRemovalId = INVALID_ENTITYID;
         float remoteSpeed = 0.0f;
         float localNativeMoveSpeed = 0.0f;
         float localNativeMovementSeconds = 0.0f;
@@ -2165,6 +2168,7 @@ private:
         const Quat* rotation,
         const CoopProtocol::TestMimicStatePacket* deathPacket,
         const char* reason);
+    bool ReplayNativeScriptedEnemyKill(EntityId entityId);
     void TickPendingEnemyDeathCommits(float frameTime);
     bool BuildDialogueLeasePacket(
         CoopProtocol::DialogueLease& packet,
@@ -2462,7 +2466,7 @@ private:
     bool ShouldSuppressNetworkOriginatedCystoidExplode(EntityId entityId, const Vec3& position, const char* reason);
     bool ShouldSuppressLocalCystoidExplodeForNetworkNest(const Vec3& position, const char* reason);
     bool ShouldSuppressRemoteCystoidChildState(uint64_t archetypeId, const Vec3& position, const char* reason);
-    void DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason);
+    void DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason, bool nativeRemoval = false);
     void TickNetworkOriginatedCystoidNestTriggerZones(float frameTime);
     void TickDebugCorpsePhantom(float frameTime);
     void TickPendingDebugEnemyAbility(float frameTime);
@@ -2880,6 +2884,7 @@ private:
     void ApplyMimicStateToPuppet(const CoopProtocol::TestMimicStatePacket& packet);
     void ApplyEnemyStateToPuppet(const CoopProtocol::TestMimicStatePacket& packet);
     bool ApplyEnemyDamageRequestToHost(const CoopProtocol::EnemyDamageRequestPacket& packet);
+    bool QueueLocalEnemyNativeKillPresentation(EnemyAuthorityState& state, IEntity& entity, const char* reason);
     bool QueueLocalEnemyDeathPresentation(
         EnemyAuthorityState& state,
         IEntity& entity,

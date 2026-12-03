@@ -8377,6 +8377,13 @@ static auto s_hookFlashUIShowLoadingScreen = CFlashUI::FShowLoadingScreen.MakeHo
 static auto s_hookFlashUIHideLoadingScreen = CFlashUI::FHideLoadingScreen.MakeHook();
 static auto s_hookArkWrenchComponentKillNpc = ArkWrenchComponent::FKillNpc.MakeHook();
 static auto s_hookArkNpcOnKill = ArkNpc::FOnKill.MakeHook();
+// Ark:NPC:NpcKill and the actor method it invokes without a hit.
+static PreyFunction<void(IFlowNode*, IFlowNode::EFlowEvent, IFlowNode::SActivationInfo*)> s_npcKillFlow(0x1407790);
+static auto s_hookNpcKillFlow = s_npcKillFlow.MakeHook();
+static PreyFunction<IActor*(EntityId)> s_getArkNpcActor(0x150D030);
+static PreyFunction<void(IActor*)> s_killArkNpcActor(0x150E660);
+static thread_local unsigned s_npcKillFlowDepth = 0;
+static thread_local unsigned s_npcWrenchFinisherDepth = 0;
 static PreyFunction<void(IFlowNode*, IFlowNode::EFlowEvent, IFlowNode::SActivationInfo*)> s_physicsActionImpulseFlow(0x493010);
 static auto s_hookPhysicsActionImpulseFlow = s_physicsActionImpulseFlow.MakeHook();
 static auto s_hookArkNpcMakeUnconscious = ArkNpc::FMakeUnconscious.MakeHook();
@@ -15101,6 +15108,19 @@ static void PhysicsActionImpulseFlow_ProcessEvent_Hook(
     s_hookPhysicsActionImpulseFlow.InvokeOrig(node, event, info);
 }
 
+static void NpcKillFlow_ProcessEvent_Hook(
+    IFlowNode* node, IFlowNode::EFlowEvent event, IFlowNode::SActivationInfo* info)
+{
+    if (event != IFlowNode::eFE_Activate)
+    {
+        s_hookNpcKillFlow.InvokeOrig(node, event, info);
+        return;
+    }
+    ++s_npcKillFlowDepth;
+    s_hookNpcKillFlow.InvokeOrig(node, event, info);
+    --s_npcKillFlowDepth;
+}
+
 static void ArkNpc_OnKill_LifecycleTrace_Hook(ArkNpc* npc, bool postSerializeKill)
 {
     const EntityId entityId = ResolveNpcEntityIdForLifecycleTrace(npc);
@@ -15121,7 +15141,12 @@ static void ArkNpc_OnKill_LifecycleTrace_Hook(ArkNpc* npc, bool postSerializeKil
             entityId,
             npc,
             postSerializeKill ? "postSerialize=1" : "postSerialize=0");
+    const bool scripted = s_npcKillFlowDepth != 0;
+    if (gMod && scripted && !postSerializeKill)
+        gMod->NoteNativeEnemyKill(entityId, true);
     s_hookArkNpcOnKill.InvokeOrig(npc, postSerializeKill);
+    if (gMod && !scripted && !postSerializeKill)
+        gMod->NoteNativeEnemyKill(entityId, false);
     if (gMod)
         gMod->RecordNativeEntityLifecycleTrace(
             "ArkNpc::OnKill after",
@@ -15135,7 +15160,9 @@ static void ArkWrenchComponent_KillNpc_CoopDeath_Hook(
     ArkNpc& npc,
     unsigned weaponId)
 {
+    ++s_npcWrenchFinisherDepth;
     s_hookArkWrenchComponentKillNpc.InvokeOrig(wrench, npc, weaponId);
+    --s_npcWrenchFinisherDepth;
     if (gMod && wrench)
         gMod->OnNativeWrenchFinisherPost(*wrench, npc, weaponId);
 }
@@ -26044,6 +26071,19 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
                     !authorityState.sentDeadState &&
                     (authorityState.rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
                     (authorityState.rosterFlags & CoopProtocol::kEnemyRosterFlagRemoved) == 0;
+                // Native removal of a published body is not a level teardown or a reveal.
+                const auto roster = m_enemyRosterByNetId.find(enemyNetId);
+                if ((m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive()) &&
+                    IsGameReady() && !m_saveLoadGuardActive && !m_waitingForPostLoadContinue &&
+                    !m_pendingPostLoadResync && !m_arkLevelTransitionLoadActive &&
+                    !m_runtimeTransitionCleanupPrepared && !m_areaOverlayApplyActive &&
+                    !m_applyingRemoteCorpsePhantomResult &&
+                    roster != m_enemyRosterByNetId.end() &&
+                    roster->second.areaId == m_localLevelId &&
+                    (roster->second.flags & CoopProtocol::kEnemyRosterFlagDynamicSpawn) != 0)
+                {
+                    authorityState.pendingNativeRemovalId = removedEntityId;
+                }
                 authorityState.mimicReplacementOrphanUntilSeconds = mayReplaceMimicBody
                     ? GetNowSeconds() + 1.0f
                     : -1000.0f;
@@ -26096,6 +26136,82 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
         return;
 
     m_areaStateJournal.NoteEntityRemoved(levelName, entity);
+}
+
+void ModMain::NoteNativeEnemyKill(EntityId entityId, bool scripted)
+{
+    if (m_applyingRemoteEnemyDeathCommit || !IsEnemyReplicationGameplayReady())
+        return;
+
+    const auto binding = m_enemyNetIdsByEntity.find(entityId);
+    if (binding == m_enemyNetIdsByEntity.end())
+        return;
+    EnemyAuthorityState* state = FindEnemyAuthorityByNetId(binding->second);
+    if (!state || state->entityId != entityId)
+        return;
+
+    const bool localAreaAuthority = m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive();
+    if (scripted)
+    {
+        if (localAreaAuthority && (state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0)
+            state->nativeScriptedKillPending = true;
+        return;
+    }
+
+    if (!m_damageSyncEnabled || s_npcWrenchFinisherDepth != 0 ||
+        state->remoteLocomotionAuthority ||
+        state->authorityOwnerAccountToken != GetLocalAccountToken() ||
+        state->localDeathPresentationEpochSent == state->authorityEpoch ||
+        !gEnv || !gEnv->pEntitySystem)
+    {
+        return;
+    }
+
+    IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
+    if (!entity || !IsEnemyRuntimeControlCandidate(*entity))
+        return;
+    const ArkNpc* npc = EntityUtils::GetArkNpc(entity);
+    if (!npc || !npc->IsDead())
+        return;
+
+    // OnHit can finish before the native kill. Reuse its exact signal only if
+    // it still belongs to the hit that the NPC recorded as lethal.
+    bool published = false;
+    if (const auto recentHit = m_pendingEnemyDamageSignals.find(entityId);
+        recentHit != m_pendingEnemyDamageSignals.end())
+    {
+        const PendingEnemyDamageSignal& hit = recentHit->second;
+        if (hit.hasHitInfo && hit.expiresAt >= GetNowSeconds() &&
+            hit.packageId == npc->m_lastDamagingPackageId &&
+            hit.hitInfo.shooterId == npc->m_lastDamagingHitInfo.shooterId &&
+            hit.hitInfo.uniqueId == npc->m_lastDamagingHitInfo.uniqueId)
+        {
+            published = QueueLocalEnemyDeathPresentation(
+                *state, *entity, hit.hitInfo, "native OnKill", hit.packageId, hit.scale,
+                hit.targetHealthBeforeHit);
+        }
+    }
+    if (!published)
+        published = QueueLocalEnemyNativeKillPresentation(*state, *entity, "no exact lethal hit");
+    if (published && !localAreaAuthority)
+    {
+        SendClientEnemyAuthorityStateNow(
+            *state, CoopProtocol::kEnemyStateSourceFlagAuthorityClaim |
+                CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot,
+            "client native death state send failed");
+    }
+}
+
+bool ModMain::ReplayNativeScriptedEnemyKill(EntityId entityId)
+{
+    IActor* actor = nullptr;
+    if (!TryGuardedCall("remote native NPC actor", [entityId]() { return s_getArkNpcActor(entityId); }, actor, nullptr) ||
+        !actor)
+    {
+        return false;
+    }
+
+    return TryGuardedVoidCall("remote native NPC kill", [actor]() { s_killArkNpcActor(actor); }, nullptr);
 }
 
 void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
@@ -32772,6 +32888,7 @@ void ModMain::InitHooks()
     if (!EnvFlagEnabled("COOP_DISABLE_WRENCH_FINISHER_SYNC"))
         s_hookArkWrenchComponentKillNpc.SetHookFunc(&ArkWrenchComponent_KillNpc_CoopDeath_Hook);
 
+    s_hookNpcKillFlow.SetHookFunc(&NpcKillFlow_ProcessEvent_Hook);
     s_hookPhysicsActionImpulseFlow.SetHookFunc(&PhysicsActionImpulseFlow_ProcessEvent_Hook);
 
     if (!EnvFlagEnabled("COOP_DISABLE_PROXY_NPC_STATE_GUARD"))
@@ -58738,6 +58855,19 @@ bool ModMain::EnsureEnemyRosterAnnounced(EnemyAuthorityState& state, const char*
     packet.rosterVersion = state.rosterVersion;
     packet.flags = state.rosterFlags;
     packet.lifecycleGeneration = state.ethericDoppelgangerGeneration;
+    if ((packet.flags & CoopProtocol::kEnemyRosterFlagAlive) == 0)
+    {
+        // A death must keep the original roster identity even if a locally
+        // bound native body's GUID differs from the original sender's.
+        const auto previous = m_enemyRosterByNetId.find(state.netId);
+        if (previous != m_enemyRosterByNetId.end() &&
+            previous->second.stableEnemyId == packet.stableEnemyId &&
+            previous->second.areaId == packet.areaId &&
+            previous->second.archetypeId == packet.archetypeId)
+        {
+            packet.entityGuid = previous->second.entityGuid;
+        }
+    }
     packet.px = state.lastPosition.x;
     packet.py = state.lastPosition.y;
     packet.pz = state.lastPosition.z;
@@ -73206,7 +73336,7 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
     }
 
     if ((packet.flags & CoopProtocol::kEnemyRosterFlagRemoved) != 0)
-        DiscardRemoteEnemyBinding(packet.enemyNetId, "enemy roster removed");
+        DiscardRemoteEnemyBinding(packet.enemyNetId, "enemy roster removed", dynamicSpawn && !ethericDoppelganger);
     else if ((packet.flags & CoopProtocol::kEnemyRosterFlagAlive) == 0)
         ApplyEnemyDeathCommitToLocal(
             packet.enemyNetId,
@@ -73591,10 +73721,10 @@ void ModMain::HandleEnemyDeathPresentation(
     ++m_receivedEnemyDeathPresentationPackets;
     const bool wrenchFinisher =
         (packet.flags & CoopProtocol::kEnemyDeathPresentationFlagWrenchFinisher) != 0;
+    const bool nativeKill = (packet.flags & CoopProtocol::kEnemyDeathPresentationFlagNativeKill) != 0;
     bool materializedValuesFinite =
-        wrenchFinisher ||
-        (packet.signalValueCount > 0 &&
-            packet.signalValueCount <= CoopProtocol::kMaxEnemyDamageSignalValues);
+        packet.signalValueCount <= CoopProtocol::kMaxEnemyDamageSignalValues &&
+        (nativeKill || wrenchFinisher || packet.signalValueCount > 0);
     for (size_t i = 0; materializedValuesFinite && i < packet.signalValueCount; ++i)
     {
         materializedValuesFinite =
@@ -73614,7 +73744,7 @@ void ModMain::HandleEnemyDeathPresentation(
         std::isfinite(packet.finisherSpeedRangeFactor) &&
         std::isfinite(packet.finisherSpeedRangeMax);
     const bool finite =
-        (wrenchFinisher ? finisherPayloadFinite : damagePayloadFinite) &&
+        (nativeKill ? !wrenchFinisher : (wrenchFinisher ? finisherPayloadFinite : damagePayloadFinite)) &&
         std::isfinite(packet.hitX) && std::isfinite(packet.hitY) && std::isfinite(packet.hitZ) &&
         std::isfinite(packet.dirX) && std::isfinite(packet.dirY) && std::isfinite(packet.dirZ) &&
         std::isfinite(packet.normalX) && std::isfinite(packet.normalY) && std::isfinite(packet.normalZ) &&
@@ -73664,6 +73794,15 @@ void ModMain::HandleEnemyDeathPresentation(
         return;
     }
     CoopSerialSequence::Observe(packet.sequence, lastSequence);
+    if (const auto previous = m_enemyDeathPresentations.find(packet.enemyNetId);
+        nativeKill && previous != m_enemyDeathPresentations.end() &&
+        previous->second.stableEnemyId == packet.stableEnemyId &&
+        previous->second.enemyArchetypeId == packet.enemyArchetypeId &&
+        previous->second.authorityEpoch == packet.authorityEpoch)
+    {
+        // Do not replace an already accepted exact hit or repeat this kill.
+        return;
+    }
     m_enemyDeathPresentations[packet.enemyNetId] = packet;
 
     const Vec3 position(packet.entityX, packet.entityY, packet.entityZ);
@@ -73686,6 +73825,13 @@ void ModMain::HandleEnemyDeathPresentation(
     {
         ++m_appliedEnemyDeathPresentationPackets;
         m_pendingEnemyDeathCommits.erase(packet.enemyNetId);
+    }
+    else if (nativeKill)
+    {
+        PendingEnemyDeathCommit& pending = m_pendingEnemyDeathCommits[packet.enemyNetId];
+        pending.archetypeId = packet.enemyArchetypeId;
+        pending.position = position;
+        pending.rotation = rotation;
     }
     m_lastEnemyDeathPresentationEvent =
         std::string(applied ? "applied" : "cached") +
@@ -89400,7 +89546,14 @@ ModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(IEntity& entity
 
     const bool deathCommitted = HasCommittedEnemyDeath(netId, stableEnemyId, archetypeId);
     EnemyAuthorityState& state = m_enemyAuthorities[netId];
+    const bool sameBody = state.entityId == entityId;
     state.entityId = entityId;
+    // A native deletion can leave its old body discoverable until deletion
+    // finishes. Only a different body cancels the pending removal.
+    if (state.pendingNativeRemovalId != entityId)
+        state.pendingNativeRemovalId = INVALID_ENTITYID;
+    if (!sameBody)
+        state.nativeScriptedKillPending = false;
     state.netId = netId;
     if (!adoptedMimicReplacementIdentity &&
         state.mimicReplacementOrphanUntilSeconds > -999.0f &&
@@ -89443,6 +89596,8 @@ ModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(IEntity& entity
     uint32_t rosterFlags = BuildEnemyRosterFlags(entity);
     if (deathCommitted)
         rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
+    if (sameBody && (state.rosterFlags & CoopProtocol::kEnemyRosterFlagScriptedKill) != 0)
+        rosterFlags = (rosterFlags & ~CoopProtocol::kEnemyRosterFlagAlive) | CoopProtocol::kEnemyRosterFlagScriptedKill;
     if (raisedSourceIt != m_enemyRaisedFromCorpseSourcesByEntity.end())
         rosterFlags |= CoopProtocol::kEnemyRosterFlagRaisedFromCorpse;
     if (ethericSourceIt != m_enemyEthericDoppelgangerSourcesByEntity.end())
@@ -89708,7 +89863,7 @@ void ModMain::ScanLocalEnemyAuthorityRegistry(const char* statusPrefix)
     for (auto& entry : m_enemyAuthorities)
     {
         EnemyAuthorityState& state = entry.second;
-        if (state.entityId == INVALID_ENTITYID)
+        if (state.entityId == INVALID_ENTITYID || state.pendingNativeRemovalId != INVALID_ENTITYID)
             continue;
 
         IEntity* entity = gEnv->pEntitySystem->GetEntity(state.entityId);
@@ -90314,6 +90469,44 @@ void ModMain::DrawNpcDebugLine(const char* label, EntityId entityId, uint64_t ne
         entity->GetFlags(),
         static_cast<unsigned long long>(archetypeId),
         archetypeName);
+}
+
+bool ModMain::QueueLocalEnemyNativeKillPresentation(EnemyAuthorityState& state, IEntity& entity, const char* reason)
+{
+    if (!m_hasRemoteEndpoint || state.netId == 0 || state.stableEnemyId == 0 || state.archetypeId == 0)
+        return false;
+
+    CoopProtocol::EnemyDeathPresentationPacket packet = {};
+    packet.sequence = CoopSerialSequence::Advance(m_enemyDeathPresentationSequence);
+    packet.worldEpoch = m_localWorldEpoch;
+    packet.levelId = m_localLevelId;
+    packet.enemyNetId = state.netId;
+    packet.stableEnemyId = state.stableEnemyId;
+    packet.enemyArchetypeId = state.archetypeId;
+    packet.authorityOwnerAccountToken = state.authorityOwnerAccountToken;
+    packet.authorityEpoch = state.authorityEpoch;
+    packet.flags = CoopProtocol::kEnemyDeathPresentationFlagNativeKill;
+    if (entity.IsHidden())
+        packet.flags |= CoopProtocol::kEnemyDeathPresentationFlagAuthorityHidden;
+    const Vec3 position = entity.GetWorldPos();
+    const Quat rotation = entity.GetWorldRotation();
+    packet.entityX = position.x;
+    packet.entityY = position.y;
+    packet.entityZ = position.z;
+    packet.entityQw = rotation.w;
+    packet.entityQx = rotation.v.x;
+    packet.entityQy = rotation.v.y;
+    packet.entityQz = rotation.v.z;
+
+    if (!SendEnemyDeathPresentationTo(packet, m_remoteAddress, m_remotePort, "native kill presentation send failed"))
+        return false;
+
+    state.localDeathPresentationEpochSent = state.authorityEpoch;
+    m_lastEnemyDeathPresentationEvent = "sent native kill seq=" + std::to_string(packet.sequence) +
+        " net=" + std::to_string(packet.enemyNetId) + " epoch=" + std::to_string(packet.authorityEpoch) +
+        " reason=" + reason;
+    AppendEnemySyncTrace("death_presentation", m_lastEnemyDeathPresentationEvent);
+    return true;
 }
 
 bool ModMain::QueueLocalEnemyWrenchFinisherPresentation(
