@@ -17,6 +17,7 @@ def main():
         return source[first:source.index(end, first)]
 
     access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
+    deep_storage_ids = section("constexpr char kDeepStorageLevel[]", "constexpr int kLevelTransitionDestinationToken")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
@@ -24,6 +25,9 @@ def main():
     relay = section("    const bool crossAreaStory = IsCrossAreaStoryPayload(packet.payloadType", "\n}\n")
     coral = section("void ModMain::SerializeCoralQuestScans(", "bool ModMain::IsLocalStoryUtilityComponent(")
     coral_receive = section("bool ModMain::ApplyStoryEventMutation(", "    ArkPlayer* player =")
+    vault_wait = section("bool ModMain::IsDataVaultWaitingForAlex(", "    auto* entities = gEnv->pEntitySystem;")
+    reset_plot = section("void ModMain::ResetDeepStoragePlot(", "bool ModMain::EnsureDeepStorageForPlot(")
+    alex_started = section("void ModMain::OnDeepStorageAlexStarted(", "    if (ShouldSuppressDialogueStoryEvent(id))")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
@@ -44,6 +48,8 @@ using CoopProtocol::PacketType;
 using CoopProtocol::StoryEventPacket;
 enum class CoopNetworkMode { Off, Host, Client };
 enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED };
+enum class EArkConversationStatus { started, completed, interrupted };
+struct ArkResponseManager {};
 constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
 constexpr int eST_SaveGame = 1;
 enum class SerializationMode { Read, Write };
@@ -85,6 +91,10 @@ bool gameReady = true;
 bool IsGameReady() { return gameReady; }
 void LogCoop(const std::string&) {}
 std::string StatusToken(const std::string& value) { return value; }
+int entities = 1;
+struct { int* pEntitySystem = &entities; } engine;
+auto* gEnv = &engine;
+uint64_t HashLevelName(const std::string&) { return 414; }
 
 struct RemotePeerSession
 {
@@ -127,6 +137,15 @@ struct ModMain
     ArkObjectiveComponent objective;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
+    uint32_t m_deepStorageLockdownEpoch = 0;
+    bool m_pendingDeepStorageLockdown = false;
+    bool m_pendingDeepStorageLockdownBroadcast = false;
+    float m_deepStorageAlexStartWait = 0.0f;
+    bool m_deepStorageAlexPlaying = false;
+    uint32_t m_dataVaultReleaseEpoch = 0;
+    bool m_pendingDataVaultRelease = false;
+    int nativeCabinRuns = 0;
+    int nativePartyTravelRequests = 0;
     std::set<uint64_t> m_appliedStoryEventIds;
     std::vector<StoryEventPacket> m_pendingSharedAccessGrants;
     std::vector<StoryEventPacket> sent;
@@ -143,6 +162,14 @@ struct ModMain
     bool RecordCoralQuestScan(uint64_t, bool);
     void ApplyPendingCoralQuestScans();
     bool ApplyStoryEventMutation(const StoryEventPacket&, std::string&);
+    bool EnsureDeepStorageForPlot() { ++nativePartyTravelRequests; return true; }
+    bool IsDataVaultWaitingForAlex(float);
+    bool PlayPendingDataVaultRelease(float);
+    void ResetDeepStoragePlot();
+    void OnDeepStorageAlexStarted();
+    void OnLocalStoryConversationStatusChanged(ArkResponseManager*, uint64_t, int, bool, const char*);
+    bool IsLocalStoryResponseManager(ArkResponseManager*) const { return true; }
+    bool IsValidStoryConversationStatus(int) const { return true; }
     bool IsClientAreaAuthorityActive() const { return false; }
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
@@ -183,7 +210,15 @@ struct ModMain
     void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
     void FlushSharedAccessGrants();
 };
-""" + access + send + coral + broadcast + coral_receive + r"""
+""" + deep_storage_ids + access + send + coral + broadcast + reset_plot + vault_wait + r"""
+    m_pendingDataVaultRelease = false;
+    ++nativeCabinRuns;
+    return false;
+}
+""" + alex_started + r"""
+    (void)reason;
+}
+""" + coral_receive + r"""
     nativeApply.push_back(packet);
     return true;
 }
@@ -346,8 +381,8 @@ int main()
     assert(scanner.RecordCoralQuestScan(a, false));
     assert(!scanner.RecordCoralQuestScan(a, false));
     assert(scanner.sent.size() == 1);
-    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, 123, 1));
-    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, a, 2));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, 123, 1, 0));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, a, 2, 0));
     observer.m_localLevelName = "campaign/station/lobby";
     observer.m_saveLoadGuardActive = true;
     observer.m_arkLevelTransitionLoadActive = true;
@@ -385,6 +420,69 @@ int main()
     assert(scanner.m_coralQuestScans == 1 && nativeCoralPulses == 2);
     assert(!scanner.RecordCoralQuestScan(a, false));
     assert(scanner.RecordCoralQuestScan(b, false));
+
+    ModMain vaultSource;
+    ModMain latePeer;
+    vaultSource.m_localLevelId = HashLevelName(kDeepStorageLevel);
+    assert(!IsCrossAreaStoryEvent(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0,
+        kStoryEventFlagDeepStorageLockdown));
+    assert(!IsCrossAreaStoryEvent(kStoryEventTaskCompleted, kDataVaultEscapeTask, 2, 0));
+    assert(vaultSource.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1,
+        kStoryEventFlagDeepStorageLockdown, "native Alex lockdown"));
+    assert(vaultSource.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kDataVaultEscapeTask, 2,
+        kStoryEventFlagDataVaultRelease, "native vault button"));
+    const auto lockdown = vaultSource.sent.front();
+    auto release = vaultSource.sent.back();
+    latePeer.m_saveLoadGuardActive = true;
+    latePeer.m_arkLevelTransitionLoadActive = true;
+    latePeer.m_pendingPostLoadResync = true;
+    latePeer.HandleStoryEvent(lockdown);
+    latePeer.HandleStoryEvent(release);
+    latePeer.PlayPendingDataVaultRelease(100.0f);
+    assert(latePeer.m_pendingDataVaultRelease && latePeer.m_pendingDeepStorageLockdown &&
+        latePeer.nativeCabinRuns == 0 && latePeer.nativePartyTravelRequests == 0);
+
+    latePeer.m_saveLoadGuardActive = false;
+    latePeer.m_arkLevelTransitionLoadActive = false;
+    latePeer.m_pendingPostLoadResync = false;
+    latePeer.m_localLevelName = kDeepStorageLevel;
+    latePeer.m_pendingDeepStorageLockdown = false; // Native graph consumes lockdown.
+    latePeer.m_deepStorageAlexStartWait = kDeepStorageAlexStartTimeout;
+    latePeer.PlayPendingDataVaultRelease(1.0f);
+    assert(latePeer.nativeCabinRuns == 0);
+    latePeer.OnDeepStorageAlexStarted();
+    latePeer.PlayPendingDataVaultRelease(100.0f);
+    assert(latePeer.nativeCabinRuns == 0); // Active dialogue has no timeout.
+    latePeer.OnLocalStoryConversationStatusChanged(nullptr, kDeepStorageLockdownAlex,
+        static_cast<int>(EArkConversationStatus::completed), true, "native dialogue");
+    latePeer.PlayPendingDataVaultRelease(1.0f);
+    assert(latePeer.nativeCabinRuns == 1 && !latePeer.m_pendingDataVaultRelease);
+    ++release.eventId;
+    latePeer.HandleStoryEvent(release);
+    latePeer.PlayPendingDataVaultRelease(1.0f);
+    assert(latePeer.nativeCabinRuns == 1);
+
+    latePeer.ResetDeepStoragePlot();
+    latePeer.m_saveLoadGuardActive = true; // Real save rewind, not travel.
+    latePeer.m_appliedStoryEventIds.clear();
+    latePeer.HandleStoryEvent(lockdown);
+    latePeer.HandleStoryEvent(release);
+    assert(!latePeer.m_pendingDataVaultRelease && !latePeer.m_pendingDeepStorageLockdown);
+    assert(latePeer.m_lastStoryEvent == "drop_cross_area_story_during_save_load");
+    latePeer.m_saveLoadGuardActive = false;
+    ++latePeer.m_localWorldEpoch;
+    latePeer.HandleStoryEvent(release);
+    assert(!latePeer.m_pendingDataVaultRelease);
+
+    ModMain offsite;
+    offsite.m_localLevelName = "campaign/executive/arboretum";
+    auto wrongLevel = release;
+    wrongLevel.levelId = 12;
+    offsite.HandleStoryEvent(wrongLevel);
+    assert(!offsite.m_pendingDataVaultRelease && !offsite.PlayPendingDataVaultRelease(1.0f));
+    offsite.HandleStoryEvent(release);
+    assert(offsite.PlayPendingDataVaultRelease(1.0f) && offsite.nativePartyTravelRequests == 1);
+    assert(offsite.nativeCabinRuns == 0);
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -396,7 +494,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Shared access and Coral: routing, native scan deduplication, area-load replay and rewind passed")
+    print("Cross-area story: access, unique Coral scans, Alex-before-cabin order and rewind passed")
 
 
 if __name__ == "__main__":
