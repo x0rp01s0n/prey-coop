@@ -19,7 +19,6 @@ def main():
     cargo_ids = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId")
     voice_ids = section("static constexpr uint64_t kDeepStorageVoiceUnlockEventId", "\n\n")
     access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
-    voice_callback = section("void ModMain::OnLocalStoryRemoteEventTriggered(", "bool ModMain::OnLocalMainLiftOutageRemoteEvent(")
     coalescing = section("bool IsSupersedableStoryPacket(", "ReliableSemanticKey BuildReliableSemanticKey(")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
@@ -35,6 +34,9 @@ def main():
         "    if (packet.eventKind == CoopProtocol::kStoryEventGlobalBool)")
     coral_topic_filter = section("bool CoralScanNodeMatchesTopic(", "bool ActivateCoralQuestOutput(")
     gathering_echoes_filter = section("static bool ReadStoryRemoteEventNodeId(", "bool ActivateGatheringEchoesSampleOutput(")
+    cook = section("static constexpr char kCookIntroLevel[]", "static IFlowGraph* FindCookIntroGraph(")
+    remote_send = section("bool ModMain::CanPlayNativeCookIntro()", "bool ModMain::OnLocalMainLiftOutageRemoteEvent(")
+    flow_hook = section("void FlowVoidOutput_Hook(", "void ArkObjectiveComponent_Serialize_Hook(")
     handle_retry = section(
         "    if (!applied)\n    {\n        static constexpr uint16_t kMaxPendingStoryApplyRetries",
         "        const bool missingDialogueSpeaker =")
@@ -61,6 +63,7 @@ def main():
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -71,15 +74,21 @@ using TFlowNodeId = uint16_t;
 using TFlowPortId = uint8_t;
 enum class CoopNetworkMode { Off, Host, Client };
 """ + voice_ids + r"""
+""" + cook + r"""
 struct StoryRemoteEventWhitelistEntry
 {
     uint64_t id = 0;
     const char* name = "";
 };
 static constexpr StoryRemoteEventWhitelistEntry kDeepStorageVoiceUnlockEntry{ kDeepStorageVoiceUnlockEventId, "" };
+static constexpr StoryRemoteEventWhitelistEntry kCookIntroStartEntry{ kCookIntroStartEventId, "" };
 const StoryRemoteEventWhitelistEntry* FindStoryRemoteEventById(uint64_t id)
 {
-    return id == kDeepStorageVoiceUnlockEventId ? &kDeepStorageVoiceUnlockEntry : nullptr;
+    if (id == kDeepStorageVoiceUnlockEventId)
+        return &kDeepStorageVoiceUnlockEntry;
+    if (id == kCookIntroStartEventId)
+        return &kCookIntroStartEntry;
+    return nullptr;
 }
 struct CArkFlowGraphManager
 {
@@ -93,17 +102,10 @@ CArkFlowGraphManager* GetStoryFlowGraphManagerForCoop()
 {
     return flowGraphManagerReady ? &gFakeFlowGraphManager : nullptr;
 }
-bool ActivateRegisteredStoryRemoteEventById(uint64_t eventId, std::string& reason)
-{
-    if (eventId == kDeepStorageVoiceUnlockEventId && !voiceUnlockEventRegistered)
-    {
-        reason = "registered_story_remote_event_not_found";
-        return false;
-    }
-    ++voiceUnlockActivations;
-    reason = "activated_nodes_1";
-    return true;
-}
+struct IFlowGraph;
+bool activateCookGraph = true;
+bool cookGraphLoaded = true;
+bool ActivateRegisteredStoryRemoteEventById(uint64_t eventId, std::string& reason, const IFlowGraph* expectedGraph = nullptr);
 bool gatheringEchoesGraphReady = true;
 std::vector<uint64_t> gatheringEchoesActivations;
 bool ActivateGatheringEchoesSampleOutput(uint64_t sampleId)
@@ -191,6 +193,7 @@ struct IFlowGraph
     std::vector<SInputPortConfig> inputPorts;
     std::vector<SOutputPortConfig> outputPorts;
     std::vector<TFlowInputData> inputValues;
+    int nativeOutputs = 0;
     EFlowGraphType GetType() const { return type; }
     const char* GetNodeTypeName(TFlowNodeId) const { return nodeTypeName; }
     void GetNodeConfiguration(TFlowNodeId, SFlowNodeConfig& cfg) const
@@ -203,6 +206,56 @@ struct IFlowGraph
         return port < inputValues.size() ? &inputValues[port] : nullptr;
     }
 };
+IFlowGraph cookGraph{
+    IFlowGraph::eFGT_Default,
+    "Ark:RemoteEvent",
+    {},
+    {},
+    { TFlowInputData{ std::to_string(kCookIntroStartEventId), true } },
+    0
+};
+struct SFlowSystemVoid {};
+namespace NFlowSystemUtils { template<class T> struct Wrapper {}; }
+struct FlowOutputHook
+{
+    void InvokeOrig(IFlowGraph* graph, SFlowAddress, NFlowSystemUtils::Wrapper<SFlowSystemVoid>) { ++graph->nativeOutputs; }
+} s_hookFlowVoidOutput;
+uint32_t s_localCoralScanMarker = 0;
+bool IsCoralQuestOutput(const IFlowGraph&, SFlowAddress) { return false; }
+IFlowGraph* FindCookIntroGraph() { return cookGraphLoaded ? &cookGraph : nullptr; }
+enum class EArkConversationStatus { not_started, started, interrupted, completed };
+bool TryReadStoryConversationStatus(EArkConversationStatus current, uint64_t id, int& status, const char*, std::string*)
+{
+    assert(id == kCookIntroConversation);
+    status = static_cast<int>(current);
+    return true;
+}
+bool ActivateRegisteredStoryRemoteEventById(uint64_t eventId, std::string& reason, const IFlowGraph* expectedGraph)
+{
+    if (eventId == kDeepStorageVoiceUnlockEventId)
+    {
+        assert(!expectedGraph);
+        if (!voiceUnlockEventRegistered)
+        {
+            reason = "registered_story_remote_event_not_found";
+            return false;
+        }
+        ++voiceUnlockActivations;
+        reason = "activated_nodes_1";
+        return true;
+    }
+    assert(eventId == kCookIntroStartEventId && expectedGraph == &cookGraph);
+    if (activateCookGraph)
+    {
+        ++cookGraph.nativeOutputs;
+        reason = "activated_nodes_1";
+    }
+    else
+    {
+        reason = "registered_presentation_graph_not_found";
+    }
+    return activateCookGraph;
+}
 constexpr int eST_SaveGame = 1;
 enum class SerializationMode { Read, Write };
 struct TSerialize
@@ -261,6 +314,7 @@ struct ModMain
     int m_socket = 1;
     bool m_hasRemoteEndpoint = true;
     bool m_applyingRemoteStoryEvent = false;
+    bool m_mirroringCookIntro = false;
     bool m_remoteMainLiftPresentationActive = false;
     bool m_saveLoadGuardActive = false;
     bool m_pendingPostLoadResync = false;
@@ -297,6 +351,7 @@ struct ModMain
     std::vector<StoryEventPacket> nativeApply;
     bool nativeTurretsReady = false;
     std::vector<uint64_t> nativeBayCompletionDescriptions;
+    EArkConversationStatus conversationStatus = EArkConversationStatus::not_started;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
     std::vector<uint32_t> queuedAddresses;
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
@@ -313,6 +368,9 @@ struct ModMain
     bool RecordGatheringEchoesSample(uint64_t, bool);
     bool ApplyStoryEventMutation(const StoryEventPacket&, std::string&);
     bool IsClientAreaAuthorityActive() const { return false; }
+    EArkConversationStatus GetStoryResponseManager() const { return conversationStatus; }
+    bool CanPlayNativeCookIntro() const;
+    void OnLocalStoryRemoteEventTriggered(uint64_t, const char*);
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
     uint64_t GetLocalAccountToken() const { return 42; }
@@ -345,7 +403,6 @@ struct ModMain
     }
     bool QueueLocalStoryEventForHook(uint16_t, uint64_t, int32_t, uint16_t, const char*,
         const char* = nullptr, uint64_t = 0, uint64_t = 0, uint16_t = 0, int32_t = 0);
-    void OnLocalStoryRemoteEventTriggered(uint64_t, const char*);
     bool SendReliablePayloadTo(uint16_t, const void*, uint16_t, uint32_t, uint16_t, const char*);
     void HandleStoryEvent(const StoryEventPacket&);
     void DispatchStoryEvent(PacketType, const uint8_t*, uint16_t);
@@ -355,7 +412,8 @@ struct ModMain
     void EndCoopLoadGuardCoralCleanup(bool loadFailed);
     void EndCoopLoadGuardStoryCleanup(bool loadFailed);
 };
-""" + cargo_ids + access + coral_topic_filter + gathering_echoes_filter + send + voice_callback + coral + gathering_echoes + broadcast + coral_receive + r"""
+ModMain* gMod = nullptr;
+""" + cargo_ids + access + coral_topic_filter + gathering_echoes_filter + send + coral + gathering_echoes + broadcast + remote_send + flow_hook + coral_receive + r"""
 """ + remote_event_apply + r"""
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
         nativeTurretsReady = packet.count != 0;
@@ -589,6 +647,52 @@ int main()
     scanner.HandleStoryEvent(observer.sent.back());
     scanner.ApplyPendingCoralQuestScans();
     assert(scanner.m_coralQuestScans == 1 && nativeCoralPulses == 2);
+
+    ModMain cookInitiator;
+    cookInitiator.m_localLevelName = kCookIntroLevel;
+    cookInitiator.m_localLevelId = 42;
+    cookInitiator.sameAreaReady = true;
+    gMod = &cookInitiator;
+    FlowVoidOutput_Hook(&cookGraph, {0, 0, true}, {});
+    FlowVoidOutput_Hook(&cookGraph, {0, 0, true}, {});
+    assert(cookGraph.nativeOutputs == 1 && cookInitiator.sent.size() == 1);
+    const auto introPacket = cookInitiator.sent.front();
+    assert(introPacket.eventKind == kStoryEventRemoteEvent && introPacket.targetId == kCookIntroStartEventId);
+    assert(!IsCrossAreaStoryEvent(introPacket.eventKind, introPacket.targetId, introPacket.count));
+
+    ModMain cookListener;
+    cookListener.m_localLevelName = kCookIntroLevel;
+    cookListener.m_localLevelId = cookInitiator.m_localLevelId;
+    cookListener.sameAreaReady = true;
+    cookListener.m_applyingRemoteStoryEvent = true;
+    std::string detail;
+    cookGraphLoaded = false;
+    assert(!cookListener.ApplyStoryEventMutation(introPacket, detail) && !cookListener.m_mirroringCookIntro);
+    cookGraphLoaded = true;
+    activateCookGraph = false;
+    assert(!cookListener.ApplyStoryEventMutation(introPacket, detail) && !cookListener.m_mirroringCookIntro);
+    activateCookGraph = true;
+    assert(cookListener.ApplyStoryEventMutation(introPacket, detail) && cookListener.m_mirroringCookIntro);
+    assert(cookListener.ApplyStoryEventMutation(introPacket, detail) && cookGraph.nativeOutputs == 2);
+    cookListener.m_applyingRemoteStoryEvent = false;
+    gMod = &cookListener;
+    FlowVoidOutput_Hook(&cookGraph, {0, 0, true}, {});
+    assert(cookGraph.nativeOutputs == 2 && cookListener.sent.empty());
+
+    assert(!cookListener.QueueLocalStoryEventForHook(kStoryEventGlobalBool, 1546502705, 1, 0, "card shown"));
+    assert(!cookListener.QueueLocalStoryEventForHook(kStoryEventGlobalBool, 1391021953, 1, 0, "waiting for award"));
+    assert(!cookListener.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, 12889009725031931472ULL, 2, 0, "talk completed"));
+    assert(!cookListener.QueueLocalStoryEventForHook(kStoryEventTaskActivated, 844024417275571221ULL, 0, 0, "fetch award"));
+    assert(cookListener.QueueLocalStoryEventForHook(kStoryEventGrantKeycard, 844024417296040047ULL, 1, 0, "native card pickup"));
+
+    ModMain alreadyPlaying;
+    alreadyPlaying.m_localLevelName = kCookIntroLevel;
+    alreadyPlaying.m_localLevelId = cookInitiator.m_localLevelId;
+    alreadyPlaying.conversationStatus = EArkConversationStatus::started;
+    assert(alreadyPlaying.ApplyStoryEventMutation(introPacket, detail));
+    assert(!alreadyPlaying.m_mirroringCookIntro && cookGraph.nativeOutputs == 2);
+    alreadyPlaying.m_localLevelName = "campaign/executive/arboretum";
+    assert(!alreadyPlaying.ApplyStoryEventMutation(introPacket, detail) && cookGraph.nativeOutputs == 2);
     assert(!scanner.RecordCoralQuestScan(a, false));
     assert(scanner.RecordCoralQuestScan(b, false));
 
@@ -1262,7 +1366,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans, Gathering Echoes, Deep Storage voice lock and rewind passed")
+    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans, Gathering Echoes, Deep Storage voice lock, Cook intro and rewind passed")
 
 
 if __name__ == "__main__":
