@@ -53,6 +53,12 @@ bool IsGameReady() { return gameReady; }
 void LogCoop(const std::string&) {}
 std::string StatusToken(const std::string& value) { return value; }
 bool IsKnownSameLevel(const std::string& a, const std::string& b) { return a == b; }
+template<class Callback>
+bool TryGuardedVoidCall(const char*, Callback callback, void*)
+{
+    callback();
+    return true;
+}
 bool TryReadStoryTaskState(const ArkObjectiveComponent* objectives, uint64_t, int& state, const char*, void*)
 {
     state = static_cast<int>(objectives->taskState);
@@ -105,11 +111,22 @@ struct IEntityFlowGraphProxy
     IEntityFlowGraphProxy* GetProxy(int type) { return type == ENTITY_PROXY_FLOWGRAPH ? this : nullptr; }
 };
 IFlowGraph cargoGraph;
+struct ArkLevelTransitionDoor
+{
+    bool inaccessible = true;
+    bool locked = true;
+    int refreshes = 0;
+    void SetInaccessible(bool value) { inaccessible = value; ++refreshes; }
+} lifeSupportDoor;
 struct EntitySystem
 {
     IEntityFlowGraphProxy proxy{&cargoGraph};
-    EntityId FindEntityByGuid(uint64_t guid) { return guid == kCargoBayLifeSupportDoor ? 7 : guid == kCargoBayTransitionsGraph ? 8 : 0; }
-    IEntityFlowGraphProxy* GetEntity(EntityId id) { return id == 8 ? &proxy : nullptr; }
+    IEntityFlowGraphProxy liftEntity;
+    EntityId FindEntityByGuid(uint64_t guid)
+    {
+        return guid == kCargoBayLifeSupportDoor ? 7 : guid == kCargoBayTransitionsGraph ? 8 : guid == kLifeSupportLobbyDoorGuid ? 9 : 0;
+    }
+    IEntityFlowGraphProxy* GetEntity(EntityId id) { return id == 8 ? &proxy : id == 9 ? &liftEntity : nullptr; }
 } entities;
 struct GameEnvironment { EntitySystem* pEntitySystem; } environment{&entities};
 GameEnvironment* gEnv = &environment;
@@ -136,6 +153,7 @@ struct ModMain
     bool m_saveLoadGuardActive = false;
     bool m_pendingPostLoadResync = false;
     bool m_arkLevelTransitionLoadActive = false;
+    bool applySucceeds = true;
     bool sameAreaReady = false;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
@@ -169,9 +187,15 @@ struct ModMain
     uint64_t CurrentHostSaveKeyHash() const { return save; }
     uint64_t GetLocalAccountToken() const { return 42; }
     ArkObjectiveComponent* GetStoryObjectiveComponent() { return &objectives; }
+    ArkLevelTransitionDoor* QueryLevelTransitionDoor(IEntityFlowGraphProxy& entity) const
+    {
+        return &entity == &entities.liftEntity ? &lifeSupportDoor : nullptr;
+    }
     bool ApplyStoryEventMutation(const StoryEventPacket& packet, std::string& detail)
     {
         assert(m_applyingRemoteStoryEvent);
+        if (!applySucceeds)
+            return false;
         nativeApply.push_back(packet);
         detail = "applied_story";
         return true;
@@ -215,8 +239,8 @@ struct ModMain
 """ + access + send + broadcast + receive + r"""
     std::string detail;
 """ + apply + r"""
-    assert(applied);
-    m_appliedStoryEventIds.insert(packet.eventId);
+    if (applied)
+        m_appliedStoryEventIds.insert(packet.eventId);
 }
 
 void ModMain::DispatchStoryEvent(PacketType type, const uint8_t* payload, uint16_t payloadSize)
@@ -450,6 +474,93 @@ int main()
     ++rewind.m_localWorldEpoch;
     rewind.HandleStoryEvent(departing.sent.front());
     assert(rewind.nativeApply.empty() && cargoGraph.activations.size() == 1);
+
+    const std::tuple<uint16_t, uint64_t, int32_t> completion[] = {
+        {kStoryEventGlobalBool, kDeepStorageLockdownToken, 0},
+        {kStoryEventGlobalBool, kPowerPlantRebootedToken, 1},
+        {kStoryEventGlobalBool, kReactorRebootedToken, 1},
+        {kStoryEventTaskCompleted, kCompleteReactorSequenceTask, 2},
+        {kStoryEventTaskCompleted, kRebootPlantTask, 2},
+        {kStoryEventObjectiveCompleted, kRebootObjective, completed},
+        {kStoryEventObjectiveDescription, kRebootCompletionDescription, 1},
+    };
+    for (bool hostReboots : {false, true})
+    {
+        ModMain powerPlant;
+        powerPlant.m_networkMode = hostReboots ? CoopNetworkMode::Host : CoopNetworkMode::Client;
+        powerPlant.m_localLevelId = HashCanonicalLevelName(kPowerPlantLevel);
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1, 0, "lockdown starts"));
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, 123, 1, 0, "unrelated breaker"));
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventTaskActivated, kRebootPlantTask, 1, 0, "reboot begins"));
+        for (const auto& [kind, id, value] : completion)
+            assert(powerPlant.QueueLocalStoryEventForHook(kind, id, value, 0, "native reboot completion"));
+
+        ModMain lifeSupport;
+        lifeSupport.m_networkMode = hostReboots ? CoopNetworkMode::Client : CoopNetworkMode::Host;
+        lifeSupport.m_localLevelName = kLifeSupportLevel;
+        lifeSupport.m_arkLevelTransitionLoadActive = true;
+        lifeSupport.m_saveLoadGuardActive = true;
+        lifeSupport.m_pendingPostLoadResync = true;
+        lifeSupport.save += 1;
+        lifeSupportDoor = {};
+        for (const auto& event : powerPlant.sent)
+        {
+            ReliableEnvelopePacket envelope;
+            envelope.payloadType = wireKind;
+            envelope.payloadSize = sizeof(event);
+            std::memcpy(envelope.payload, &event, sizeof(event));
+            assert(!lifeSupport.RetireDuringLoad(envelope));
+            lifeSupport.DispatchStoryEvent(PacketType::StoryEvent, envelope.payload, envelope.payloadSize);
+            assert(lifeSupport.m_lastStoryEvent == "deferred_reactor_completion_during_area_load");
+        }
+        assert(lifeSupport.m_pendingAreaStoryEvents.size() == 7);
+        assert(lifeSupport.nativeApply.empty() && lifeSupportDoor.inaccessible && lifeSupportDoor.refreshes == 0);
+
+        lifeSupport.m_arkLevelTransitionLoadActive = false;
+        lifeSupport.m_saveLoadGuardActive = false;
+        lifeSupport.FlushSharedAccessGrants();
+        assert(lifeSupport.nativeApply.empty() && lifeSupportDoor.inaccessible);
+        lifeSupport.m_pendingPostLoadResync = false;
+        lifeSupport.FlushSharedAccessGrants();
+        assert(lifeSupport.m_pendingAreaStoryEvents.empty() && lifeSupport.nativeApply.size() == 7);
+        assert(!lifeSupportDoor.inaccessible && lifeSupportDoor.locked && lifeSupportDoor.refreshes == 1);
+        for (size_t i = 0; i < powerPlant.sent.size(); ++i)
+        {
+            assert(lifeSupport.nativeApply[i].eventId == powerPlant.sent[i].eventId);
+            lifeSupport.HandleStoryEvent(powerPlant.sent[i]);
+        }
+        assert(lifeSupport.nativeApply.size() == 7 && lifeSupportDoor.refreshes == 1);
+
+        ModMain unrelatedArea;
+        unrelatedArea.HandleStoryEvent(powerPlant.sent.front());
+        assert(unrelatedArea.nativeApply.size() == 1 && lifeSupportDoor.refreshes == 1);
+
+        ModMain olderSave;
+        olderSave.m_localLevelName = kLifeSupportLevel;
+        olderSave.m_saveLoadGuardActive = true;
+        olderSave.HandleStoryEvent(powerPlant.sent.front());
+        assert(olderSave.m_lastStoryEvent == "drop_reactor_completion_during_save_load");
+        olderSave.m_saveLoadGuardActive = false;
+        ++olderSave.m_localWorldEpoch;
+        olderSave.HandleStoryEvent(powerPlant.sent.front());
+        assert(olderSave.nativeApply.empty() && olderSave.m_pendingAreaStoryEvents.empty() && lifeSupportDoor.refreshes == 1);
+
+        ModMain ready;
+        ready.m_localLevelName = kLifeSupportLevel;
+        lifeSupportDoor = {};
+        ready.applySucceeds = false;
+        ready.HandleStoryEvent(powerPlant.sent.front());
+        assert(lifeSupportDoor.inaccessible && lifeSupportDoor.refreshes == 0);
+        ready.applySucceeds = true;
+        ready.HandleStoryEvent(powerPlant.sent.front());
+        assert(!lifeSupportDoor.inaccessible && lifeSupportDoor.locked && lifeSupportDoor.refreshes == 1);
+
+        powerPlant.m_saveLoadGuardActive = true;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "restored token"));
+        powerPlant.m_saveLoadGuardActive = false;
+        powerPlant.m_localLevelId = HashCanonicalLevelName(kLifeSupportLevel);
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "wrong source area"));
+    }
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -461,7 +572,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Cross-area story: credential routing and Cargo Bay early exit, relay, native branch, area load and rewind passed")
+    print("Cross-area story: credentials, Cargo Bay early exit and reactor completion passed (relay, native branch, area load and rewind)")
 
 
 if __name__ == "__main__":
