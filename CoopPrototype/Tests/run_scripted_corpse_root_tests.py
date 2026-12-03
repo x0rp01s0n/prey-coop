@@ -70,20 +70,40 @@ struct Quat
 };
 struct pe_status_pos { Vec3 pos{ZERO}; Quat q{IDENTITY}; };
 struct pe_status_awake {};
+struct pe_status_nparts {};
+struct pe_action_reset { int bClearContacts = 1; };
+struct pe_action_set_velocity { int ipart = -1; Vec3 v{1}, w{1}; };
 struct pe_action_awake { int bAwake = 1; };
 unsigned engineCalls = 0;
 struct IPhysicalEntity
 {
     int type = PE_ARTICULATED;
     bool awake = true;
+    bool rootMoving = true;
+    unsigned movingParts = 0b111;
     unsigned sleeps = 0, lastSleep = 0;
     pe_status_pos root;
     int GetType() const { return type; }
     int GetStatus(pe_status_pos* status) const { *status = root; return 1; }
     int GetStatus(pe_status_awake*) const { return awake; }
+    int GetStatus(pe_status_nparts*) const { return 3; }
+    int Action(pe_action_reset* action)
+    {
+        assert(!action->bClearContacts && type == PE_ARTICULATED);
+        rootMoving = false;
+        return 1;
+    }
+    int Action(pe_action_set_velocity* action)
+    {
+        assert(action->ipart >= 0 && action->ipart < 3 && !rootMoving);
+        assert(action->v.GetLengthSquared() == 0 && action->w.GetLengthSquared() == 0);
+        movingParts &= ~(1u << action->ipart);
+        return 1;
+    }
     int Action(pe_action_awake* action)
     {
         assert(action->bAwake == 0 && type == PE_ARTICULATED);
+        assert(!rootMoving && !movingParts);
         awake = false;
         lastSleep = ++engineCalls;
         ++sleeps;
@@ -127,6 +147,7 @@ struct IEntity
         assert(flags == ENTITY_XFORM_USER && !parent);
         assert((localScale - scale).GetLengthSquared() == 0);
         transform = {pos, rotation};
+        physics.awake = true;
         ++writes;
         lastWrite = ++engineCalls;
     }
@@ -375,9 +396,11 @@ int main()
     client.TickScriptedCorpseRoots(5.1f);
     assert(clientCorpse.writes == 1 && unrelated.writes == 0 && hostCorpse.writes == 0);
     assert(client.sent.empty() && !client.m_livePropApplyActive && client.m_appliedLivePropPackets == 1);
-    assert(clientCorpse.physics.awake && clientCorpse.physics.sleeps == 0 && "moving snapshots preserve local momentum");
+    assert(clientCorpse.physics.awake && clientCorpse.physics.rootMoving && clientCorpse.physics.movingParts == 0b111 &&
+        "moving snapshots preserve local momentum");
 
     client.HandleLivePropTransform(packet);
+    clientCorpse.physics.awake = false; // The final placement can wake a previously sleeping body.
     client.TickScriptedCorpseRoots(5.2f);
     assert((clientCorpse.transform.pos - Vec3(11,18,33)).GetLengthSquared() == 0);
     assert(!clientCorpse.physics.awake && clientCorpse.physics.sleeps == 1);

@@ -954,7 +954,7 @@ void ModMain::TickScriptedCorpseRoots(float now)
         if (now >= root.applyUntil)
             root.receiving = false;
 
-        const bool settle = root.atRest && awake;
+        const bool settle = root.atRest && (awake || moved);
         if (moved || settle)
         {
             // Only place the native root; when the authority sleeps, end the local ejection too.
@@ -975,6 +975,19 @@ void ModMain::TickScriptedCorpseRoots(float now)
                         IPhysicalEntity* currentPhysics = corpse->GetPhysics();
                         if (currentPhysics == physics)
                         {
+                            // Sleep alone leaves the articulated body's momentum for the next physics step.
+                            pe_action_reset stopRoot;
+                            stopRoot.bClearContacts = 0;
+                            currentPhysics->Action(&stopRoot);
+                            pe_status_nparts parts;
+                            const int partCount = currentPhysics->GetStatus(&parts);
+                            pe_action_set_velocity stopPart;
+                            stopPart.v = stopPart.w = Vec3(ZERO);
+                            for (int part = 0; part < partCount; ++part)
+                            {
+                                stopPart.ipart = part;
+                                currentPhysics->Action(&stopPart);
+                            }
                             pe_action_awake sleep;
                             sleep.bAwake = 0;
                             currentPhysics->Action(&sleep);
