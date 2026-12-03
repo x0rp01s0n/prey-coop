@@ -424,6 +424,7 @@ constexpr int64_t kCargoBayShippingSarahKilledDescription = 4349723564960786029L
 constexpr int64_t kCargoBayShippingFinalTurretsDescription = 4349723564915766589LL;
 constexpr int64_t kCargoBayEarlyExitDescription = 4349723564915766724LL;
 constexpr uint64_t kCargoBayTurretsReadyToken = 1965443384;
+constexpr int kGatheringEchoesPercentToken = 1023170492;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -25070,6 +25071,10 @@ static void ArkGlobalFacts_OnGameTokenEvent_Hook(
     {
         return;
     }
+
+    // Both peers already advance this counter through vanilla recording playback.
+    if (tokenId == kGatheringEchoesPercentToken)
+        return;
 
     if (IsWhitelistedStoryGlobalBoolTokenId(tokenId))
     {
