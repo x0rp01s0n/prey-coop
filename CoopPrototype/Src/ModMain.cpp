@@ -72505,6 +72505,16 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
     StoreActiveRemotePeerContext();
     if (m_networkMode == CoopNetworkMode::Host && existingPeerPresenceChanged)
     {
+        if (peer.sessionReady && peer.worldEpoch == m_localWorldEpoch &&
+            (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+            IsKnownSameLevel(peer.levelName, m_localLevelName))
+        {
+            // Native travel clears the peer's area roster without changing the world epoch.
+            for (auto& entry : m_enemyAuthorities)
+                entry.second.rosterAnnouncedVersion = 0;
+            m_lastEnemyRosterEvent = "reset enemy roster for returning peer";
+        }
+
         // An established client announces native area travel through its
         // periodic SessionHello even when no additional ClientWorldReady is
         // required for the unchanged campaign epoch. Fan that ordered roster
