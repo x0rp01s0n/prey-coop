@@ -31,7 +31,7 @@ fixture = r"""
 #include <string>
 #include <string_view>
 """ + section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId") + r"""
-enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED, FAILED };
+enum class EArkObjectiveTaskState { ACTIVE = 0, INACTIVE = 1, COMPLETED = 2, FAILED = 3 };
 enum class CoopNetworkMode { Off, Host, Client };
 struct ArkObjective { int64_t m_currentDescriptionId; };
 struct ArkObjectiveComponent
@@ -178,6 +178,14 @@ int main()
                 (late ? kCargoBayShippingDoorOpenDescription : kCargoBayShippingInitialDescription));
         }
     }
+
+    mod.m_networkMode = CoopNetworkMode::Off;
+    mod.local = {};
+    mod.local.taskState = EArkObjectiveTaskState::COMPLETED;
+    mod.local.shipping.m_currentDescriptionId = kCargoBayShippingDoorOpenDescription;
+    ArkObjectiveComponent_ActivateTask_Hook(&mod.local, kCargoBayFindSarahTask);
+    ArkObjectiveComponent_SetObjectiveDescription_Hook(&mod.local, kCargoBayShippingInitialDescription);
+    assert(mod.local.activations == 1 && mod.local.descriptions == 1);
 }
 """
 
