@@ -1679,6 +1679,8 @@ public:
     void OnLocalStoryFabricationPlanGranted(ArkFabricationPlanComponent* component, uint64_t id, int count, bool unlimited, bool changed, const char* reason);
     void OnLocalStoryObjectiveStateChanged(ArkObjectiveComponent* component, uint64_t id, int state, bool showOnHud, bool changed, const char* reason);
     void OnLocalStoryTaskStateChanged(ArkObjectiveComponent* component, uint64_t id, int state, bool changed, const char* reason);
+    bool PreserveCompletedCargoArrivalTask(const ArkObjectiveComponent* component, uint64_t taskId, int state) const;
+    bool PreserveCargoBayShippingDescription(const ArkObjectiveComponent* component, int64_t descriptionId) const;
     void OnLocalStoryObjectiveDescriptionChanged(ArkObjectiveComponent* component, uint64_t id, bool changed, const char* reason);
     void OnLocalStoryConversationStatusChanged(ArkResponseManager* manager, uint64_t id, int status, bool changed, const char* reason);
     void OnLocalStoryGlobalBoolChanged(IGameToken* token, bool value, bool changed, const char* reason);

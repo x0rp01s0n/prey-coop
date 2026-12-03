@@ -413,6 +413,14 @@ constexpr uint64_t kLiveExamTriggerGuid = 0x492643BCF6871AE4ULL;
 constexpr uint64_t kLiveExamSpawnerGuid = 0x418C1753456051E0ULL;
 constexpr const char* kLiveExamWeaverName = "SpawnedArkNpcs.Overseers.Weaver.CoopLiveExamination";
 constexpr uint64_t kWeaverArchetypeId = 754;
+constexpr char kCargoBayLevel[] = "campaign/engineering/cargobay";
+constexpr uint64_t kCargoBayShippingObjective = 844024417256800186ULL;
+constexpr uint64_t kCargoBayFindSarahTask = 4349723564878623606ULL;
+constexpr int64_t kCargoBayShippingInitialDescription = 4349723564878700142LL;
+constexpr int64_t kCargoBayShippingDoorOpenDescription = 4349723564915766508LL;
+constexpr int64_t kCargoBayShippingSarahKilledDescription = 4349723564960786029LL;
+constexpr int64_t kCargoBayShippingFinalTurretsDescription = 4349723564915766589LL;
+constexpr int64_t kCargoBayEarlyExitDescription = 4349723564915766724LL;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -22675,6 +22683,9 @@ static void ArkObjectiveComponent_ActivateTask_Hook(ArkObjectiveComponent* compo
     std::string reason;
     TryReadStoryTaskState(component, taskId, before, "story task Activate before", &reason);
 
+    if (gMod && gMod->PreserveCompletedCargoArrivalTask(component, taskId, before))
+        return;
+
     s_hookArkObjectiveComponentActivateTask.InvokeOrig(component, taskId);
 
     int after = before;
@@ -22797,6 +22808,9 @@ static void ArkObjectiveComponent_SetObjectiveDescription_Hook(
     ArkObjectiveComponent* component,
     const int64_t descriptionId)
 {
+    if (gMod && gMod->PreserveCargoBayShippingDescription(component, descriptionId))
+        return;
+
     bool knownBefore = false;
     bool activeBefore = false;
     bool knownAfter = false;
@@ -60549,6 +60563,40 @@ bool ModMain::IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* compon
     return component && GetStoryObjectiveComponent() == component;
 }
 
+bool ModMain::PreserveCompletedCargoArrivalTask(
+    const ArkObjectiveComponent* component, uint64_t taskId, int state) const
+{
+    // Both dock routes can activate Find Sarah again when a second player arrives.
+    return taskId == kCargoBayFindSarahTask &&
+        state == static_cast<int>(EArkObjectiveTaskState::COMPLETED) &&
+        m_networkMode != CoopNetworkMode::Off && m_hasRemoteEndpoint &&
+        IsKnownSameLevel(m_localLevelName, kCargoBayLevel) && IsLocalStoryObjectiveComponent(component);
+}
+
+bool ModMain::PreserveCargoBayShippingDescription(const ArkObjectiveComponent* component, int64_t descriptionId) const
+{
+    if (descriptionId != kCargoBayShippingInitialDescription ||
+        m_networkMode == CoopNetworkMode::Off || !m_hasRemoteEndpoint ||
+        !IsKnownSameLevel(m_localLevelName, kCargoBayLevel) || !IsLocalStoryObjectiveComponent(component))
+    {
+        return false;
+    }
+
+    bool progressed = false;
+    return TryGuardedCall("Cargo Bay current Shipping and Receiving description", [component]()
+    {
+        const ArkObjective* objective = component->FindObjective(kCargoBayShippingObjective);
+        if (!objective)
+            return false;
+
+        const int64_t current = objective->m_currentDescriptionId;
+        return current == kCargoBayShippingDoorOpenDescription ||
+            current == kCargoBayShippingSarahKilledDescription ||
+            current == kCargoBayShippingFinalTurretsDescription ||
+            current == kCargoBayEarlyExitDescription;
+    }, progressed, nullptr) && progressed;
+}
+
 bool ModMain::IsLocalStoryUtilityComponent(const ArkUtilityComponent* component) const
 {
     const ArkPlayer* player = ArkPlayer::GetInstancePtr();
@@ -67418,6 +67466,12 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
             detail = "already_task_state_" + std::to_string(static_cast<int>(desiredState));
             return true;
         }
+        if (desiredState == EArkObjectiveTaskState::ACTIVE &&
+            PreserveCompletedCargoArrivalTask(component, packet.targetId, before))
+        {
+            detail = "already_completed_cargo_arrival_task";
+            return true;
+        }
 
         bool ok = false;
         if (packet.eventKind == CoopProtocol::kStoryEventTaskActivated)
@@ -67484,6 +67538,12 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
         }
 
         const int64_t descriptionId = static_cast<int64_t>(packet.targetId);
+        if (PreserveCargoBayShippingDescription(component, descriptionId))
+        {
+            detail = "already_progressed_shipping_description";
+            return true;
+        }
+
         bool knownBefore = false;
         bool activeBefore = false;
         bool knownAfter = false;
