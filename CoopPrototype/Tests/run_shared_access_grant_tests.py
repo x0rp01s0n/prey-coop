@@ -16,6 +16,7 @@ def main():
         first = source.index(start)
         return source[first:source.index(end, first)]
 
+    cargo_ids = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId")
     access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
     coalescing = section("bool IsSupersedableStoryKind(", "ReliableSemanticKey BuildReliableSemanticKey(")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
@@ -34,6 +35,7 @@ def main():
 #include <cstring>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -133,7 +135,7 @@ struct ModMain
     void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
     void FlushPendingStoryEvents();
 };
-""" + access + send + broadcast + receive + r"""
+""" + cargo_ids + access + send + broadcast + receive + r"""
     nativeApply.push_back(packet);
     m_appliedStoryEventIds.insert(packet.eventId);
 }
@@ -369,6 +371,109 @@ int main()
         actor.m_saveLoadGuardActive = true;
         assert(!actor.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, id, 2, 0, "save restore"));
     }
+
+    // The second player can start travelling after the greeting has finished.
+    constexpr uint64_t cargo = HashNormalizedLevelName(kCargoBayLevel);
+    for (const auto actorMode : {CoopNetworkMode::Host, CoopNetworkMode::Client})
+    {
+        ModMain actor;
+        actor.m_networkMode = actorMode;
+        actor.m_localLevelId = cargo;
+        actor.m_localLevelName = kCargoBayLevel;
+        ModMain receiver;
+        receiver.m_networkMode = actorMode == CoopNetworkMode::Host ? CoopNetworkMode::Client : CoopNetworkMode::Host;
+        receiver.m_localLevelId = exterior;
+
+        auto publish = [&](uint16_t kind, uint64_t id, int count) {
+            assert(actor.QueueLocalStoryEventForHook(kind, id, count, 0, "native Cargo journal"));
+            const auto packet = actor.sent.back();
+            receiver.DispatchStoryEvent(PacketType::StoryEvent,
+                reinterpret_cast<const uint8_t*>(&packet), sizeof(packet));
+            return packet;
+        };
+        const auto sarah = publish(kStoryEventTaskCompleted, kCargoBayFindSarahTask, 2);
+        const auto bayDoor = publish(kStoryEventTaskActivated, kCargoBayOpenBayBTask, 0);
+        const auto doorOpen = publish(kStoryEventObjectiveDescription, kCargoBayShippingDoorOpenDescription, 1);
+        assert(receiver.m_pendingStoryEvents.size() == 3);
+        for (const auto& packet : {sarah, bayDoor, doorOpen})
+            assert(IsTravelSafeStoryPayload(wireKind, &packet, sizeof(packet)));
+
+        // A later peer's arrival resets must not displace the completed greeting.
+        publish(kStoryEventTaskActivated, kCargoBayFindSarahTask, 0);
+        publish(kStoryEventObjectiveDescription, kCargoBayShippingInitialDescription, 1);
+        publish(kStoryEventTaskCompleted, kCargoBayFindSarahTask + 1, 2);
+        publish(kStoryEventObjectiveDescription, kCargoBayShippingDoorOpenDescription + 1, 1);
+        actor.sameAreaReady = true;
+        const auto greeting = publish(kStoryEventDialogueLine, kCargoBayFindSarahTask, 1);
+        assert(!IsTravelSafeStoryPayload(wireKind, &greeting, sizeof(greeting)));
+        assert(receiver.m_pendingStoryEvents.size() == 3 && receiver.nativeApply.empty());
+
+        // Later outcomes invalidate only the obsolete greeting fields. They are not catch-up writes.
+        ModMain advancedReceiver = receiver;
+        const std::tuple<uint16_t, uint64_t, int> laterPhase[] = {
+            {kStoryEventObjectiveDescription, kCargoBayShippingFinalTurretsDescription, 1},
+            {kStoryEventTaskCompleted, kCargoBayOpenBayBTask, 2},
+        };
+        for (const auto& [kind, id, count] : laterPhase)
+        {
+            assert(actor.QueueLocalStoryEventForHook(kind, id, count, 0, "later Cargo phase"));
+            advancedReceiver.HandleStoryEvent(actor.sent.back());
+        }
+        assert(advancedReceiver.m_pendingStoryEvents.size() == 1 && advancedReceiver.nativeApply.empty());
+        advancedReceiver.m_localLevelId = cargo;
+        advancedReceiver.FlushPendingStoryEvents();
+        assert(advancedReceiver.m_pendingStoryEvents.empty() && advancedReceiver.nativeApply.size() == 1);
+        assert(advancedReceiver.nativeApply.front().eventId == sarah.eventId);
+
+        receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = true;
+        publish(kStoryEventObjectiveDescription, kCargoBayShippingDoorOpenDescription + 1, 1);
+        receiver.FlushPendingStoryEvents();
+        assert(receiver.m_pendingStoryEvents.size() == 4 && receiver.nativeApply.empty());
+        receiver.m_localLevelId = labs; // Cargo work survives an unrelated native visit.
+        receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = false;
+        receiver.FlushPendingStoryEvents();
+        assert(receiver.m_pendingStoryEvents.size() == 3 && receiver.nativeApply.empty());
+
+        receiver.HandleStoryEvent(doorOpen);
+        assert(receiver.m_pendingStoryEvents.size() == 3);
+        const auto repeatedDoorOpen = publish(kStoryEventObjectiveDescription, kCargoBayShippingDoorOpenDescription, 1);
+        assert(repeatedDoorOpen.eventId != doorOpen.eventId);
+        assert(receiver.m_pendingStoryEvents.size() == 3);
+        receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = true;
+        receiver.m_localLevelId = cargo;
+        receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = false;
+        receiver.m_pendingPostLoadResync = true;
+        receiver.FlushPendingStoryEvents();
+        assert(receiver.m_pendingStoryEvents.size() == 3 && receiver.nativeApply.empty());
+        receiver.m_pendingPostLoadResync = false;
+        gameReady = false;
+        receiver.FlushPendingStoryEvents();
+        assert(receiver.m_pendingStoryEvents.size() == 3 && receiver.nativeApply.empty());
+        gameReady = true;
+        receiver.FlushPendingStoryEvents();
+        assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 3);
+        assert(receiver.nativeApply[0].eventId == sarah.eventId);
+        assert(receiver.nativeApply[1].eventId == bayDoor.eventId);
+        assert(receiver.nativeApply[2].eventId == doorOpen.eventId);
+        receiver.HandleStoryEvent(sarah);
+        assert(receiver.nativeApply.size() == 3);
+
+        // After restoring an older save, queued or retransmitted Cargo progress belongs to the old world.
+        receiver.m_localLevelId = exterior;
+        const auto oldWorld = publish(kStoryEventTaskCompleted, kCargoBayFindSarahTask, 2);
+        assert(receiver.m_pendingStoryEvents.size() == 1);
+        ++receiver.m_localWorldEpoch;
+        receiver.FlushPendingStoryEvents();
+        receiver.m_localLevelId = cargo;
+        receiver.HandleStoryEvent(oldWorld);
+        assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 3);
+        auto duringRestore = oldWorld;
+        duringRestore.worldEpoch = receiver.m_localWorldEpoch;
+        receiver.m_saveLoadGuardActive = true;
+        receiver.HandleStoryEvent(duringRestore);
+        assert(receiver.m_lastStoryEvent == "drop_journal_update_during_save_load");
+        assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 3);
+    }
     assert(!IsSupersedableStoryKind(kStoryEventObjectiveDescription));
 }
 """
@@ -381,7 +486,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, journal deferral, same-world quicksave and rewind passed")
+    print("Story routing: shared access, native travel, late Cargo journal and rewind passed")
 
 
 if __name__ == "__main__":

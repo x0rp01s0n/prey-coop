@@ -30,7 +30,9 @@ fixture = r"""
 #include <cstdint>
 #include <string>
 #include <string_view>
-""" + section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId") + r"""
+""" + section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId") + (
+    section("constexpr uint64_t HashNormalizedLevelName(", "bool SupersedesCargoArrivalCatchup(")
+) + r"""
 enum class EArkObjectiveTaskState { ACTIVE = 0, INACTIVE = 1, COMPLETED = 2, FAILED = 3 };
 enum class CoopNetworkMode { Off, Host, Client };
 struct ArkObjective { int64_t m_currentDescriptionId; };
@@ -79,6 +81,7 @@ struct ModMain
 {
     CoopNetworkMode m_networkMode = CoopNetworkMode::Host;
     bool m_hasRemoteEndpoint = true;
+    bool m_applyingRemoteStoryEvent = false;
     std::string_view m_localLevelName = kCargoBayLevel;
     ArkObjectiveComponent local;
     bool IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* obj) const { return obj == &local; }
@@ -179,6 +182,56 @@ int main()
         }
     }
 
+    // Applying a late remote greeting must not rewind a task or description already advanced locally.
+    using namespace CoopProtocol;
+    StoryEventPacket packet{};
+    packet.levelId = HashNormalizedLevelName(kCargoBayLevel);
+    std::string detail;
+    for (auto mode : {CoopNetworkMode::Host, CoopNetworkMode::Client})
+    {
+        mod.m_networkMode = mode;
+        mod.m_applyingRemoteStoryEvent = true;
+        packet.eventKind = kStoryEventObjectiveDescription;
+        packet.targetId = kCargoBayShippingDoorOpenDescription;
+        for (auto later : {kCargoBayShippingSarahKilledDescription, kCargoBayShippingFinalTurretsDescription,
+                           kCargoBayEarlyExitDescription})
+        {
+            mod.local = {};
+            mod.local.shipping.m_currentDescriptionId = later;
+            assert(mod.ApplyTestMutation(packet, detail));
+            assert(mod.local.descriptions == 0 && mod.local.shipping.m_currentDescriptionId == later);
+            assert(!mod.PreserveCargoBayShippingDescription(&other, packet.targetId));
+        }
+        mod.local = {};
+        assert(mod.ApplyTestMutation(packet, detail));
+        assert(mod.local.descriptions == 1 && mod.local.shipping.m_currentDescriptionId == kCargoBayShippingDoorOpenDescription);
+
+        packet.eventKind = kStoryEventTaskActivated;
+        packet.targetId = kCargoBayOpenBayBTask;
+        for (auto state : {EArkObjectiveTaskState::COMPLETED, EArkObjectiveTaskState::FAILED})
+        {
+            mod.local = {};
+            mod.local.taskState = state;
+            assert(mod.ApplyTestMutation(packet, detail));
+            assert(mod.local.activations == 0 && mod.local.taskState == state);
+        }
+        mod.local = {};
+        assert(mod.ApplyTestMutation(packet, detail));
+        assert(mod.local.activations == 1 && mod.local.taskState == EArkObjectiveTaskState::ACTIVE);
+
+        packet.eventKind = kStoryEventTaskCompleted;
+        packet.targetId = kCargoBayFindSarahTask;
+        mod.local = {};
+        mod.local.taskState = EArkObjectiveTaskState::FAILED;
+        assert(mod.ApplyTestMutation(packet, detail));
+        assert(mod.local.taskState == EArkObjectiveTaskState::FAILED);
+    }
+
+    mod.m_networkMode = CoopNetworkMode::Host;
+    mod.m_applyingRemoteStoryEvent = false;
+    mod.local.shipping.m_currentDescriptionId = kCargoBayEarlyExitDescription;
+    assert(!holdDescription(kCargoBayShippingDoorOpenDescription));
+
     mod.m_networkMode = CoopNetworkMode::Off;
     mod.local = {};
     mod.local.taskState = EArkObjectiveTaskState::COMPLETED;
@@ -198,4 +251,4 @@ with tempfile.TemporaryDirectory() as temp_dir:
                     str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
-print("Cargo arrival journal: fresh arrival, repeat arrival, alternate outcomes, and offline behavior passed")
+print("Cargo arrival journal: fresh and repeated arrival, late greeting, and offline behavior passed")

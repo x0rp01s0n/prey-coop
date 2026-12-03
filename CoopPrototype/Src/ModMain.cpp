@@ -416,6 +416,7 @@ constexpr uint64_t kWeaverArchetypeId = 754;
 constexpr char kCargoBayLevel[] = "campaign/engineering/cargobay";
 constexpr uint64_t kCargoBayShippingObjective = 844024417256800186ULL;
 constexpr uint64_t kCargoBayFindSarahTask = 4349723564878623606ULL;
+constexpr uint64_t kCargoBayOpenBayBTask = 4349723564878622331ULL;
 constexpr int64_t kCargoBayShippingInitialDescription = 4349723564878700142LL;
 constexpr int64_t kCargoBayShippingDoorOpenDescription = 4349723564915766508LL;
 constexpr int64_t kCargoBayShippingSarahKilledDescription = 4349723564960786029LL;
@@ -3450,6 +3451,45 @@ bool IsStoryJournalUpdate(uint16_t kind)
     default:
         return false;
     }
+}
+
+constexpr uint64_t HashNormalizedLevelName(std::string_view levelName)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (char ch : levelName)
+    {
+        hash ^= static_cast<unsigned char>(ch);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+bool IsLaterCargoShippingDescription(uint64_t descriptionId)
+{
+    return descriptionId == kCargoBayShippingSarahKilledDescription ||
+        descriptionId == kCargoBayShippingFinalTurretsDescription ||
+        descriptionId == kCargoBayEarlyExitDescription;
+}
+
+bool IsCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& packet)
+{
+    constexpr uint64_t cargoLevelId = HashNormalizedLevelName(kCargoBayLevel);
+    return packet.levelId == cargoLevelId &&
+        ((packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayFindSarahTask) ||
+         (packet.eventKind == CoopProtocol::kStoryEventObjectiveDescription && packet.targetId == kCargoBayShippingDoorOpenDescription) ||
+         (packet.eventKind == CoopProtocol::kStoryEventTaskActivated && packet.targetId == kCargoBayOpenBayBTask));
+}
+
+bool SupersedesCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& newer, const CoopProtocol::StoryEventPacket& pending)
+{
+    if (newer.levelId != pending.levelId || newer.worldEpoch != pending.worldEpoch || !IsCargoArrivalCatchup(pending))
+        return false;
+    if (pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription)
+        return newer.eventKind == CoopProtocol::kStoryEventObjectiveDescription && IsLaterCargoShippingDescription(newer.targetId);
+    if (newer.targetId != pending.targetId)
+        return false;
+    return newer.eventKind == CoopProtocol::kStoryEventTaskFailed ||
+        (pending.targetId == kCargoBayOpenBayBTask && newer.eventKind == CoopProtocol::kStoryEventTaskCompleted);
 }
 
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
@@ -60590,7 +60630,9 @@ bool ModMain::PreserveCompletedCargoArrivalTask(
 
 bool ModMain::PreserveCargoBayShippingDescription(const ArkObjectiveComponent* component, int64_t descriptionId) const
 {
-    if (descriptionId != kCargoBayShippingInitialDescription ||
+    const bool initial = descriptionId == kCargoBayShippingInitialDescription;
+    const bool remoteGreeting = m_applyingRemoteStoryEvent && descriptionId == kCargoBayShippingDoorOpenDescription;
+    if ((!initial && !remoteGreeting) ||
         m_networkMode == CoopNetworkMode::Off || !m_hasRemoteEndpoint ||
         !IsKnownSameLevel(m_localLevelName, kCargoBayLevel) || !IsLocalStoryObjectiveComponent(component))
     {
@@ -60598,17 +60640,14 @@ bool ModMain::PreserveCargoBayShippingDescription(const ArkObjectiveComponent* c
     }
 
     bool progressed = false;
-    return TryGuardedCall("Cargo Bay current Shipping and Receiving description", [component]()
+    return TryGuardedCall("Cargo Bay current Shipping and Receiving description", [component, initial]()
     {
         const ArkObjective* objective = component->FindObjective(kCargoBayShippingObjective);
         if (!objective)
             return false;
 
         const int64_t current = objective->m_currentDescriptionId;
-        return current == kCargoBayShippingDoorOpenDescription ||
-            current == kCargoBayShippingSarahKilledDescription ||
-            current == kCargoBayShippingFinalTurretsDescription ||
-            current == kCargoBayEarlyExitDescription;
+        return (initial && current == kCargoBayShippingDoorOpenDescription) || IsLaterCargoShippingDescription(current);
     }, progressed, nullptr) && progressed;
 }
 
@@ -67492,6 +67531,12 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
             detail = "already_completed_cargo_arrival_task";
             return true;
         }
+        if (IsCargoArrivalCatchup(packet) && (before == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+            before == static_cast<int>(EArkObjectiveTaskState::FAILED)))
+        {
+            detail = "already_terminal_cargo_arrival_task";
+            return true;
+        }
 
         bool ok = false;
         if (packet.eventKind == CoopProtocol::kStoryEventTaskActivated)
@@ -68513,11 +68558,24 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
 void ModMain::FlushPendingStoryEvents()
 {
     if (m_pendingStoryEvents.empty() || m_saveLoadGuardActive || m_arkLevelTransitionLoadActive ||
-        m_pendingPostLoadResync || !IsGameReady())
+        m_pendingPostLoadResync)
+        return;
+
+    const auto waitingForCargo = [this](const auto& packet)
+    {
+        return packet.levelId != m_localLevelId && packet.worldEpoch == m_localWorldEpoch &&
+            IsCargoArrivalCatchup(packet);
+    };
+    if (std::all_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), waitingForCargo) || !IsGameReady())
         return;
 
     for (const auto& packet : std::exchange(m_pendingStoryEvents, {}))
-        HandleStoryEvent(packet);
+    {
+        if (waitingForCargo(packet))
+            m_pendingStoryEvents.push_back(packet);
+        else
+            HandleStoryEvent(packet);
+    }
 }
 
 void ModMain::HandleStoryEvent(
@@ -68591,7 +68649,14 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    if (journalUpdate && !loading && packet.levelId != m_localLevelId)
+    const bool otherArea = packet.levelId != m_localLevelId;
+    const bool cargoArrivalCatchup = otherArea && IsCargoArrivalCatchup(packet);
+    if (otherArea && journalUpdate && !cargoArrivalCatchup && !m_pendingStoryEvents.empty())
+    {
+        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+            [&packet](const auto& pending) { return SupersedesCargoArrivalCatchup(packet, pending); }), m_pendingStoryEvents.end());
+    }
+    if (journalUpdate && !loading && otherArea && !cargoArrivalCatchup)
     {
         // Ignore locally without preventing the host from relaying to a
         // third player in the area that authored the update.
@@ -68599,9 +68664,20 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    // Keep journal writes through a native load, not across unrelated visits.
-    if ((travelSafeStory && loading) || (journalUpdate && !IsGameReady()))
+    if ((travelSafeStory && loading) ||
+        (journalUpdate && !IsGameReady()) || cargoArrivalCatchup)
     {
+        // A peer still outside Cargo needs the greeting's journal result, not the greeting itself.
+        if (cargoArrivalCatchup)
+        {
+            const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&packet](const auto& pending)
+            {
+                return pending.worldEpoch == packet.worldEpoch && pending.levelId == packet.levelId &&
+                    pending.eventKind == packet.eventKind && pending.targetId == packet.targetId;
+            });
+            if (prior != m_pendingStoryEvents.end())
+                return;
+        }
         m_pendingStoryEvents.push_back(packet);
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
@@ -82382,15 +82458,7 @@ std::string ModMain::GetCurrentLevelName() const
 
 uint64_t ModMain::HashLevelName(const std::string& levelName) const
 {
-    const std::string normalized = NormalizeLevelName(levelName);
-    uint64_t hash = 1469598103934665603ULL;
-    for (char ch : normalized)
-    {
-        hash ^= static_cast<unsigned char>(ch);
-        hash *= 1099511628211ULL;
-    }
-
-    return hash;
+    return HashNormalizedLevelName(NormalizeLevelName(levelName));
 }
 
 std::string ModMain::NormalizeLevelName(std::string levelName) const
