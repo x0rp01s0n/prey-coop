@@ -414,6 +414,7 @@ constexpr uint64_t kLiveExamTriggerGuid = 0x492643BCF6871AE4ULL;
 constexpr uint64_t kLiveExamSpawnerGuid = 0x418C1753456051E0ULL;
 constexpr const char* kLiveExamWeaverName = "SpawnedArkNpcs.Overseers.Weaver.CoopLiveExamination";
 constexpr uint64_t kWeaverArchetypeId = 754;
+constexpr int kGatheringEchoesPercentToken = 1023170492;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -24791,6 +24792,10 @@ static void ArkGlobalFacts_OnGameTokenEvent_Hook(
     {
         return;
     }
+
+    // Both peers already advance this counter through vanilla recording playback.
+    if (tokenId == kGatheringEchoesPercentToken)
+        return;
 
     if (IsWhitelistedStoryGlobalBoolTokenId(tokenId))
     {
