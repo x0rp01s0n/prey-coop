@@ -41,7 +41,8 @@ actual += "\n".join(section(cpp, start, end) for start, end in methods)
 actual += section(cpp, "bool ModMain::MaterializeSharedDrop(", "bool ModMain::RemoveSharedDropLocal(").replace(
     "bool ModMain::MaterializeSharedDrop(", "bool ModMain::MaterializeSharedDropActual(", 1)
 main_cpp = (root / "Src/ModMain.cpp").read_text()
-actual += section(main_cpp, "bool IsSharedDropReplayPayload(", "bool IsAreaScopedReliablePayload(")
+start = main_cpp.index("bool IsSharedDropReplayPayload(")
+actual += main_cpp[start:main_cpp.index("\n}\n", start) + 3]
 actual += section(main_cpp, "bool IsAreaScopedReliablePayload(", "bool IsReliableTransferStartPayload(")
 record = section(header.read_text(), "    struct SharedDropRecord\n", "    uint64_t BuildSharedDropStableId(")
 if len(re.findall(r"\bModMain::HandleSharedDrop\(", actual)) != 1:
