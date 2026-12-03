@@ -419,6 +419,16 @@ constexpr uint64_t kCargoBayEarlyExitDescription = 4349723564915766724ULL;
 constexpr uint64_t kLifeSupportLocation = 4349723564895209499ULL;
 constexpr uint64_t kCargoBayLifeSupportDoor = 0x4335CC75340305F8ULL;
 constexpr uint64_t kCargoBayTransitionsGraph = 0x4A897E55FC21B6ECULL;
+constexpr char kPowerPlantLevel[] = "campaign/engineering/powersource";
+constexpr char kLifeSupportLevel[] = "campaign/engineering/lifesupport";
+constexpr int kDeepStorageLockdownToken = 362247578;
+constexpr int kReactorRebootedToken = 1105212212;
+constexpr int kPowerPlantRebootedToken = 1781841433;
+constexpr uint64_t kRebootObjective = 844024417256800234ULL;
+constexpr uint64_t kRebootCompletionDescription = 844024417283684251ULL;
+constexpr uint64_t kRebootPlantTask = 6732635291219658328ULL;
+constexpr uint64_t kCompleteReactorSequenceTask = 11824555372645051382ULL;
+constexpr uint64_t kLifeSupportLobbyDoorGuid = 0x46D254B585B27E96ULL;
 constexpr uint64_t kWeaverArchetypeId = 754;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
@@ -3430,6 +3440,28 @@ constexpr uint64_t HashCanonicalLevelName(std::string_view level)
     return hash;
 }
 
+bool IsReactorCompletionStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId != HashCanonicalLevelName(kPowerPlantLevel))
+        return false;
+
+    // Breakers and reactor controls stay local. These changes resume station-wide progression.
+    switch (eventKind)
+    {
+    case CoopProtocol::kStoryEventGlobalBool:
+        return (targetId == kDeepStorageLockdownToken && count == 0) ||
+            ((targetId == kReactorRebootedToken || targetId == kPowerPlantRebootedToken) && count == 1);
+    case CoopProtocol::kStoryEventObjectiveCompleted:
+        return targetId == kRebootObjective;
+    case CoopProtocol::kStoryEventObjectiveDescription:
+        return targetId == kRebootCompletionDescription;
+    case CoopProtocol::kStoryEventTaskCompleted:
+        return targetId == kRebootPlantTask || targetId == kCompleteReactorSequenceTask;
+    default:
+        return false;
+    }
+}
+
 bool IsCargoBayEarlyExitStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
 {
     if (levelId != HashCanonicalLevelName(kCargoBayLevel))
@@ -3458,7 +3490,9 @@ bool IsCargoBayEarlyExitStoryEvent(const CoopProtocol::StoryEventPacket& packet)
 
 bool IsCrossAreaStoryEvent(const CoopProtocol::StoryEventPacket& packet)
 {
-    return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count) || IsCargoBayEarlyExitStoryEvent(packet);
+    return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count) ||
+        IsCargoBayEarlyExitStoryEvent(packet) ||
+        IsReactorCompletionStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
 }
 
 bool IsCrossAreaStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
@@ -23586,7 +23620,7 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 857818615: // DahlTeamStatus.RedSquadDefeated
     case 1419223286: // DahlTeamStatus.GreenSquadDefeated
     case 1461992527: // DahlTeamStatus.YellowSquadDefeated
-    case 1105212212: // WorldState.ReactorRebooted
+    case kReactorRebootedToken: // WorldState.ReactorRebooted
     case 659909599: // WorldState.ApexIsHere
     case 386172703: // WorldState.TalosDestructionON
     case 80397968: // PlayerState.HaveAlexKey
@@ -23648,7 +23682,7 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 496257776: // PowerSource_LevelProgression.PlayerHasMikhailasMeds
     case 924476825: // PowerSource_LevelProgression.PlayerPickedUpLanNguyensTranScribe
     case 575336119: // PowerSource_LevelProgression.PlyrGotMedsB4Talking2Mikhaila
-    case 1781841433: // PowerSource_LevelProgression.PowerPlantRebooted
+    case kPowerPlantRebootedToken: // PowerSource_LevelProgression.PowerPlantRebooted
     case 644271385: // PowerSource_LevelProgression.PowerRestoredToCave
     case 1067074476: // PowerSource_LevelProgression.ReactorLightsOff
     case 787778004: // PowerSource_LevelProgression.ReactorLightsOn
@@ -23662,7 +23696,7 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 767850722: // SimLab.ConferenceRoomPowerShortCircuited
     case 775804479: // SimLab.Volunteers_PowerOn
     case 1242406050: // Trauma.LowerPowerOn
-    case 362247578: // WorldState.AlexLockdownInEffect
+    case kDeepStorageLockdownToken: // WorldState.AlexLockdownInEffect
     case 1480792858: // WorldState.CargoBayOxygenFixedByNPC
     case 663093060: // WorldState.FreedEngineerSurvivedAfterMorganExitedPowerStation
     case 1474822829: // WorldState.GravityTurnedOffForSideQuest
@@ -61286,7 +61320,8 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
 
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(eventKind, targetId, count, m_localLevelId);
-    bool crossAreaStory = IsSharedAccessGrant(eventKind, targetId, count);
+    bool crossAreaStory = IsSharedAccessGrant(eventKind, targetId, count) ||
+        IsReactorCompletionStoryEvent(eventKind, targetId, count, m_localLevelId);
     // Restored quest progress is not a new event. Native area travel keeps the live world.
     if ((crossAreaStory || cargoBayEarlyExit) && !m_arkLevelTransitionLoadActive &&
         (m_saveLoadGuardActive || m_pendingPostLoadResync))
@@ -68575,17 +68610,20 @@ void ModMain::HandleStoryEvent(
     }
 
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
+    const bool reactorCompletion = IsReactorCompletionStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
     if (crossAreaStory && (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
     {
         if (m_arkLevelTransitionLoadActive)
         {
             m_pendingAreaStoryEvents.push_back(packet);
-            m_lastStoryEvent = cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" : "deferred_access_grant_during_area_load";
+            m_lastStoryEvent = cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
+                reactorCompletion ? "deferred_reactor_completion_during_area_load" : "deferred_access_grant_during_area_load";
         }
         else
         {
             ++m_droppedStoryEventPackets;
-            m_lastStoryEvent = cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" : "drop_access_grant_during_save_load";
+            m_lastStoryEvent = cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
+                reactorCompletion ? "drop_reactor_completion_during_save_load" : "drop_access_grant_during_save_load";
         }
         return;
     }
@@ -68643,6 +68681,21 @@ void ModMain::HandleStoryEvent(
     const bool applied = nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
     if (nativeCargoBayExit)
         detail = "native_cargo_bay_early_exit_queued";
+    if (applied && reactorCompletion && packet.eventKind == CoopProtocol::kStoryEventGlobalBool &&
+        packet.targetId == kDeepStorageLockdownToken && IsGameReady() && IsKnownSameLevel(m_localLevelName, kLifeSupportLevel))
+    {
+        // The native entry graph already ran while locked down. Refresh only its inaccessibility state.
+        TryGuardedVoidCall("story refresh Life Support Main Lift", [this]()
+        {
+            auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+            auto* entity = entities ? entities->GetEntity(entities->FindEntityByGuid(kLifeSupportLobbyDoorGuid)) : nullptr;
+            if (auto* door = entity ? QueryLevelTransitionDoor(*entity) : nullptr)
+            {
+                door->SetInaccessible(false);
+                LogCoop("Life Support: refreshed native Main Lift after reactor reboot");
+            }
+        }, nullptr);
+    }
     m_applyingRemoteStoryEvent = false;
 
     if (!applied)
