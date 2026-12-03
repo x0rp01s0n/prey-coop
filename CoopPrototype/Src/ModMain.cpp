@@ -24251,8 +24251,9 @@ void ModMain::BindDialogueRuntimeId(
     uint64_t runtimeId,
     uint64_t storyId)
 {
+    // Later rules in the same conversation must release its original lease.
     if (runtimeId != 0 && storyId != 0)
-        m_dialogueStoryIdByRuntimeId[runtimeId] = storyId;
+        m_dialogueStoryIdByRuntimeId.try_emplace(runtimeId, storyId);
 }
 
 uint64_t ModMain::ResolveDialogueStoryId(
@@ -24379,7 +24380,8 @@ ArkSpeakerBase_TriggerRule_CoopHook(
     bool isLiveAudio,
     int priority)
 {
-    bool remoteContinuation = false;
+    const bool replayingRemoteAtEntry = gMod && gMod->IsReplayingRemoteDialogue();
+    uint64_t previousRemoteRuntimeId = 0;
 
     if (gMod && speaker)
     {
@@ -24410,14 +24412,10 @@ ArkSpeakerBase_TriggerRule_CoopHook(
                 nullptr);
         }
 
-        remoteContinuation =
-            gMod->IsReplayingRemoteDialogue() ||
-            gMod->IsRemoteDialogueRuntimeId(
-                currentRuntimeId);
+        if (gMod->IsRemoteDialogueRuntimeId(currentRuntimeId))
+            previousRemoteRuntimeId = currentRuntimeId;
 
-        if (currentConversation &&
-            gMod->IsRemoteDialogueRuntimeId(
-                currentRuntimeId) &&
+        if (previousRemoteRuntimeId != 0 &&
             gMod->ShouldSuppressRemoteDialogueRetrigger(
                 ruleId))
         {
@@ -24471,7 +24469,8 @@ ArkSpeakerBase_TriggerRule_CoopHook(
 
     if (conversation &&
         gMod &&
-        !remoteContinuation &&
+        !replayingRemoteAtEntry &&
+        (previousRemoteRuntimeId == 0 || resultRuntimeId != previousRemoteRuntimeId) &&
         !gMod->IsReplayingRemoteDialogue() &&
         !gMod->IsRemoteDialogueRuntimeId(
             resultRuntimeId))
