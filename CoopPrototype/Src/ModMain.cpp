@@ -414,6 +414,7 @@ constexpr uint64_t kLiveExamTriggerGuid = 0x492643BCF6871AE4ULL;
 constexpr uint64_t kLiveExamSpawnerGuid = 0x418C1753456051E0ULL;
 constexpr const char* kLiveExamWeaverName = "SpawnedArkNpcs.Overseers.Weaver.CoopLiveExamination";
 constexpr uint64_t kWeaverArchetypeId = 754;
+constexpr int kGatheringEchoesPercentToken = 1023170492;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -23349,7 +23350,17 @@ struct StoryRemoteEventWhitelistEntry
     const char* name = "";
 };
 
+static constexpr uint64_t kDeepStorageVoiceUnlockEventId = 14667999412559947061ULL;
+static constexpr char kDeepStorageEntranceLevel[] = "campaign/executive/arboretum";
+
+static bool IsDeepStorageVoiceBoxActivation(uint16_t eventKind, uint64_t guid)
+{
+    return eventKind == CoopProtocol::kAreaObjectEventInteractiveObjectActive &&
+        guid == 0x402B53E2A7465E1CULL;
+}
+
 static constexpr StoryRemoteEventWhitelistEntry kStoryRemoteEventWhitelist[] = {
+    { kDeepStorageVoiceUnlockEventId, "" },
     { 5345056487424285856ull, "woot" },
     { 12889009725016286236ull, "PlayerUsedMedicalStation" },
     { 844024417286454381ull, "CoralNodeScanned" },
@@ -23487,13 +23498,31 @@ void AlienScanEvent_Hook(uint64_t topic, EntityId target, bool researchCompleted
     s_localCoralScanMarker = previous;
 }
 
+static bool ReadStoryRemoteEventNodeId(IFlowGraph& graph, TFlowNodeId node, uint64_t& id)
+{
+    const char* type = graph.GetNodeTypeName(node);
+    if (!type || std::strcmp(type, "Ark:RemoteEvent") != 0)
+        return false;
+
+    const TFlowInputData* input = graph.GetInputValue(node, 0);
+    string serializedId;
+    return input && input->GetValueWithConversion(serializedId) &&
+        TryParseUint64(serializedId.c_str(), id);
+}
+
 void FlowVoidOutput_Hook(IFlowGraph* graph, SFlowAddress address,
     const NFlowSystemUtils::Wrapper<SFlowSystemVoid>& value)
 {
     if (gMod && graph && s_localCoralScanMarker && IsCoralQuestOutput(*graph, address) &&
         !gMod->RecordCoralQuestScan(s_localCoralScanMarker, false))
         return;
+
+    uint64_t eventId = 0;
+    const bool voiceAccepted = gMod && graph && address.isOutput && address.port == 0 &&
+        ReadStoryRemoteEventNodeId(*graph, address.node, eventId) && eventId == kDeepStorageVoiceUnlockEventId;
     s_hookFlowVoidOutput.InvokeOrig(graph, address, value);
+    if (voiceAccepted && gMod)
+        gMod->OnLocalStoryRemoteEventTriggered(eventId, "Deep Storage voice accepted");
 }
 
 void ArkObjectiveComponent_Serialize_Hook(ArkObjectiveComponent* component, TSerialize serializer)
@@ -24763,6 +24792,10 @@ static void ArkGlobalFacts_OnGameTokenEvent_Hook(
     {
         return;
     }
+
+    // Both peers already advance this counter through vanilla recording playback.
+    if (tokenId == kGatheringEchoesPercentToken)
+        return;
 
     if (IsWhitelistedStoryGlobalBoolTokenId(tokenId))
     {
@@ -61199,6 +61232,12 @@ void ModMain::OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason)
     if (m_applyingRemoteStoryEvent)
         return;
 
+    if (id == kDeepStorageVoiceUnlockEventId &&
+        (!IsSessionGameplayReady() || !IsKnownSameLevel(m_localLevelName, kDeepStorageEntranceLevel)))
+    {
+        return;
+    }
+
     if (!FindStoryRemoteEventById(id))
     {
         m_lastStoryEvent =
@@ -62051,6 +62090,10 @@ void ModMain::OnLocalAreaObjectInteractiveObjectStateChanged(
             "_reason_" + StatusToken(guardReason.empty() ? std::string("-") : guardReason);
         return;
     }
+    // Replaying the press would run another player's local proximity check.
+    if (IsDeepStorageVoiceBoxActivation(eventKind, guid))
+        return;
+
     if (CoopPtrHygiene::Enabled())
     {
         char extra[96];
@@ -64647,6 +64690,12 @@ bool ModMain::ApplyAreaObjectWorldItemRemoved(uint64_t targetGuid, std::string& 
 
 bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail, uint64_t* doorOpenConfirmationGuid)
 {
+    if (IsDeepStorageVoiceBoxActivation(packet.eventKind, packet.targetGuid))
+    {
+        detail = "local_only_deep_storage_voice_box";
+        return true;
+    }
+
     if (packet.eventKind == CoopProtocol::kAreaObjectEventNpcPerformedNotice)
     {
         if (packet.value > 1 || !gEnv || !gEnv->pEntitySystem)
@@ -68028,6 +68077,13 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
 
     if (packet.eventKind == CoopProtocol::kStoryEventRemoteEvent)
     {
+        if (packet.targetId == kDeepStorageVoiceUnlockEventId &&
+            (packet.levelId != m_localLevelId || !IsKnownSameLevel(m_localLevelName, kDeepStorageEntranceLevel)))
+        {
+            detail = "deep_storage_voice_unlock_wrong_level";
+            return false;
+        }
+
         const StoryRemoteEventWhitelistEntry* entry = FindStoryRemoteEventById(packet.targetId);
         if (!entry)
         {
