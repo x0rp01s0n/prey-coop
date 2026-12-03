@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production grant routing with stubbed engine and transport calls."""
+"""Exercise cross-area access grants and roster deaths with engine stubs."""
 
 import os
 from pathlib import Path
@@ -16,21 +16,26 @@ def main():
         first = source.index(start)
         return source[first:source.index(end, first)]
 
-    access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
+    access = section("bool IsCrossAreaStoryEvent(", "bool IsAreaScopedReliablePayload(")
+    dead_state = section("static bool IsStoryRosterDead(", "static void ArkRosterComponent_GivePassword_Hook(")
+    roster_notice = section("void ModMain::OnLocalStoryRosterStatusNotified(", "void ModMain::RestoreLiveExamWeaverBinding(")
+    application = section("        if (packet.eventKind == CoopProtocol::kStoryEventRosterKilled)\n        {",
+                          "        bool before = false;")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
-    envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsSharedAccessPayload", "    {\n")
-    relay = section("    const bool sharedAccessGrant = IsSharedAccessPayload(packet.payloadType", "\n}\n")
+    envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsCrossAreaStoryPayload", "    {\n")
+    relay = section("    const bool crossAreaStory = IsCrossAreaStoryPayload(packet.payloadType", "\n}\n")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
-    flush = section("    if (!m_pendingSharedAccessGrants.empty()", "    TickReceivePackets(")
+    flush = section("    if (!m_pendingCrossAreaStoryEvents.empty()", "    TickReceivePackets(")
     fixture = r"""
 #include "CoopProtocol.h"
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <string>
 #include <tuple>
@@ -45,6 +50,29 @@ bool gameReady = true;
 bool IsGameReady() { return gameReady; }
 void LogCoop(const std::string&) {}
 std::string StatusToken(const std::string& value) { return value; }
+template<class Fn, class T>
+bool TryGuardedCall(const char*, Fn fn, T& result, std::string*) { result = fn(); return true; }
+template<class Fn>
+bool TryGuardedVoidCall(const char*, Fn fn, std::string*) { fn(); return true; }
+
+enum class EArkVitalSign { NoLifeSigns, Conscious };
+struct CArkCharacterStatus
+{
+    uint64_t id = 1;
+    bool m_bIsAlive = true;
+    EArkVitalSign m_vitalSign = EArkVitalSign::Conscious;
+};
+struct ArkRosterComponent
+{
+    CArkCharacterStatus status;
+    const CArkCharacterStatus* GetCharacterStatus(uint64_t id) const { return id == status.id ? &status : nullptr; }
+    void KillCharacter(uint64_t id);
+};
+struct ArkPlayer
+{
+    struct { std::unique_ptr<ArkRosterComponent> m_pRosterComponent = std::make_unique<ArkRosterComponent>(); } m_playerComponent;
+    static ArkPlayer* GetInstancePtr() { static ArkPlayer player; return &player; }
+};
 
 struct RemotePeerSession
 {
@@ -83,7 +111,8 @@ struct ModMain
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
     std::set<uint64_t> m_appliedStoryEventIds;
-    std::vector<StoryEventPacket> m_pendingSharedAccessGrants;
+    std::vector<StoryEventPacket> m_pendingCrossAreaStoryEvents;
+    std::set<uint64_t> m_committedStoryRosterDeaths;
     std::vector<StoryEventPacket> sent;
     std::vector<StoryEventPacket> nativeApply;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
@@ -128,9 +157,30 @@ struct ModMain
     void HandleStoryEvent(const StoryEventPacket&);
     void DispatchStoryEvent(PacketType, const uint8_t*, uint16_t);
     bool RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket&) const;
-    void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
-    void FlushSharedAccessGrants();
+    void RelayCrossAreaStory(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
+    void FlushCrossAreaStory();
+    void OnLocalStoryRosterStatusNotified(uint64_t, const CArkCharacterStatus*);
+    bool ApplyRosterDeath(const StoryEventPacket&, std::string&);
 };
+ModMain* activeRosterObserver = nullptr;
+void ArkRosterComponent::KillCharacter(uint64_t id)
+{
+    if (GetCharacterStatus(id))
+    {
+        status.m_bIsAlive = false;
+        activeRosterObserver->OnLocalStoryRosterStatusNotified(id, &status);
+        status.m_vitalSign = EArkVitalSign::NoLifeSigns;
+        activeRosterObserver->OnLocalStoryRosterStatusNotified(id, &status);
+    }
+}
+""" + dead_state + roster_notice + r"""
+bool ModMain::ApplyRosterDeath(const StoryEventPacket& packet, std::string& detail)
+{
+    std::string reason;
+    auto* component = ArkPlayer::GetInstancePtr()->m_playerComponent.m_pRosterComponent.get();
+""" + application + r"""
+    return false;
+}
 """ + access + send + broadcast + receive + r"""
     nativeApply.push_back(packet);
     m_appliedStoryEventIds.insert(packet.eventId);
@@ -161,7 +211,7 @@ bool ModMain::RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket& packe
 
 bool IsKnownSameLevel(const std::string& a, const std::string& b) { return a == b; }
 
-void ModMain::RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket& packet, const RemotePeerSession& sender)
+void ModMain::RelayCrossAreaStory(const CoopProtocol::ReliableEnvelopePacket& packet, const RemotePeerSession& sender)
 {
     const auto* sourcePeer = &sender;
     const auto fromAddress = sender.address;
@@ -172,7 +222,7 @@ void ModMain::RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&
 """ + relay + r"""
 }
 
-void ModMain::FlushSharedAccessGrants()
+void ModMain::FlushCrossAreaStory()
 {
     if (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive)
         return;
@@ -185,13 +235,14 @@ int main()
     constexpr auto wireKind = static_cast<uint16_t>(PacketType::StoryEvent);
     constexpr uint64_t exterior = 11;
     constexpr uint64_t labs = 22;
-    const std::tuple<uint16_t, uint64_t, const char*> grants[] = {
+    const std::tuple<uint16_t, uint64_t, const char*> sharedEvents[] = {
         {kStoryEventGrantKeycard, 844024417264850262ULL, ""},
         {kStoryEventGrantKeycode, 761057047999439940ULL, "0197"},
         {kStoryEventRosterPassword, 761057047963313144ULL, ""},
+        {kStoryEventRosterKilled, 1, ""},
     };
 
-    for (const auto& [kind, id, code] : grants)
+    for (const auto& [kind, id, code] : sharedEvents)
     {
         ModMain source;
         source.m_localLevelId = exterior;
@@ -201,8 +252,8 @@ int main()
 
         assert(source.QueueLocalStoryEventForHook(kind, id, 1, 0, "native", code));
         const auto packet = source.sent.back();
-        assert(IsSharedAccessPayload(wireKind, &packet, sizeof(packet)));
-        assert(!IsSharedAccessPayload(wireKind, &packet, sizeof(packet) - 1));
+        assert(IsCrossAreaStoryPayload(wireKind, &packet, sizeof(packet)));
+        assert(!IsCrossAreaStoryPayload(wireKind, &packet, sizeof(packet) - 1));
         observer.save = 101; // A quicksave does not replace the live world.
         const auto* payload = reinterpret_cast<const uint8_t*>(&packet);
         observer.DispatchStoryEvent(PacketType::StoryEvent, payload, sizeof(packet));
@@ -226,32 +277,34 @@ int main()
         assert(!observer.RetireDuringLoad(envelope));
         observer.queuedAddresses.clear();
         observer.m_remotePeers.push_back({1, sender});
-        observer.RelaySharedAccessGrant(envelope, sender);
+        observer.RelayCrossAreaStory(envelope, sender);
         assert(observer.queuedAddresses == std::vector<uint32_t>{12});
         observer.m_arkLevelTransitionLoadActive = true;
         observer.m_saveLoadGuardActive = true;
         observer.m_pendingPostLoadResync = true;
         observer.DispatchStoryEvent(PacketType::StoryEvent, envelope.payload, envelope.payloadSize);
-        assert(observer.m_lastStoryEvent == "deferred_access_grant_during_area_load");
-        observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
+            ? "deferred_roster_death_during_area_load" : "deferred_access_grant_during_area_load"));
+        observer.FlushCrossAreaStory();
+        assert(observer.m_pendingCrossAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         observer.m_arkLevelTransitionLoadActive = false;
         observer.m_saveLoadGuardActive = false;
-        observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        observer.FlushCrossAreaStory();
+        assert(observer.m_pendingCrossAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         observer.m_pendingPostLoadResync = false;
         gameReady = false;
-        observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        observer.FlushCrossAreaStory();
+        assert(observer.m_pendingCrossAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         gameReady = true;
-        observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.empty() && observer.nativeApply.size() == 2);
+        observer.FlushCrossAreaStory();
+        assert(observer.m_pendingCrossAreaStoryEvents.empty() && observer.nativeApply.size() == 2);
 
         ++later.eventId;
         observer.m_saveLoadGuardActive = true;
         observer.HandleStoryEvent(later);
-        assert(observer.m_pendingSharedAccessGrants.empty() && observer.nativeApply.size() == 2);
-        assert(observer.m_lastStoryEvent == "drop_access_grant_during_save_load");
+        assert(observer.m_pendingCrossAreaStoryEvents.empty() && observer.nativeApply.size() == 2);
+        assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
+            ? "drop_roster_death_during_save_load" : "drop_access_grant_during_save_load"));
         observer.m_saveLoadGuardActive = false;
         ++observer.m_localWorldEpoch;
         observer.HandleStoryEvent(later); // Event from an old world after rewind.
@@ -270,17 +323,61 @@ int main()
 
     ModMain mod;
     for (const auto kind : {kStoryEventGrantFabricationPlan, kStoryEventRosterDiscovered,
-            kStoryEventRosterKilled, kStoryEventUtilityHidden, kStoryEventTaskActivated})
+            kStoryEventUtilityHidden, kStoryEventTaskActivated})
         assert(!mod.QueueLocalStoryEventForHook(kind, 123, 1, 0, "unrelated story action"));
     mod.sameAreaReady = true;
     assert(mod.QueueLocalStoryEventForHook(kStoryEventGrantFabricationPlan, 123, 1, 0, "same area"));
     const auto unrelated = mod.sent.back();
-    assert(!IsSharedAccessPayload(wireKind, &unrelated, sizeof(unrelated)));
+    assert(!IsCrossAreaStoryPayload(wireKind, &unrelated, sizeof(unrelated)));
     ReliableEnvelopePacket unrelatedEnvelope;
     unrelatedEnvelope.payloadType = wireKind;
     unrelatedEnvelope.payloadSize = sizeof(unrelated);
     std::memcpy(unrelatedEnvelope.payload, &unrelated, sizeof(unrelated));
     assert(mod.RetireDuringLoad(unrelatedEnvelope));
+
+    // The authored nodes set vital signs and alive separately. Neither field alone commits a death.
+    ModMain rosterObserver;
+    activeRosterObserver = &rosterObserver;
+    auto& roster = *ArkPlayer::GetInstancePtr()->m_playerComponent.m_pRosterComponent;
+    auto& status = roster.status;
+    const auto notify = [&] { rosterObserver.OnLocalStoryRosterStatusNotified(status.id, &status); };
+    status.m_vitalSign = EArkVitalSign::NoLifeSigns;
+    notify();
+    assert(rosterObserver.sent.empty());
+    status.m_bIsAlive = false;
+    notify();
+    notify();
+    assert(rosterObserver.sent.size() == 1 && rosterObserver.sent.front().eventKind == kStoryEventRosterKilled);
+
+    status = {};
+    notify();
+    status.m_bIsAlive = false;
+    notify();
+    assert(rosterObserver.sent.size() == 1);
+    rosterObserver.m_saveLoadGuardActive = true;
+    status.m_vitalSign = EArkVitalSign::NoLifeSigns;
+    notify();
+    rosterObserver.m_saveLoadGuardActive = false;
+    CArkCharacterStatus unrelatedStatus = status;
+    rosterObserver.OnLocalStoryRosterStatusNotified(status.id, &unrelatedStatus);
+    assert(rosterObserver.sent.size() == 1);
+
+    // A partial local write isn't "already dead"; native KillCharacter completes it without an echo.
+    status.m_vitalSign = EArkVitalSign::Conscious;
+    const auto death = rosterObserver.sent.front();
+    rosterObserver.m_applyingRemoteStoryEvent = true;
+    std::string detail;
+    assert(rosterObserver.ApplyRosterDeath(death, detail) && detail == "applied_roster_killed");
+    assert(IsStoryRosterDead(status));
+    assert(rosterObserver.ApplyRosterDeath(death, detail) && detail == "already_roster_killed");
+    rosterObserver.m_applyingRemoteStoryEvent = false;
+    notify();
+    assert(rosterObserver.sent.size() == 1);
+
+    status = {};
+    notify();
+    roster.KillCharacter(status.id);
+    assert(rosterObserver.sent.size() == 2);
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -292,7 +389,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Shared access grants: cross-area delivery, area-load deferral, quicksave and rewind passed")
+    print("Cross-area story: access, native roster deaths, area-load deferral, quicksave and rewind passed")
 
 
 if __name__ == "__main__":
