@@ -311,6 +311,7 @@ bool ModMain::RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket& packe
     const bool enemyReplicationReceiveReady = false;
     const bool sharedDropReplayReceiveReady = false;
     const bool m_loadControlNetworkPumpActive = true;
+    const auto reliablePayloadType = static_cast<PacketType>(packet.payloadType);
 """ + envelope + r"""
         return true;
     return false;
@@ -841,6 +842,42 @@ int main()
     StoryEventPacket description = {};
     description.eventKind = kStoryEventObjectiveDescription;
     assert(!IsSupersedableStoryPacket(description));
+
+    ModMain timerOwner;
+    ModMain timerObserver;
+    timerOwner.m_localLevelId = exterior;
+    timerObserver.m_localLevelId = labs;
+    timerOwner.m_arkLevelTransitionLoadActive = true;
+    assert(timerOwner.QueueLocalStoryEventForHook(kStoryEventTaskFailed, 17, 0,
+        kStoryEventFlagSharedTimerTask, "authored timeout outcome"));
+    const auto timedTask = timerOwner.sent.back();
+    assert(IsTravelSafeStoryPayload(wireKind, &timedTask, sizeof(timedTask)));
+    auto areaOnly = timedTask;
+    areaOnly.flags = 0;
+    timerObserver.HandleStoryEvent(areaOnly);
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.empty());
+    ReliableEnvelopePacket timerEnvelope;
+    timerEnvelope.payloadType = static_cast<uint16_t>(PacketType::ObjectiveTimer);
+    timerEnvelope.payloadSize = sizeof(ObjectiveTimerPacket);
+    assert(!timerObserver.RetireDuringLoad(timerEnvelope));
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.m_arkLevelTransitionLoadActive = true;
+    timerObserver.HandleStoryEvent(timedTask);
+    assert(timerObserver.m_pendingStoryEvents.size() == 1 && timerObserver.nativeApply.empty());
+    assert(!timerObserver.m_pendingStoryEvents.front().keepUntilArea);
+    assert(timerObserver.m_lastStoryEvent == "deferred_timed_task_during_area_load");
+    timerObserver.m_saveLoadGuardActive = false;
+    timerObserver.m_arkLevelTransitionLoadActive = false;
+    ++timerObserver.save;
+    timerObserver.FlushPendingStoryEvents();
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    assert(timerObserver.nativeApply.front().eventId == timedTask.eventId);
+    auto later = timedTask;
+    ++later.eventId;
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.HandleStoryEvent(later);
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    assert(timerObserver.m_lastStoryEvent == "drop_timed_task_during_save_load");
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -852,7 +889,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans and rewind passed")
+    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans, timed outcomes and rewind passed")
 
 
 if __name__ == "__main__":

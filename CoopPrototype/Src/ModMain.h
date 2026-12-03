@@ -1693,6 +1693,8 @@ public:
     void OnLocalDialogueCompleted(uint64_t dialogueId, bool complete, const char* reason);
     void OnLocalStoryConditionStateChanged(ArkGameStateConditionManager* manager, uint16_t eventKind, uint64_t id, int count, bool changed, const char* reason);
     void OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason);
+    void OnNativeObjectiveTimerSet(ArkObjectiveComponent* component, uint64_t taskId, float remaining, bool showOnHud);
+    bool OnNativeObjectiveTimerElapsed(const void* node);
     void SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer);
     void ResetCoralQuestScans(ArkObjectiveComponent* component);
     bool RecordCoralQuestScan(uint64_t markerGuid, bool remote);
@@ -2049,6 +2051,12 @@ private:
     bool IsLocalStoryFabricationPlanComponent(const ArkFabricationPlanComponent* component) const;
     bool IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* component) const;
     void ApplyPendingCoralQuestScans();
+    void ResetObjectiveTimers();
+    void TickObjectiveTimers(float frameTime);
+    void PublishObjectiveTimer(CoopProtocol::ObjectiveTimerPacket packet);
+    void HandleObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet);
+    void SendObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet, uint32_t address = 0, uint16_t port = 0);
+    void ApplyObjectiveTimer(uint64_t taskId);
     bool IsLocalStoryUtilityComponent(const ArkUtilityComponent* component) const;
     bool IsLocalStoryReadableComponent(const void* component, uint16_t eventKind) const;
     bool IsLocalStoryRosterComponent(const ArkRosterComponent* component) const;
@@ -3494,6 +3502,18 @@ private:
         bool keepUntilArea;
     };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
+    struct ObjectiveTimerState
+    {
+        CoopProtocol::ObjectiveTimerPacket snapshot;
+        uint32_t appliedGeneration = 0;
+        uint32_t appliedLevelEpoch = 0;
+        bool pendingApply = false;
+    };
+    std::unordered_map<uint64_t, ObjectiveTimerState> m_objectiveTimers;
+    uint32_t m_objectiveTimerGeneration = 0;
+    float m_objectiveTimerSampleSeconds = 0.0f;
+    bool m_seededNativeObjectiveTimers = false;
+    bool m_applyingObjectiveTimer = false;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;
