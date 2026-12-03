@@ -8354,6 +8354,8 @@ static auto s_hookFlashUIShowLoadingScreen = CFlashUI::FShowLoadingScreen.MakeHo
 static auto s_hookFlashUIHideLoadingScreen = CFlashUI::FHideLoadingScreen.MakeHook();
 static auto s_hookArkWrenchComponentKillNpc = ArkWrenchComponent::FKillNpc.MakeHook();
 static auto s_hookArkNpcOnKill = ArkNpc::FOnKill.MakeHook();
+static PreyFunction<void(IFlowNode*, IFlowNode::EFlowEvent, IFlowNode::SActivationInfo*)> s_physicsActionImpulseFlow(0x493010);
+static auto s_hookPhysicsActionImpulseFlow = s_physicsActionImpulseFlow.MakeHook();
 static auto s_hookArkNpcMakeUnconscious = ArkNpc::FMakeUnconscious.MakeHook();
 static auto s_hookArkNpcMakeConscious = ArkNpc::FMakeConscious.MakeHook();
 static auto s_hookArkNpcStartStun = ArkNpc::FStartStun.MakeHook();
@@ -15066,6 +15068,14 @@ static bool ArkPsiThermalBlast_TriggerExplosion_Hook(CArkPsiThermalBlast* blast,
             "native ThermalBlast TriggerExplosion");
     }
     return result;
+}
+
+static void PhysicsActionImpulseFlow_ProcessEvent_Hook(
+    IFlowNode* node, IFlowNode::EFlowEvent event, IFlowNode::SActivationInfo* info)
+{
+    if (gMod && event == IFlowNode::eFE_Activate && info && info->pEntity && IsPortActive(info, 0))
+        gMod->NoteScriptedCorpseImpulse(*info->pEntity);
+    s_hookPhysicsActionImpulseFlow.InvokeOrig(node, event, info);
 }
 
 static void ArkNpc_OnKill_LifecycleTrace_Hook(ArkNpc* npc, bool postSerializeKill)
@@ -25701,7 +25711,8 @@ void ModMain::RegisterCoopEntitySystemSink()
         (uint64_t{1} << ENTITY_EVENT_HIDE) |
         (uint64_t{1} << ENTITY_EVENT_UNHIDE) |
         (uint64_t{1} << ENTITY_EVENT_ENABLE_PHYSICS) |
-        (uint64_t{1} << ENTITY_EVENT_PHYSICS_CHANGE_STATE);
+        (uint64_t{1} << ENTITY_EVENT_PHYSICS_CHANGE_STATE) |
+        (uint64_t{1} << ENTITY_EVENT_SCRIPT_EVENT);
 
     gEnv->pEntitySystem->AddSink(
         m_entitySystemSink.get(),
@@ -25937,6 +25948,7 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
     {
         m_quarantinedSavedCoopRuntimeEntityIds.erase(removedEntityId);
         m_coverageDiscovery.RecordEntityRemoved(static_cast<uint32_t>(removedEntityId));
+        RemoveScriptedCorpseBinding(removedEntityId);
         m_pendingEnemyRegistryEntityIds.erase(removedEntityId);
         OnSharedDropEntityRemoved(removedEntityId);
         m_enemyRaisedFromCorpseSourcesByEntity.erase(removedEntityId);
@@ -26065,6 +26077,13 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
 
 void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
 {
+    if (event.event == ENTITY_EVENT_SCRIPT_EVENT)
+    {
+        if (IsGameReady())
+            BindScriptedCorpse(entity, event);
+        return;
+    }
+
     EntityId coverageEntityId = INVALID_ENTITYID;
     std::string coverageReason;
     if (TryGuardedCall("coverage event GetId", [&entity]() { return entity.GetId(); }, coverageEntityId, &coverageReason))
@@ -32728,6 +32747,8 @@ void ModMain::InitHooks()
 
     if (!EnvFlagEnabled("COOP_DISABLE_WRENCH_FINISHER_SYNC"))
         s_hookArkWrenchComponentKillNpc.SetHookFunc(&ArkWrenchComponent_KillNpc_CoopDeath_Hook);
+
+    s_hookPhysicsActionImpulseFlow.SetHookFunc(&PhysicsActionImpulseFlow_ProcessEvent_Hook);
 
     if (!EnvFlagEnabled("COOP_DISABLE_PROXY_NPC_STATE_GUARD"))
     {
@@ -54966,6 +54987,9 @@ void ModMain::TickNetwork(float frameTime)
             ActivateRemotePeerContext(readyPeer->first);
     }
 
+    if (!m_scriptedCorpseRoots.empty() && IsEnemyReplicationGameplayReady())
+        TickScriptedCorpseRoots(GetNowSeconds());
+
     if (!IsSessionGameplayReady())
         return;
 
@@ -71824,7 +71848,9 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             CoopProtocol::LivePropTransformPacket packet = {};
             std::memcpy(&packet, packetBuffer, sizeof(packet));
 
-            if (!IsSessionGameplayReady())
+            const bool corpseRoot = (packet.flags & CoopProtocol::kLivePropTransformFlagCorpseRoot) != 0;
+            if (corpseRoot ? (m_networkMode == CoopNetworkMode::Client && !IsEnemyReplicationGameplayReady())
+                           : !IsSessionGameplayReady())
                 continue;
 
             if (packet.sourceAccountToken == 0 ||
@@ -71833,6 +71859,25 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             {
                 ++m_droppedLivePropPackets;
                 m_lastLivePropEvent = "dropped live prop with unauthenticated source";
+                continue;
+            }
+
+            if (corpseRoot && m_networkMode == CoopNetworkMode::Host)
+            {
+                // In the host's own area only the host publishes corpse roots.
+                if (packet.worldEpoch != m_localWorldEpoch ||
+                    IsKnownSameLevel(m_localLevelName, endpointPeer->levelName) ||
+                    endpointPeer->worldEpoch != packet.worldEpoch ||
+                    (endpointPeer->sessionFlags & CoopProtocol::kSessionFlagWorldReady) == 0 ||
+                    !endpointPeer->areaLeaseActive || !endpointPeer->areaLeaseLocalReady || !endpointPeer->areaLeasePeerReady ||
+                    endpointPeer->areaLeaseAreaId != packet.levelId ||
+                    endpointPeer->areaLeaseEpoch != packet.authorityEpoch)
+                {
+                    ++m_droppedLivePropPackets;
+                    continue;
+                }
+                RelayDatagramToPeers(&packet, sizeof(packet), fromAddress.sin_addr.s_addr, fromAddress.sin_port,
+                    "scripted corpse root relay failed");
                 continue;
             }
 
