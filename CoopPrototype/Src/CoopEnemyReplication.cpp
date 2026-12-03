@@ -4995,6 +4995,54 @@ void ModMain::ApplyEnemyStateToPuppet(const CoopProtocol::TestMimicStatePacket& 
     puppet.dead = false;
 }
 
+bool ModMain::HasCommittedEnemyDeath(uint64_t netId, uint64_t stableEnemyId, uint64_t archetypeId) const
+{
+    if (stableEnemyId == 0)
+        return false;
+
+    // A compact death snapshot alone can still be waiting for its reliable outcome.
+    const auto roster = m_enemyRosterByNetId.find(netId);
+    if (roster != m_enemyRosterByNetId.end() &&
+        roster->second.stableEnemyId == stableEnemyId &&
+        roster->second.archetypeId == archetypeId &&
+        (roster->second.flags & CoopProtocol::kEnemyRosterFlagAlive) == 0)
+    {
+        return true;
+    }
+
+    const auto presentation = m_enemyDeathPresentations.find(netId);
+    if (presentation != m_enemyDeathPresentations.end() &&
+        presentation->second.stableEnemyId == stableEnemyId &&
+        presentation->second.enemyArchetypeId == archetypeId)
+    {
+        return true;
+    }
+
+    const auto authority = m_enemyAuthorities.find(netId);
+    return authority != m_enemyAuthorities.end() &&
+        authority->second.stableEnemyId == stableEnemyId &&
+        authority->second.archetypeId == archetypeId &&
+        (authority->second.sentDeadState || authority->second.localDeathPresentationEpochSent != 0 ||
+            (authority->second.rosterFlags != 0 &&
+                (authority->second.rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) == 0));
+}
+
+bool ModMain::SuppressLivingEnemyStateAfterDeath(const CoopProtocol::TestMimicStatePacket& packet)
+{
+    if ((packet.flags & CoopProtocol::kTestMimicStateFlagDead) != 0 ||
+        !HasCommittedEnemyDeath(packet.enemyNetId, packet.entityGuid, packet.archetypeId))
+    {
+        return false;
+    }
+
+    if ((packet.sourceFlags & CoopProtocol::kEnemyStateSourceFlagAuthorityClaim) != 0)
+    {
+        AppendEnemySyncTrace("death", "ignored living authority claim after death net=" +
+            std::to_string(packet.enemyNetId) + " epoch=" + std::to_string(packet.authorityEpoch));
+    }
+    return true;
+}
+
 IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     uint64_t enemyNetId,
     uint64_t archetypeId,
@@ -5016,6 +5064,9 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     if (const auto rosterIt = m_enemyRosterByNetId.find(enemyNetId); rosterIt != m_enemyRosterByNetId.end())
         rosterRecord = &rosterIt->second;
     const uint64_t stableEnemyId = rosterRecord && rosterRecord->stableEnemyId != 0 ? rosterRecord->stableEnemyId : sourceGuid;
+    if (HasCommittedEnemyDeath(enemyNetId, stableEnemyId, archetypeId))
+        return nullptr;
+
     // Let the dispenser finish native movement before binding or creating a network body.
     if (stableEnemyId != 0)
     {
@@ -9846,6 +9897,10 @@ bool ModMain::ApplyEnemyAttentionAuthorityDecisionOnAreaAuthority(
     if (!localAreaAuthority || decision.ownerAccountToken == 0)
         return false;
 
+    // Once committed, this NPC cannot take another living attention lease.
+    if (HasCommittedEnemyDeath(state.netId, state.stableEnemyId, state.archetypeId))
+        return false;
+
     const uint64_t areaAuthorityAccountToken = GetLocalAccountToken();
     const uint64_t previousOwner = state.authorityOwnerAccountToken != 0
         ? state.authorityOwnerAccountToken
@@ -9986,7 +10041,9 @@ bool ModMain::ApplyEnemyAttentionAuthorityDecisionOnAreaAuthority(
     return true;
 }
 
-void ModMain::HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol::TestMimicStatePacket& packet)
+void ModMain::HandleRemoteEnemyAuthorityStateOnAreaAuthority(
+    const CoopProtocol::TestMimicStatePacket& packet,
+    bool reliable)
 {
     const bool clientAreaAuthority = IsClientAreaAuthorityActive();
     if (!m_enemyAttentionAuthoritySyncEnabled ||
@@ -10044,6 +10101,38 @@ void ModMain::HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol:
         state->authorityOwnerAccountToken = areaAuthorityAccountToken;
     if (state->authorityEpoch == 0)
         state->authorityEpoch = 1;
+
+    if (SuppressLivingEnemyStateAfterDeath(packet))
+        return;
+
+    // Death is the owner's outcome, not a new bid for attention. A compact
+    // pose can arrive out of order and must not commit a new roster death.
+    if ((packet.flags & CoopProtocol::kTestMimicStateFlagDead) != 0)
+    {
+        if (!reliable ||
+            packet.entityGuid != state->stableEnemyId || packet.archetypeId != state->archetypeId ||
+            state->authorityOwnerAccountToken != sourceAccountToken ||
+            state->authorityEpoch != packet.authorityEpoch ||
+            CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, state->remoteAuthorityLastSequence))
+        {
+            return;
+        }
+
+        CoopSerialSequence::Observe(packet.sequence, state->remoteAuthorityLastSequence);
+        if ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0)
+        {
+            state->rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
+            ++state->rosterVersion;
+            state->rosterAnnouncedVersion = 0;
+        }
+        EnsureEnemyRosterAnnounced(*state, "remote authority death roster failed");
+        ApplyEnemyLocomotionStateToLocal(packet);
+        SendTestMimicStateTo(
+            packet, m_remoteAddress, m_remotePort, "enemy owner death relay failed", sourceAccountToken);
+        AppendEnemySyncTrace("death", "accepted owner death net=" + std::to_string(enemyNetId) +
+            " epoch=" + std::to_string(packet.authorityEpoch));
+        return;
+    }
 
     const bool claim = (packet.sourceFlags & CoopProtocol::kEnemyStateSourceFlagAuthorityClaim) != 0;
     const bool release = (packet.sourceFlags & CoopProtocol::kEnemyStateSourceFlagAuthorityRelease) != 0;
@@ -10159,17 +10248,6 @@ void ModMain::HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol:
     state->remoteAuthorityLastSequence = ownerCandidateIt != state->attentionCandidates.end()
         ? ownerCandidateIt->second.lastSequence
         : packet.sequence;
-    if ((acceptedPacket.flags & CoopProtocol::kTestMimicStateFlagDead) != 0)
-    {
-        if ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0)
-        {
-            state->rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
-            ++state->rosterVersion;
-            state->rosterAnnouncedVersion = 0;
-        }
-        EnsureEnemyRosterAnnounced(*state, "remote authority death roster failed");
-    }
-
     SendTestMimicStateTo(
         acceptedPacket,
         m_remoteAddress,

@@ -1872,6 +1872,8 @@ private:
     bool BuildTestMimicSpawnPacket(CoopProtocol::TestMimicSpawnPacket& packet, const Vec3& position, const Quat& rotation, uint32_t flags);
     bool BuildTestMimicStatePacket(CoopProtocol::TestMimicStatePacket& packet);
     bool BuildEnemyStatePacket(EnemyAuthorityState& state, CoopProtocol::TestMimicStatePacket& packet);
+    bool HasCommittedEnemyDeath(uint64_t netId, uint64_t stableEnemyId, uint64_t archetypeId) const;
+    bool SuppressLivingEnemyStateAfterDeath(const CoopProtocol::TestMimicStatePacket& packet);
     bool BuildEnemyDamageRequestPacket(
         CoopProtocol::EnemyDamageRequestPacket& packet,
         const HitInfo& hitInfo,
@@ -1996,7 +1998,7 @@ private:
     void HandleRemotePlayerDamage(const CoopProtocol::RemotePlayerDamagePacket& packet);
     void HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet);
     void HandleTestMimicSpawn(const CoopProtocol::TestMimicSpawnPacket& packet);
-    void HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet);
+    void HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet, bool reliable);
     void HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet);
     void HandleCorpsePhantomRequest(const CoopProtocol::CorpsePhantomRequestPacket& packet);
     void HandleSharedDrop(const CoopProtocol::SharedDropPacket& packet);
@@ -2852,7 +2854,7 @@ private:
     void TickRemoteEnemySmoothing(float frameTime, float realFrameTime);
     bool IsLocalPlayerAuthorityBlockedByModalState() const;
     bool SendClientEnemyAuthorityStateNow(EnemyAuthorityState& state, uint32_t sourceFlags, const char* failurePrefix);
-    void HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol::TestMimicStatePacket& packet);
+    void HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol::TestMimicStatePacket& packet, bool reliable);
     bool UpdateEnemyAttentionCandidate(
         EnemyAuthorityState& state,
         uint64_t accountToken,
