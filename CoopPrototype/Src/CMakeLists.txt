@@ -127,6 +127,7 @@ if(COOP_ESCROW_NATIVE_TEST_CONTROLS)
 endif()
 target_link_libraries(${MOD_NAME}
 	CommonMod
+	shell32
 	ws2_32
 )
 target_link_options(${MOD_NAME} PRIVATE "/MAP:$<TARGET_FILE_DIR:${MOD_NAME}>/$<TARGET_FILE_BASE_NAME:${MOD_NAME}>.map")
