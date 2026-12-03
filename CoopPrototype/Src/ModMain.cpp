@@ -80507,6 +80507,10 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
 
     if (m_networkMode == CoopNetworkMode::Host && uploadToHost)
     {
+        // Native area travel keeps the inventory world. Only a load that may
+        // replace it must fence these file-only uploads.
+        const bool loadingInventoryWorld = m_saveLoadGuardActive &&
+            !(m_arkLevelTransitionLoadActive && HasContinuingHostInventoryWorld());
         auto failUpload = [this, accountToken = packet.accountToken](const std::string& event)
         {
             ++m_hostPlayerStateUploadFailures;
@@ -80528,7 +80532,7 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
         if (command == CoopProtocol::PlayerStateTransferCommand::Start)
         {
             if (!CoopPlayerStateStore::MatchesTimeline(m_currentHostTimelineId, packet.timelineId,
-                    m_localWorldEpoch, packet.worldEpoch, m_saveLoadGuardActive))
+                    m_localWorldEpoch, packet.worldEpoch, loadingInventoryWorld))
             {
                 failUpload(
                     "rejected client player state from stale host timeline packetEpoch=" +
@@ -80575,7 +80579,8 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
             m_lastPlayerStateTransferEvent =
                 "receiving client player state account=" + Hex64(packet.accountToken) +
                 " bytes=" + std::to_string(packet.totalBytes) +
-                " active=" + std::to_string(m_hostPlayerStateUploadReceives.size());
+                " active=" + std::to_string(m_hostPlayerStateUploadReceives.size()) +
+                (m_saveLoadGuardActive ? " during native area load" : "");
             LogCoop(m_lastPlayerStateTransferEvent);
             return;
         }
@@ -80594,7 +80599,7 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
             receiveIt->second.worldEpoch != packet.worldEpoch ||
             receiveIt->second.timelineId != packet.timelineId ||
             !CoopPlayerStateStore::MatchesTimeline(m_currentHostTimelineId, packet.timelineId,
-                m_localWorldEpoch, packet.worldEpoch, m_saveLoadGuardActive))
+                m_localWorldEpoch, packet.worldEpoch, loadingInventoryWorld))
         {
             failUpload(
                 "client player state upload has no matching start account=" +
