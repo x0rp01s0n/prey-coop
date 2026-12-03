@@ -8,7 +8,8 @@ import subprocess
 import tempfile
 
 
-source = (Path(__file__).resolve().parents[1] / "Src" / "ModMain.cpp").read_text()
+source_dir = Path(__file__).resolve().parents[1] / "Src"
+source = (source_dir / "ModMain.cpp").read_text()
 
 
 def section(start, end):
@@ -19,19 +20,15 @@ def section(start, end):
 local_task = section("static void ArkObjectiveComponent_ActivateTask_Hook(",
                      "static void ArkObjectiveComponent_DeactivateTask_Hook(")
 local_description = section("static void ArkObjectiveComponent_SetObjectiveDescription_Hook(",
-                            "    bool knownBefore")
-assert local_task.index("PreserveCompletedCargoArrivalTask(") < local_task.index("InvokeOrig(")
-assert "PreserveCargoBayShippingDescription(component, descriptionId)" in local_description
-apply_task = section('detail = "already_task_state_', "[component, taskId]() { component->ActivateTask(taskId); }")
-assert "desiredState == EArkObjectiveTaskState::ACTIVE &&" in apply_task
-assert "PreserveCompletedCargoArrivalTask(component, packet.targetId, before)" in apply_task
-apply_description = section("if (packet.eventKind == CoopProtocol::kStoryEventObjectiveDescription)",
-                            "    TryReadStoryObjectiveDescriptionState(")
-assert "PreserveCargoBayShippingDescription(component, descriptionId)" in apply_description
+                            "static bool TryReadStoryConversationStatus(")
+apply_mutation = section("    if (packet.eventKind == CoopProtocol::kStoryEventTaskActivated ||",
+                         "    if (packet.eventKind == CoopProtocol::kStoryEventConversationStatus)")
 
 fixture = r"""
+#include "CoopProtocol.h"
 #include <cassert>
 #include <cstdint>
+#include <string>
 #include <string_view>
 """ + section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId") + r"""
 enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED, FAILED };
@@ -41,14 +38,43 @@ struct ArkObjectiveComponent
 {
     ArkObjective shipping{kCargoBayShippingInitialDescription};
     bool hasShipping = true;
+    EArkObjectiveTaskState taskState = EArkObjectiveTaskState::INACTIVE;
+    int activations = 0;
+    int descriptions = 0;
     const ArkObjective* FindObjective(uint64_t id) const
     {
         return hasShipping && id == kCargoBayShippingObjective ? &shipping : nullptr;
     }
+    void ActivateTask(int64_t) { ++activations; taskState = EArkObjectiveTaskState::ACTIVE; }
+    void CompleteTask(int64_t) { taskState = EArkObjectiveTaskState::COMPLETED; }
+    void FailTask(int64_t) { taskState = EArkObjectiveTaskState::FAILED; }
+    void DeactivateTask(int64_t) { taskState = EArkObjectiveTaskState::INACTIVE; }
+    void SetObjectiveDescription(int64_t id) { ++descriptions; shipping.m_currentDescriptionId = id; }
 };
+struct NativeSetter
+{
+    void (ArkObjectiveComponent::*method)(int64_t);
+    void InvokeOrig(ArkObjectiveComponent* obj, int64_t id) const { (obj->*method)(id); }
+};
+const NativeSetter s_hookArkObjectiveComponentActivateTask{&ArkObjectiveComponent::ActivateTask};
+const NativeSetter s_hookArkObjectiveComponentSetObjectiveDescription{&ArkObjectiveComponent::SetObjectiveDescription};
+bool TryFindStoryTask(ArkObjectiveComponent*, int64_t, const char*, std::string*) { return true; }
+void TryReadStoryTaskState(ArkObjectiveComponent* obj, int64_t, int& state, const char*, std::string*)
+{
+    state = static_cast<int>(obj->taskState);
+}
+void TryReadStoryObjectiveDescriptionState(ArkObjectiveComponent* obj, int64_t id, bool& known, bool& active,
+                                          const char*, std::string*)
+{
+    known = obj->hasShipping;
+    active = obj->shipping.m_currentDescriptionId == id;
+}
 bool IsKnownSameLevel(std::string_view local, std::string_view level) { return local == level; }
+std::string StatusToken(const std::string& value) { return value; }
 template<class Fn>
 bool TryGuardedCall(const char*, Fn fn, bool& result, void*) { result = fn(); return true; }
+template<class Fn>
+bool TryGuardedVoidCall(const char*, Fn fn, void*) { fn(); return true; }
 struct ModMain
 {
     CoopNetworkMode m_networkMode = CoopNetworkMode::Host;
@@ -56,11 +82,23 @@ struct ModMain
     std::string_view m_localLevelName = kCargoBayLevel;
     ArkObjectiveComponent local;
     bool IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* obj) const { return obj == &local; }
+    ArkObjectiveComponent* GetStoryObjectiveComponent() { return &local; }
+    void OnLocalStoryTaskStateChanged(ArkObjectiveComponent*, uint64_t, int, bool, const char*) {}
+    void OnLocalStoryObjectiveDescriptionChanged(ArkObjectiveComponent*, uint64_t, bool, const char*) {}
     bool PreserveCompletedCargoArrivalTask(const ArkObjectiveComponent*, uint64_t, int) const;
     bool PreserveCargoBayShippingDescription(const ArkObjectiveComponent*, int64_t) const;
+    bool ApplyTestMutation(const CoopProtocol::StoryEventPacket&, std::string&);
 };
-""" + section("bool ModMain::PreserveCompletedCargoArrivalTask(",
-              "bool ModMain::IsLocalStoryUtilityComponent(") + r"""
+ModMain* gMod = nullptr;
+""" + section("bool ModMain::PreserveCompletedCargoArrivalTask(", "bool ModMain::IsLocalStoryUtilityComponent(") + (
+    local_task + local_description
+) + r"""
+bool ModMain::ApplyTestMutation(const CoopProtocol::StoryEventPacket& packet, std::string& detail)
+{
+""" + apply_mutation + r"""
+    return false;
+}
+
 int main()
 {
     ModMain mod;
@@ -105,6 +143,41 @@ int main()
     mod.m_hasRemoteEndpoint = true;
     mod.m_networkMode = CoopNetworkMode::Off;
     assert(!holdTask() && !holdDescription());
+
+    // Both entry points must actually skip the native setter, not merely consult the predicate.
+    gMod = &mod;
+    mod.m_networkMode = CoopNetworkMode::Host;
+    for (bool incoming : {false, true})
+    {
+        for (bool late : {false, true})
+        {
+            using namespace CoopProtocol;
+            mod.local = {};
+            mod.local.taskState = late ? EArkObjectiveTaskState::COMPLETED : EArkObjectiveTaskState::INACTIVE;
+            mod.local.shipping.m_currentDescriptionId = late ? kCargoBayShippingDoorOpenDescription : 0;
+            if (incoming)
+            {
+                std::string detail;
+                StoryEventPacket packet{};
+                packet.eventKind = kStoryEventTaskActivated;
+                packet.targetId = kCargoBayFindSarahTask;
+                assert(mod.ApplyTestMutation(packet, detail));
+                packet.eventKind = kStoryEventObjectiveDescription;
+                packet.targetId = kCargoBayShippingInitialDescription;
+                assert(mod.ApplyTestMutation(packet, detail));
+            }
+            else
+            {
+                ArkObjectiveComponent_ActivateTask_Hook(&mod.local, kCargoBayFindSarahTask);
+                ArkObjectiveComponent_SetObjectiveDescription_Hook(&mod.local, kCargoBayShippingInitialDescription);
+            }
+            assert(mod.local.activations == (late ? 0 : 1));
+            assert(mod.local.descriptions == (late ? 0 : 1));
+            assert(mod.local.taskState == (late ? EArkObjectiveTaskState::COMPLETED : EArkObjectiveTaskState::ACTIVE));
+            assert(mod.local.shipping.m_currentDescriptionId ==
+                (late ? kCargoBayShippingDoorOpenDescription : kCargoBayShippingInitialDescription));
+        }
+    }
 }
 """
 
@@ -113,7 +186,8 @@ with tempfile.TemporaryDirectory() as temp_dir:
     exe = Path(temp_dir) / "test"
     cpp.write_text(fixture)
     compiler = shlex.split(os.environ.get("CXX", "c++"))
-    subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)], check=True)
+    subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", str(source_dir),
+                    str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
 print("Cargo arrival journal: fresh arrival, repeat arrival, alternate outcomes, and offline behavior passed")
