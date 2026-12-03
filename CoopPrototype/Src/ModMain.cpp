@@ -62326,9 +62326,9 @@ void ModMain::OnLocalAreaObjectGenericElevatorKioskButtonPressed(
 {
     if (!kiosk)
         return;
-    if ((m_applyingRemoteAreaObjectEvent ||
-            m_remoteAreaObjectEchoSuppressSeconds > 0.0f) &&
-        m_localAreaObjectCommandMutationDepth == 0)
+    // The output hook already confirmed local input. A previous replay must
+    // not swallow this press; only an active replay can echo here.
+    if (m_applyingRemoteAreaObjectEvent)
     {
         ++m_reentrantAreaObjectEventSkips;
         m_lastAreaObjectEvent =
@@ -64248,7 +64248,8 @@ bool ModMain::QueueLocalAreaObjectEventForHook(
     if (m_networkMode == CoopNetworkMode::Client &&
         !IsClientAreaAuthorityActive() &&
         m_remoteMainLiftPresentationActive &&
-        eventKind != CoopProtocol::kAreaObjectEventMainLiftOutage)
+        eventKind != CoopProtocol::kAreaObjectEventMainLiftOutage &&
+        eventKind != CoopProtocol::kAreaObjectEventGenericElevatorKioskButtonPressed)
     {
         // Native observer lift presentation produces the same delayed kiosk,
         // door and trigger outputs as the authoritative ride. Keep those
