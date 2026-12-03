@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production grant routing with stubbed engine and transport calls."""
+"""Exercise production cross-area stories with stubbed engine and transport calls."""
 
 import os
 from pathlib import Path
@@ -20,8 +20,10 @@ def main():
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
-    envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsSharedAccessPayload", "    {\n")
-    relay = section("    const bool sharedAccessGrant = IsSharedAccessPayload(packet.payloadType", "\n}\n")
+    envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsCrossAreaStoryPayload", "    {\n")
+    relay = section("    const bool crossAreaStory = IsCrossAreaStoryPayload(packet.payloadType", "\n}\n")
+    coral = section("void ModMain::SerializeCoralQuestScans(", "bool ModMain::IsLocalStoryUtilityComponent(")
+    coral_receive = section("bool ModMain::ApplyStoryEventMutation(", "    ArkPlayer* player =")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
@@ -29,6 +31,7 @@ def main():
     fixture = r"""
 #include "CoopProtocol.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <set>
@@ -40,6 +43,43 @@ def main():
 using CoopProtocol::PacketType;
 using CoopProtocol::StoryEventPacket;
 enum class CoopNetworkMode { Off, Host, Client };
+enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED };
+constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
+constexpr int eST_SaveGame = 1;
+enum class SerializationMode { Read, Write };
+struct TSerialize
+{
+    int target;
+    SerializationMode mode;
+    int& data;
+    int GetSerializationTarget() const { return target; }
+    void ValueWithDefault(const char*, int& value, int)
+    {
+        if (mode == SerializationMode::Read)
+            value = data;
+        else
+            data = value;
+    }
+};
+struct ArkObjectiveComponent
+{
+    EArkObjectiveTaskState state = EArkObjectiveTaskState::ACTIVE;
+    EArkObjectiveTaskState GetTaskState(uint64_t id) const
+    {
+        assert(id == kCoralExteriorTask);
+        return state;
+    }
+};
+bool graphReady = true;
+int nativeCoralPulses = 0;
+bool ActivateCoralQuestOutput()
+{
+    if (!graphReady)
+        return false;
+    ++nativeCoralPulses;
+    return true;
+}
+bool IsKnownSameLevel(const std::string&, const std::string&);
 constexpr int kInvalidNetworkSocket = -1;
 bool gameReady = true;
 bool IsGameReady() { return gameReady; }
@@ -67,6 +107,7 @@ struct ModMain
     bool m_saveLoadGuardActive = false;
     bool m_pendingPostLoadResync = false;
     bool m_arkLevelTransitionLoadActive = false;
+    bool m_loadControlNetworkPumpActive = false;
     bool sameAreaReady = false;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
@@ -82,6 +123,10 @@ struct ModMain
     uint32_t m_enemyAuthorityCandidateRouteSends = 0;
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
+    std::string m_localLevelName;
+    ArkObjectiveComponent objective;
+    int m_coralQuestScans = 0;
+    int m_pendingCoralQuestScans = 0;
     std::set<uint64_t> m_appliedStoryEventIds;
     std::vector<StoryEventPacket> m_pendingSharedAccessGrants;
     std::vector<StoryEventPacket> sent;
@@ -91,6 +136,13 @@ struct ModMain
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
 
     bool IsReplayingRemoteDialogue() const { return false; }
+    ArkObjectiveComponent* GetStoryObjectiveComponent() { return &objective; }
+    bool IsLocalStoryObjectiveComponent(ArkObjectiveComponent* component) { return component == &objective; }
+    void SerializeCoralQuestScans(ArkObjectiveComponent*, TSerialize);
+    void ResetCoralQuestScans(ArkObjectiveComponent*);
+    bool RecordCoralQuestScan(uint64_t, bool);
+    void ApplyPendingCoralQuestScans();
+    bool ApplyStoryEventMutation(const StoryEventPacket&, std::string&);
     bool IsClientAreaAuthorityActive() const { return false; }
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
@@ -131,9 +183,14 @@ struct ModMain
     void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
     void FlushSharedAccessGrants();
 };
-""" + access + send + broadcast + receive + r"""
+""" + access + send + coral + broadcast + coral_receive + r"""
     nativeApply.push_back(packet);
-    m_appliedStoryEventIds.insert(packet.eventId);
+    return true;
+}
+""" + receive + r"""
+    std::string detail;
+    if (ApplyStoryEventMutation(packet, detail))
+        m_appliedStoryEventIds.insert(packet.eventId);
 }
 
 void ModMain::DispatchStoryEvent(PacketType type, const uint8_t* payload, uint16_t payloadSize)
@@ -201,8 +258,8 @@ int main()
 
         assert(source.QueueLocalStoryEventForHook(kind, id, 1, 0, "native", code));
         const auto packet = source.sent.back();
-        assert(IsSharedAccessPayload(wireKind, &packet, sizeof(packet)));
-        assert(!IsSharedAccessPayload(wireKind, &packet, sizeof(packet) - 1));
+        assert(IsCrossAreaStoryPayload(wireKind, &packet, sizeof(packet)));
+        assert(!IsCrossAreaStoryPayload(wireKind, &packet, sizeof(packet) - 1));
         observer.save = 101; // A quicksave does not replace the live world.
         const auto* payload = reinterpret_cast<const uint8_t*>(&packet);
         observer.DispatchStoryEvent(PacketType::StoryEvent, payload, sizeof(packet));
@@ -275,12 +332,59 @@ int main()
     mod.sameAreaReady = true;
     assert(mod.QueueLocalStoryEventForHook(kStoryEventGrantFabricationPlan, 123, 1, 0, "same area"));
     const auto unrelated = mod.sent.back();
-    assert(!IsSharedAccessPayload(wireKind, &unrelated, sizeof(unrelated)));
+    assert(!IsCrossAreaStoryPayload(wireKind, &unrelated, sizeof(unrelated)));
     ReliableEnvelopePacket unrelatedEnvelope;
     unrelatedEnvelope.payloadType = wireKind;
     unrelatedEnvelope.payloadSize = sizeof(unrelated);
     std::memcpy(unrelatedEnvelope.payload, &unrelated, sizeof(unrelated));
     assert(mod.RetireDuringLoad(unrelatedEnvelope));
+
+    ModMain scanner;
+    ModMain observer;
+    const uint64_t a = kCoralExteriorMarkers[0];
+    const uint64_t b = kCoralExteriorMarkers[1];
+    assert(scanner.RecordCoralQuestScan(a, false));
+    assert(!scanner.RecordCoralQuestScan(a, false));
+    assert(scanner.sent.size() == 1);
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, 123, 1));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, a, 2));
+    observer.m_localLevelName = "campaign/station/lobby";
+    observer.m_saveLoadGuardActive = true;
+    observer.m_arkLevelTransitionLoadActive = true;
+    observer.HandleStoryEvent(scanner.sent.back());
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && nativeCoralPulses == 0);
+    observer.m_saveLoadGuardActive = false;
+    observer.m_arkLevelTransitionLoadActive = false;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && nativeCoralPulses == 0);
+    observer.m_localLevelName = "campaign/station/exterior";
+    graphReady = false;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && observer.m_coralQuestScans == 0);
+    graphReady = true;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 0 && nativeCoralPulses == 1);
+    assert(!observer.RecordCoralQuestScan(a, false));
+    assert(observer.RecordCoralQuestScan(b, false));
+    assert(observer.sent.size() == 1);
+    observer.sent.back().eventId = 2;
+    int olderSave = 0;
+    scanner.SerializeCoralQuestScans(&scanner.objective, {eST_SaveGame, SerializationMode::Write, olderSave});
+    assert(olderSave == 1);
+    scanner.m_localLevelName = observer.m_localLevelName;
+    scanner.HandleStoryEvent(observer.sent.back());
+    scanner.ApplyPendingCoralQuestScans();
+    assert(scanner.m_coralQuestScans == 3 && observer.m_coralQuestScans == 3 && nativeCoralPulses == 2);
+
+    scanner.ResetCoralQuestScans(&scanner.objective);
+    scanner.SerializeCoralQuestScans(&scanner.objective, {eST_SaveGame, SerializationMode::Read, olderSave});
+    ++scanner.m_localWorldEpoch;
+    scanner.HandleStoryEvent(observer.sent.back());
+    scanner.ApplyPendingCoralQuestScans();
+    assert(scanner.m_coralQuestScans == 1 && nativeCoralPulses == 2);
+    assert(!scanner.RecordCoralQuestScan(a, false));
+    assert(scanner.RecordCoralQuestScan(b, false));
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -292,7 +396,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Shared access grants: cross-area delivery, area-load deferral, quicksave and rewind passed")
+    print("Shared access and Coral: routing, native scan deduplication, area-load replay and rewind passed")
 
 
 if __name__ == "__main__":

@@ -37,6 +37,7 @@
 #include <Prey/GameDll/ark/player/ArkFocusModeComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayer.h>
 #include <Prey/GameDll/ark/player/ArkPlayerComponent.h>
+#include <Prey/GameDll/ark/player/ArkPlayerScopeComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerHealthComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerInput.h>
 #include <Prey/GameDll/ark/player/ArkPsiComponent.h>
@@ -2040,6 +2041,8 @@ void ModMain::EnterLocalDowned(uint32_t reason, bool sendStatus, bool clampHealt
         SetLocalPlayerHealthSafe(m_downedEngineHealthFloor, "enter local downed");
 
     if (!wasAlreadyDowned)
+        if (auto* scope = ArkPlayer::GetInstance().m_playerComponent.m_pScopeComponent.get())
+            scope->Close();
         StopLocalFocusModeForDowned("enter");
 
     ApplyLocalPlayerDownedAttentionState(ArkPlayer::GetInstance());
