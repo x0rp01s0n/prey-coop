@@ -3412,6 +3412,29 @@ bool IsSharedDropReplayPayload(uint16_t payloadType, const void* payload, uint16
         packet.command == static_cast<uint16_t>(CoopProtocol::SharedDropCommand::SnapshotEnd);
 }
 
+bool IsSharedAccessGrant(uint16_t eventKind, uint64_t targetId, int32_t count)
+{
+    return targetId != 0 && count == 1 &&
+        (eventKind == CoopProtocol::kStoryEventGrantKeycard ||
+            eventKind == CoopProtocol::kStoryEventGrantKeycode ||
+            eventKind == CoopProtocol::kStoryEventRosterPassword);
+}
+
+bool IsSharedAccessGrant(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
+}
+
+bool IsSharedAccessPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
+{
+    if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
+        !payload || payloadSize != sizeof(CoopProtocol::StoryEventPacket))
+        return false;
+    CoopProtocol::StoryEventPacket packet = {};
+    std::memcpy(&packet, payload, sizeof(packet));
+    return IsSharedAccessGrant(packet);
+}
+
 bool IsAreaScopedReliablePayload(uint16_t payloadType)
 {
     switch (static_cast<CoopProtocol::PacketType>(payloadType))
@@ -26995,6 +27018,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     ResetReplicationSequenceGuardsForWorldChange("local load complete");
     if (!loadFailed && !arkLevelTransitionComplete)
     {
+        m_pendingSharedAccessGrants.clear();
         // A native save load starts a different save timeline. Never export
         // entity transforms or durable object outcomes captured from the
         // previously loaded save into the new host/save scope.
@@ -53418,6 +53442,7 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_lastStoryEvent = lastEvent ? lastEvent : "-";
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
+    m_pendingSharedAccessGrants.clear();
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
     m_applyingRemoteStoryEvent = false;
@@ -54952,6 +54977,12 @@ void ModMain::TickNetwork(float frameTime)
     }
     m_localLevelName = networkLevelName;
     m_localLevelId = HashLevelName(m_localLevelName);
+
+    if (!m_pendingSharedAccessGrants.empty() && !m_pendingPostLoadResync && IsGameReady())
+    {
+        for (const auto& packet : std::exchange(m_pendingSharedAccessGrants, {}))
+            HandleStoryEvent(packet);
+    }
 
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ? "host receive failed" : "client receive failed");
     if (m_networkMode == CoopNetworkMode::Off)
@@ -61185,6 +61216,11 @@ bool ModMain::QueueLocalStoryEventForHook(
     if (IsReplayingRemoteDialogue())
         return false;
 
+    const bool sharedAccessGrant = IsSharedAccessGrant(eventKind, targetId, count);
+    // Restoring an older save is not a new grant. Native area travel keeps the live world.
+    if (sharedAccessGrant && !m_arkLevelTransitionLoadActive && (m_saveLoadGuardActive || m_pendingPostLoadResync))
+        return false;
+
     const bool classifiedStoryKind =
         eventKind >= CoopProtocol::kStoryEventGrantKeycard &&
         eventKind <= CoopProtocol::kStoryEventLiveExamEntered;
@@ -61223,7 +61259,7 @@ bool ModMain::QueueLocalStoryEventForHook(
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
-        !IsSessionGameplayReady())
+        (!sharedAccessGrant && !IsSessionGameplayReady()))
     {
         m_lastStoryEvent =
             "story_event_local_no_network_kind_" + std::to_string(eventKind) +
@@ -68399,15 +68435,16 @@ void ModMain::HandleStoryEvent(
 {
     ++m_receivedStoryEventPackets;
 
-    if (!IsSessionGameplayReady())
+    const bool sharedAccessGrant = IsSharedAccessGrant(packet);
+    if (!sharedAccessGrant && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = "drop_story_event_not_ready";
         return;
     }
 
-    if (packet.worldEpoch != 0 &&
-        packet.worldEpoch != m_localWorldEpoch)
+    if ((sharedAccessGrant && packet.worldEpoch == 0) ||
+        (packet.worldEpoch != 0 && packet.worldEpoch != m_localWorldEpoch))
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent =
@@ -68423,9 +68460,10 @@ void ModMain::HandleStoryEvent(
     const uint64_t localSaveHash =
         CurrentHostSaveKeyHash();
 
+    // A quicksave changes the key, not the live world that owns the credential.
     if (packet.hostSaveKeyHash == 0 ||
         localSaveHash == 0 ||
-        packet.hostSaveKeyHash != localSaveHash)
+        (!sharedAccessGrant && packet.hostSaveKeyHash != localSaveHash))
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent =
@@ -68450,6 +68488,21 @@ void ModMain::HandleStoryEvent(
             std::to_string(packet.eventKind) +
             "_target_" +
             std::to_string(packet.targetId);
+        return;
+    }
+
+    if (sharedAccessGrant && (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
+    {
+        if (m_arkLevelTransitionLoadActive)
+        {
+            m_pendingSharedAccessGrants.push_back(packet);
+            m_lastStoryEvent = "deferred_access_grant_during_area_load";
+        }
+        else
+        {
+            ++m_droppedStoryEventPackets;
+            m_lastStoryEvent = "drop_access_grant_during_save_load";
+        }
         return;
     }
 
@@ -69032,13 +69085,15 @@ bool ModMain::SendReliablePayloadTo(
 
     if (broadcastFromHost && !m_remotePeers.empty())
     {
+        const bool sharedAccessGrant = IsSharedAccessPayload(payloadType, payload, payloadSize);
         bool sentAny = false;
         bool allQueued = true;
         for (const auto& entry : m_remotePeers)
         {
             const RemotePeerSession& peer = entry.second;
             if (peer.address == 0 || peer.port == 0 ||
-                (type != CoopProtocol::PacketType::PeerPresence && !peer.sessionReady))
+                (sharedAccessGrant ? peer.worldEpoch != m_localWorldEpoch :
+                    (type != CoopProtocol::PacketType::PeerPresence && !peer.sessionReady)))
                 continue;
             sentAny = true;
             allQueued = QueueReliablePayloadToEndpoint(
@@ -69608,6 +69663,7 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         reliablePayloadType == CoopProtocol::PacketType::SharedDrop &&
         packet.payloadSize == sizeof(CoopProtocol::SharedDropPacket) && IsSharedDropServiceReady();
     if (!isCrossWorldControlPayload &&
+        !IsSharedAccessPayload(packet.payloadType, packet.payload, packet.payloadSize) &&
         !sharedDropServiceReceiveReady &&
         (m_loadControlNetworkPumpActive ||
             (!IsSessionGameplayReady() &&
@@ -69953,7 +70009,7 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::StoryEvent:
     {
-        if (payloadSize != sizeof(CoopProtocol::StoryEventPacket) || !IsSessionGameplayReady())
+        if (payloadSize != sizeof(CoopProtocol::StoryEventPacket))
             return;
 
         CoopProtocol::StoryEventPacket packet = {};
@@ -70550,11 +70606,12 @@ void ModMain::RelayReliablePayloadToPeers(
     if (!relayShared)
         return;
 
+    const bool sharedAccessGrant = IsSharedAccessPayload(packet.payloadType, packet.payload, packet.payloadSize);
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
         const bool worldReady =
-            (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+            (sharedAccessGrant || (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0) &&
             peer.worldEpoch != 0 && peer.worldEpoch == m_localWorldEpoch;
         if (peer.address == 0 || peer.port == 0 || !worldReady ||
             (peer.address == fromAddress && peer.port == fromPort) ||
