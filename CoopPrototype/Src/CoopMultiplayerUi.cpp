@@ -10,6 +10,7 @@
 #endif
 #include <Windows.h>
 #include <Xinput.h>
+#include <shellapi.h>
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -941,6 +942,18 @@ void ModMain::DrawMultiplayerUi()
     ImGui::TextColored(statusColor, "%s", m_sessionStatus.c_str());
     ImGui::SameLine(ImGui::GetWindowWidth() - 300.0f);
     ImGui::TextDisabled("PROTOCOL %u  BUILD %u", CoopProtocol::kProtocolVersion, CoopProtocol::kModBuild);
+
+    ImGui::BeginDisabled(openingInputSuppressed);
+    const bool reportBugsPressed = ImGui::SmallButton("Report Bugs");
+    trackUiItem("report_bugs");
+    ImGui::EndDisabled();
+    if (reportBugsPressed)
+    {
+        const auto result = ShellExecuteW(nullptr, L"open", L"https://github.com/x0rp01s0n/prey-coop/issues/new",
+            nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32)
+            QueueCoopHudFeedback("COULD NOT OPEN THE BUG REPORT PAGE", 4.0f);
+    }
 
     if (m_networkMode == CoopNetworkMode::Client && !m_sessionGameplayReady)
     {
