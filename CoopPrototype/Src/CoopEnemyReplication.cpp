@@ -5001,7 +5001,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     const Vec3& position,
     const Quat& rotation,
     uint64_t sourceGuid,
-    bool allowSpawn)
+    EnemyBindMode mode)
 {
     if ((m_networkMode != CoopNetworkMode::Client && m_networkMode != CoopNetworkMode::Host) ||
         enemyNetId == 0 ||
@@ -5030,6 +5030,8 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     }
     const bool storyCritical = rosterRecord &&
         (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagStoryCritical) != 0;
+    const bool rosterOnly = mode == EnemyBindMode::NativeRoster;
+    const bool nativeWithoutGuid = storyCritical && rosterRecord->entityGuid == 0;
 
     if (IsNetworkConsumedCystoidNest(enemyNetId, INVALID_ENTITYID))
     {
@@ -5039,7 +5041,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         return nullptr;
     }
 
-    if (ShouldSuppressRemoteCystoidChildState(archetypeId, position, "remote enemy bind"))
+    if (!rosterOnly && ShouldSuppressRemoteCystoidChildState(archetypeId, position, "remote enemy bind"))
     {
         DiscardRemoteEnemyBinding(enemyNetId, "suppressed remote cystoid child bind");
         return nullptr;
@@ -5131,7 +5133,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         return !storyCritical && entityCanUseLooseRuntimeGuidMatch(entity);
     };
 
-    auto isMatchingLiveEnemy = [&](IEntity* entity) -> bool
+    auto isLiveEnemyOfArchetype = [&](IEntity* entity) -> bool
     {
         if (!entity)
             return false;
@@ -5147,11 +5149,21 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         if (!archetype || archetype->GetId() != archetypeId)
             return false;
 
-        if (isDeadOrHidden(*entity))
+        return !(storyCritical && entity->IsGarbage()) && !isDeadOrHidden(*entity);
+    };
+
+    auto matchesEnemyIdentity = [&](IEntity& entity) -> bool
+    {
+        if (!entityMatchesSourceGuid(entity))
             return false;
 
-        if (!entityMatchesSourceGuid(*entity))
-            return false;
+        const EntityId entityId = entity.GetId();
+        if (rosterOnly)
+        {
+            const auto existing = m_enemyNetIdsByEntity.find(entityId);
+            return !IsCoopRuntimeEntityName(entity.GetName()) &&
+                (existing == m_enemyNetIdsByEntity.end() || existing->second == enemyNetId);
+        }
 
         for (const auto& entry : m_enemyAuthorities)
         {
@@ -5160,6 +5172,11 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         }
 
         return true;
+    };
+
+    auto isMatchingLiveEnemy = [&](IEntity* entity) -> bool
+    {
+        return isLiveEnemyOfArchetype(entity) && matchesEnemyIdentity(*entity);
     };
 
     auto removeRuntimeDuplicate = [&](EntityId duplicateId, const char* reason)
@@ -5263,11 +5280,12 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
             state.localMimicryTargetArchetypeId = 0;
             state.localMimicryReason = EArkNpcMimicryReason::none;
         }
+        const uint64_t bindingIdentity = storyCritical ? state.stableEnemyId : state.entityGuid;
         const bool resetRemoteBindingState =
             !state.remoteLocomotionAuthority ||
             state.entityId != entityId ||
             state.archetypeId != archetypeId ||
-            (sourceGuid != 0 && state.entityGuid != 0 && state.entityGuid != sourceGuid);
+            (sourceGuid != 0 && bindingIdentity != 0 && bindingIdentity != sourceGuid);
         if (resetRemoteBindingState)
         {
             state.remoteMannequinSequence = 0;
@@ -5352,7 +5370,9 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
             }
             m_enemyStableSpawnIdsByEntity[entityId] = rosterRecord->stableEnemyId;
         }
-        if (sourceGuid != 0)
+        if (storyCritical)
+            state.entityGuid = rosterRecord->entityGuid;
+        else if (sourceGuid != 0)
             state.entityGuid = sourceGuid;
         else
             TryGuardedCall(
@@ -5370,12 +5390,15 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
             m_enemyStableSpawnIdsByEntity[entityId] = sourceGuid;
         state.lastPosition = entity.GetWorldPos();
         state.lastRotation = entity.GetWorldRotation();
-        state.remoteTargetPosition = resetRemoteBindingState ? position : state.lastPosition;
-        state.remoteRawTargetPosition = resetRemoteBindingState ? position : state.remoteRawTargetPosition;
-        state.remoteTargetRotation = resetRemoteBindingState ? rotation : state.lastRotation;
+        state.remoteTargetPosition = resetRemoteBindingState && !rosterOnly ? position : state.lastPosition;
+        if (resetRemoteBindingState)
+            state.remoteRawTargetPosition = state.remoteTargetPosition;
+        state.remoteTargetRotation = resetRemoteBindingState && !rosterOnly ? rotation : state.lastRotation;
         state.hasLastPosition = true;
         m_enemyNetIdsByEntity[entityId] = enemyNetId;
-        MarkCoopRuntimeEntity(entity, true);
+        // A guidless story actor remains a native save entity even after its first pose.
+        if (!rosterOnly && !nativeWithoutGuid)
+            MarkCoopRuntimeEntity(entity, true);
 
         m_lastEnemyLocomotionEvent =
             std::string(reason ? reason : "bound remote enemy body") +
@@ -5383,12 +5406,16 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
             " entity=" + std::to_string(entityId) +
             " arch=" + std::to_string(archetypeId) +
             (resetRemoteBindingState ? " resetRemoteState=1" : "");
+        if (rosterOnly)
+            AppendEnemySyncTrace("roster", m_lastEnemyLocomotionEvent);
         return &entity;
     };
 
     auto spawnReplica = [&]() -> IEntity*
     {
-        if (!allowSpawn || storyCritical)
+        if (rosterOnly)
+            return nullptr;
+        if (mode != EnemyBindMode::SpawnMissing || storyCritical)
         {
             ++m_enemyLocomotionDrops;
             m_lastEnemyLocomotionEvent =
@@ -5460,7 +5487,11 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
 
             IEntity* stableEntity = gEnv->pEntitySystem->GetEntity(stableEntry.first);
             if (isMatchingLiveEnemy(stableEntity))
+            {
+                if (rosterOnly && m_enemyNetIdsByEntity.count(stableEntry.first) != 0)
+                    return stableEntity;
                 return bindEntity(*stableEntity, "bound remote enemy by roster stable id");
+            }
         }
     }
 
@@ -5471,6 +5502,9 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         {
             if (isMatchingLiveEnemy(puppetEntity))
                 return bindEntity(*puppetEntity, "promoted existing same-net enemy puppet");
+
+            if (rosterOnly)
+                return nullptr;
 
             m_enemyNetIdsByEntity.erase(puppetIt->second.entityId);
             m_enemyStableSpawnIdsByEntity.erase(puppetIt->second.entityId);
@@ -5487,7 +5521,12 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         if (IEntity* existingEntity = gEnv->pEntitySystem->GetEntity(existingIt->second.entityId))
         {
             if (isMatchingLiveEnemy(existingEntity))
-                return bindEntity(*existingEntity, "reused existing remote enemy authority body");
+                return rosterOnly
+                    ? existingEntity
+                    : bindEntity(*existingEntity, "reused existing remote enemy authority body");
+
+            if (rosterOnly)
+                return nullptr;
 
             m_enemyNetIdsByEntity.erase(existingIt->second.entityId);
             m_enemyStableSpawnIdsByEntity.erase(existingIt->second.entityId);
@@ -5538,11 +5577,38 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     EntityId bestEntityId = INVALID_ENTITYID;
     float bestDistanceSq = kEnemyLocomotionBindDistanceMeters * kEnemyLocomotionBindDistanceMeters;
 
+    // Generated names may differ after a native load. Infer identity only
+    // when the named archetype is unique on both sides.
+    const bool uniqueNamedRoster =
+        m_networkMode == CoopNetworkMode::Client && nativeWithoutGuid &&
+        rosterRecord->areaId == m_localLevelId && rosterRecord->archetypeId == archetypeId &&
+        sourceGuid != 0 && sourceGuid == rosterRecord->stableEnemyId &&
+        (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
+        (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0 &&
+        std::none_of(m_enemyRosterByNetId.begin(), m_enemyRosterByNetId.end(), [&](const auto& entry)
+        {
+            return entry.first != enemyNetId && entry.second.areaId == m_localLevelId &&
+                entry.second.archetypeId == archetypeId &&
+                (entry.second.flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
+                (entry.second.flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0;
+        });
+    IEntity* uniqueNative = nullptr;
+    bool ambiguousNative = false;
+
     iterator->MoveFirst();
     while (!iterator->IsEnd())
     {
         IEntity* entity = iterator->Next();
-        if (!isMatchingLiveEnemy(entity))
+        if (!isLiveEnemyOfArchetype(entity))
+            continue;
+
+        if (uniqueNamedRoster && !IsCoopRuntimeEntityName(entity->GetName()))
+        {
+            ambiguousNative = ambiguousNative || uniqueNative != nullptr;
+            uniqueNative = entity;
+        }
+
+        if (!matchesEnemyIdentity(*entity))
             continue;
 
         const EntityId entityId = entity->GetId();
@@ -5567,6 +5633,21 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         bestEntityId = entityId;
     }
     iterator->Release();
+
+    if (bestEntityId == INVALID_ENTITYID && uniqueNative && !ambiguousNative)
+    {
+        const EntityId entityId = uniqueNative->GetId();
+        const char* archetypeName = uniqueNative->GetArchetype()->GetName();
+        if (archetypeName && std::string_view(archetypeName).find("\\Named.") != std::string_view::npos &&
+            uniqueNative->GetGuid() == 0 &&
+            (!rosterOnly || (uniqueNative->GetWorldPos() - position).GetLengthSquared() < bestDistanceSq) &&
+            m_enemyNetIdsByEntity.count(entityId) == 0 &&
+            m_enemyStableSpawnIdsByEntity.count(entityId) == 0)
+        {
+            ++m_enemyLocomotionBinds;
+            return bindEntity(*uniqueNative, "bound unique native named enemy");
+        }
+    }
 
     if (bestEntityId == INVALID_ENTITYID)
         return spawnReplica();
@@ -5656,7 +5737,9 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
         targetPosition,
         targetRotation,
         packet.entityGuid,
-        m_networkMode == CoopNetworkMode::Client && allowDynamicSpawn);
+        m_networkMode == CoopNetworkMode::Client && allowDynamicSpawn
+            ? EnemyBindMode::SpawnMissing
+            : EnemyBindMode::Existing);
     if (!entity)
         return;
 
