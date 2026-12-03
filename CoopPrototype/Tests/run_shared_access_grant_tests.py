@@ -31,6 +31,21 @@ def main():
     load_guard_coral_clear = section(
         "    if (!arkLevelTransitionComplete)\n    {\n        m_pendingCoralQuestScans = 0;",
         "    if (!loadFailed && !arkLevelTransitionComplete)")
+    load_guard_begin = section(
+        "void ModMain::BeginCoopLoadGuard(const char* reason)",
+        "        m_liveExamEntered = false;")
+    load_save_started_clear = section(
+        "        if (systemEvent == ESYSTEM_EVENT_LOAD_SAVE_STARTED && !m_arkLevelTransitionLoadActive)",
+        "        if (m_saveLoadGuardActive || systemEvent != ESYSTEM_EVENT_LOAD_SAVE_STARTED)")
+    deep_storage_plot = section(
+        "void ModMain::ResetDeepStoragePlot()",
+        "bool ModMain::IsLocalStoryReadableComponent(")
+    alex_started = section(
+        "void ModMain::OnDeepStorageAlexStarted()",
+        "    if (ShouldSuppressDialogueStoryEvent(id))")
+    area_vault_guard = section(
+        "bool ModMain::ApplyAreaObjectEventMutation(",
+        "    if (packet.eventKind == CoopProtocol::kAreaObjectEventNpcPerformedNotice)")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
@@ -42,6 +57,7 @@ def main():
 #include <cassert>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -54,15 +70,38 @@ using CoopProtocol::StoryEventPacket;
 using string = std::string;
 using TFlowNodeId = uint16_t;
 using TFlowPortId = uint8_t;
+using EntityId = uint32_t;
+using EntityGUID = uint64_t;
+constexpr EntityId INVALID_ENTITYID = 0;
 enum class CoopNetworkMode { Off, Host, Client };
 enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED };
+enum class EArkConversationStatus { started, completed, interrupted };
+enum ESystemEvent { ESYSTEM_EVENT_LOAD_SAVE_STARTED = 1, ESYSTEM_EVENT_LEVEL_UNLOAD = 2 };
+struct ArkResponseManager {};
 constexpr uint64_t kCoralResearchTopic = 3149325216948275658ull;
 constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
 constexpr TFlowPortId kCoralScanCompletedPort = 3;
+bool failNextGuardedVoidCall = false;
+int guardedVoidCallFailuresRemaining = 0;
 template <typename Func, typename Out>
 bool TryGuardedCall(const char*, Func&& func, Out& out, std::string*)
 {
     out = func();
+    return true;
+}
+template <typename Func>
+bool TryGuardedVoidCall(const char*, Func&& func, std::string* reason)
+{
+    if (failNextGuardedVoidCall || guardedVoidCallFailuresRemaining > 0)
+    {
+        failNextGuardedVoidCall = false;
+        if (guardedVoidCallFailuresRemaining > 0)
+            --guardedVoidCallFailuresRemaining;
+        if (reason)
+            *reason = "injected_seh_failure";
+        return false;
+    }
+    func();
     return true;
 }
 std::string ToLowerAscii(std::string value)
@@ -108,12 +147,36 @@ struct SFlowNodeConfig
 {
     const SInputPortConfig* pInputPorts = nullptr;
 };
+struct SFlowSystemVoid {};
 struct SFlowAddress
 {
     TFlowNodeId node = 0;
     TFlowPortId port = 0;
     bool isOutput = false;
+    SFlowAddress() = default;
+    SFlowAddress(TFlowNodeId n, TFlowPortId p, bool o) : node(n), port(p), isOutput(o) {}
 };
+struct IFlowEdgeIterator
+{
+    struct Edge
+    {
+        TFlowNodeId fromNodeId = 0;
+        TFlowPortId fromPortId = 0;
+        TFlowNodeId toNodeId = 0;
+        TFlowPortId toPortId = 0;
+    };
+    std::vector<Edge> edges;
+    size_t index = 0;
+    bool Next(Edge& out)
+    {
+        if (index >= edges.size())
+            return false;
+        out = edges[index++];
+        return true;
+    }
+};
+struct ModMain;
+ModMain* activeTestMod = nullptr;
 struct IFlowGraph
 {
     enum EFlowGraphType { eFGT_Default = 0, eFGT_GlobalAction = 1 };
@@ -121,17 +184,159 @@ struct IFlowGraph
     const char* nodeTypeName = "ArkPlayer:AlienScanEvent";
     std::vector<SInputPortConfig> inputPorts;
     std::vector<TFlowInputData> inputValues;
-    EFlowGraphType GetType() const { return type; }
-    const char* GetNodeTypeName(TFlowNodeId) const { return nodeTypeName; }
-    void GetNodeConfiguration(TFlowNodeId, SFlowNodeConfig& cfg) const
+    struct NodeInfo
     {
+        TFlowNodeId id = 0;
+        const char* typeName = "";
+        EntityId entityId = INVALID_ENTITYID;
+        std::vector<SInputPortConfig> ports;
+        std::vector<TFlowInputData> values;
+    };
+    std::vector<NodeInfo> nodes;
+    std::vector<IFlowEdgeIterator::Edge> edges;
+    int activateCalls = 0;
+    bool sawApplyingRemoteStory = false;
+    bool sawApplyingRemoteArea = false;
+    SFlowAddress lastActivated{};
+
+    const NodeInfo* FindNode(TFlowNodeId id) const
+    {
+        for (const auto& n : nodes)
+            if (n.id == id)
+                return &n;
+        return nullptr;
+    }
+    EFlowGraphType GetType() const { return type; }
+    const char* GetNodeTypeName(TFlowNodeId id) const
+    {
+        if (const auto* n = FindNode(id))
+            return n->typeName;
+        return nodeTypeName;
+    }
+    EntityId GetEntityId(TFlowNodeId id) const
+    {
+        if (const auto* n = FindNode(id))
+            return n->entityId;
+        return INVALID_ENTITYID;
+    }
+    void GetNodeConfiguration(TFlowNodeId id, SFlowNodeConfig& cfg) const
+    {
+        if (const auto* n = FindNode(id))
+        {
+            cfg.pInputPorts = n->ports.empty() ? nullptr : n->ports.data();
+            return;
+        }
         cfg.pInputPorts = inputPorts.empty() ? nullptr : inputPorts.data();
     }
-    const TFlowInputData* GetInputValue(TFlowNodeId, TFlowPortId port) const
+    const TFlowInputData* GetInputValue(TFlowNodeId id, TFlowPortId port) const
     {
+        if (const auto* n = FindNode(id))
+            return port < n->values.size() ? &n->values[port] : nullptr;
         return port < inputValues.size() ? &inputValues[port] : nullptr;
     }
+    std::unique_ptr<IFlowEdgeIterator> CreateEdgeIterator() const
+    {
+        auto it = std::make_unique<IFlowEdgeIterator>();
+        it->edges = edges;
+        return it;
+    }
+    void ActivatePort(SFlowAddress addr, SFlowSystemVoid);
 };
+bool FlowInputMatches(IFlowGraph& graph, TFlowNodeId nodeId, const char* portName, const std::string& expected)
+{
+    SFlowNodeConfig config{};
+    graph.GetNodeConfiguration(nodeId, config);
+    if (!config.pInputPorts)
+        return false;
+    for (uint16_t port = 0; port < 64 && config.pInputPorts[port].name; ++port)
+    {
+        if (ToLowerAscii(config.pInputPorts[port].name) != ToLowerAscii(portName))
+            continue;
+        const TFlowInputData* input = graph.GetInputValue(nodeId, static_cast<TFlowPortId>(port));
+        string value;
+        return input && input->GetValueWithConversion(value) &&
+            ToLowerAscii(value) == ToLowerAscii(expected);
+    }
+    return false;
+}
+struct IEntity
+{
+    EntityId id = 99;
+    EntityId GetId() const { return id; }
+};
+IEntity stubVaultButton{99};
+int stubVaultInteractive = 1;
+struct IEntitySystem
+{
+    uint64_t buttonGuid = 4934231888997069649ULL;
+    EntityId FindEntityByGuid(EntityGUID guid) const { return guid == buttonGuid ? stubVaultButton.id : INVALID_ENTITYID; }
+    IEntity* GetEntity(EntityId id) const { return id == stubVaultButton.id ? &stubVaultButton : nullptr; }
+};
+void* GetArkInteractiveObjectExtensionFromEntity(IEntity* e) { return e == &stubVaultButton ? &stubVaultInteractive : nullptr; }
+struct IGameToken
+{
+    std::string value;
+    bool boolValue = false;
+    void SetValueAsString(const char* v) { value = v ? v : ""; }
+};
+struct IGameTokenSystem
+{
+    IGameToken destinationToken;
+    IGameToken lockdownToken;
+    IGameToken* FindToken(int id)
+    {
+        if (id == 101193842) return &destinationToken;
+        if (id == 362247578) return &lockdownToken;
+        return nullptr;
+    }
+};
+bool TryReadStoryGlobalBoolToken(IGameToken* tok, bool& out, const char*, std::string*)
+{
+    if (!tok) return false;
+    out = tok->boolValue;
+    return true;
+}
+struct IGameFramework
+{
+    int scheduledEndLevelCount = 0;
+    std::string lastScheduledLevel;
+    void ScheduleEndLevel(const char* lvl)
+    {
+        ++scheduledEndLevelCount;
+        lastScheduledLevel = lvl ? lvl : "";
+    }
+};
+using CCryAction = IGameFramework;
+struct IGame
+{
+    IGameFramework framework;
+    IGameFramework* GetIGameFramework() { return &framework; }
+};
+struct MockEnv
+{
+    IEntitySystem entitySystem;
+    IGame game;
+    IEntitySystem* pEntitySystem = &entitySystem;
+    IGame* pGame = &game;
+};
+MockEnv engine;
+MockEnv* gEnv = &engine;
+IFlowGraph* activeLockdownGraph = nullptr;
+IFlowGraph* activeVaultGraph = nullptr;
+IFlowGraph* FindAuthoredEntityGraph(uint64_t guid)
+{
+    if (guid == 0x49202970879F5AB6ULL) return activeLockdownGraph;
+    if (guid == 0x4DFBEBA0148F00F0ULL) return activeVaultGraph;
+    return nullptr;
+}
+struct HookArkInteractiveObjectActivate
+{
+    int invokeCalls = 0;
+    bool sawApplyingRemoteStory = false;
+    bool sawApplyingRemoteArea = false;
+    void InvokeOrig(void*, bool, bool, bool);
+};
+HookArkInteractiveObjectActivate s_hookArkInteractiveObjectActivate;
 constexpr int eST_SaveGame = 1;
 enum class SerializationMode { Read, Write };
 struct TSerialize
@@ -190,12 +395,15 @@ struct ModMain
     int m_socket = 1;
     bool m_hasRemoteEndpoint = true;
     bool m_applyingRemoteStoryEvent = false;
+    bool m_applyingRemoteAreaObjectEvent = false;
     bool m_remoteMainLiftPresentationActive = false;
     bool m_saveLoadGuardActive = false;
     bool m_pendingPostLoadResync = false;
     bool m_arkLevelTransitionLoadActive = false;
     bool m_loadControlNetworkPumpActive = false;
+    bool m_localPlayerDowned = false;
     bool sameAreaReady = false;
+    uint32_t m_loadGuardBeginCount = 0;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
     uint32_t m_localWorldEpoch = 6;
@@ -212,9 +420,21 @@ struct ModMain
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
     ArkObjectiveComponent objective;
+    IGameTokenSystem tokenSystem;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;
+    uint32_t m_deepStorageLockdownEpoch = 0;
+    bool m_pendingDeepStorageLockdown = false;
+    bool m_pendingDeepStorageLockdownBroadcast = false;
+    uint8_t m_deepStorageLockdownRetryCount = 0;
+    float m_deepStorageAlexStartWait = 0.0f;
+    bool m_deepStorageAlexPlaying = false;
+    uint32_t m_dataVaultReleaseEpoch = 0;
+    bool m_pendingDataVaultRelease = false;
+    bool m_dataVaultReleaseActivatedLocally = false;
+    uint8_t m_dataVaultReleaseRetryCount = 0;
+    int nativePartyTravelRequests = 0;
     std::set<uint64_t> m_appliedStoryEventIds;
     struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea; };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
@@ -227,6 +447,8 @@ struct ModMain
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
 
     bool IsReplayingRemoteDialogue() const { return false; }
+    IGameTokenSystem* GetStoryGameTokenSystem() { return &tokenSystem; }
+    void PrepareAuthoredMissionTransition(const char*) { ++nativePartyTravelRequests; m_arkLevelTransitionLoadActive = true; }
     ArkObjectiveComponent* GetStoryObjectiveComponent() { return &objective; }
     bool IsLocalStoryObjectiveComponent(ArkObjectiveComponent* component) { return component == &objective; }
     void SerializeCoralQuestScans(ArkObjectiveComponent*, TSerialize);
@@ -234,6 +456,18 @@ struct ModMain
     bool RecordCoralQuestScan(uint64_t, bool);
     void ApplyPendingCoralQuestScans();
     bool ApplyStoryEventMutation(const StoryEventPacket&, std::string&);
+    bool ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPacket&, std::string&, uint64_t* = nullptr);
+    bool EnsureDeepStorageForPlot();
+    bool ApplyPendingDeepStorageLockdown();
+    bool IsDataVaultWaitingForAlex(float);
+    bool PlayPendingDataVaultRelease(float);
+    void ResetDeepStoragePlot();
+    void BeginCoopLoadGuard(const char* reason);
+    void SimulateLoadSaveStartedEvent();
+    void OnDeepStorageAlexStarted();
+    void OnLocalStoryConversationStatusChanged(ArkResponseManager*, uint64_t, int, bool, const char*);
+    bool IsLocalStoryResponseManager(ArkResponseManager*) const { return true; }
+    bool IsValidStoryConversationStatus(int) const { return true; }
     bool IsClientAreaAuthorityActive() const { return false; }
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
@@ -275,7 +509,43 @@ struct ModMain
     void FlushPendingStoryEvents();
     void EndCoopLoadGuardCoralCleanup(bool loadFailed);
 };
-""" + cargo_ids + access + coral_topic_filter + send + coral + broadcast + coral_receive + r"""
+void IFlowGraph::ActivatePort(SFlowAddress addr, SFlowSystemVoid)
+{
+    ++activateCalls;
+    lastActivated = addr;
+    if (activeTestMod)
+    {
+        sawApplyingRemoteStory = activeTestMod->m_applyingRemoteStoryEvent;
+        sawApplyingRemoteArea = activeTestMod->m_applyingRemoteAreaObjectEvent;
+    }
+}
+void HookArkInteractiveObjectActivate::InvokeOrig(void*, bool, bool, bool)
+{
+    ++invokeCalls;
+    if (activeTestMod)
+    {
+        sawApplyingRemoteStory = activeTestMod->m_applyingRemoteStoryEvent;
+        sawApplyingRemoteArea = activeTestMod->m_applyingRemoteAreaObjectEvent;
+    }
+}
+""" + cargo_ids + access + coral_topic_filter + send + coral + broadcast + deep_storage_plot + alex_started + r"""
+    (void)reason;
+}
+""" + load_guard_begin + r"""
+    }
+    m_saveLoadGuardActive = true;
+}
+void ModMain::SimulateLoadSaveStartedEvent()
+{
+    const ESystemEvent systemEvent = ESYSTEM_EVENT_LOAD_SAVE_STARTED;
+""" + load_save_started_clear + r"""
+}
+""" + area_vault_guard + r"""
+    (void)doorOpenConfirmationGuid;
+    detail = "allowed_area_object_event";
+    return true;
+}
+""" + coral_receive + r"""
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
         nativeTurretsReady = packet.count != 0;
     if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
@@ -454,6 +724,8 @@ int main()
     invalidCoral.targetId = a;
     invalidCoral.count = 2;
     assert(!IsTravelSafeStoryPayload(wireKind, &invalidCoral, sizeof(invalidCoral)));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, 123, 1, 0));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, a, 2, 0));
     observer.m_localLevelName = "campaign/station/lobby";
     observer.m_saveLoadGuardActive = true;
     observer.HandleStoryEvent(scanner.sent.back());
@@ -841,6 +1113,224 @@ int main()
     StoryEventPacket description = {};
     description.eventKind = kStoryEventObjectiveDescription;
     assert(!IsSupersedableStoryPacket(description));
+
+    // Deep Storage lockdown, Alex-before-cabin ordering, FlowGraph guards, and save-load isolation.
+    IFlowGraph lockdownGraph;
+    lockdownGraph.nodes = {
+        {14813, "Logic:Any", INVALID_ENTITYID, {}, {}},
+        {522, "Logic:Gate", INVALID_ENTITYID, {}, {}},
+        {14703, "Mission:GameTokenSet", INVALID_ENTITYID,
+            {{"gametokenid_Token"}, {"Value"}, {nullptr}},
+            {{"362247578", true}, {"True", true}}},
+    };
+    lockdownGraph.edges = {
+        {522, 0, 14703, 0},
+        {14813, 1, 522, 0},
+    };
+    IFlowGraph vaultGraph;
+    vaultGraph.nodes = {
+        {2592, "entity:ArkInteractiveObject", stubVaultButton.id, {}, {}},
+        {2598, "Logic:Gate", INVALID_ENTITYID, {{"In"}, {"Open"}, {nullptr}}, {}},
+    };
+    vaultGraph.edges = {
+        {2592, 0, 2598, 0},
+    };
+    activeLockdownGraph = &lockdownGraph;
+    activeVaultGraph = &vaultGraph;
+
+    ModMain vaultSource;
+    ModMain latePeer;
+    activeTestMod = &latePeer;
+    vaultSource.m_localLevelId = HashNormalizedLevelName(kDeepStorageLevel);
+    assert(!IsCrossAreaStoryEvent(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0,
+        kStoryEventFlagDeepStorageLockdown));
+    assert(!IsCrossAreaStoryEvent(kStoryEventTaskCompleted, kDataVaultEscapeTask, 2, 0));
+    assert(vaultSource.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1,
+        kStoryEventFlagDeepStorageLockdown, "native Alex lockdown"));
+    assert(vaultSource.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kDataVaultEscapeTask, 2,
+        kStoryEventFlagDataVaultRelease, "native vault button"));
+    const auto lockdown = vaultSource.sent.front();
+    auto release = vaultSource.sent.back();
+    assert(!IsSupersedableStoryPacket(lockdown));
+    assert(IsTravelSafeStoryPayload(wireKind, &lockdown, sizeof(lockdown)));
+    assert(IsTravelSafeStoryPayload(wireKind, &release, sizeof(release)));
+
+    // Receive-side AreaObjectEvent guard ignores kDataVaultReleaseButtonGuid activation.
+    {
+        CoopProtocol::AreaObjectEventPacket btnEvent = {};
+        btnEvent.eventKind = CoopProtocol::kAreaObjectEventInteractiveObjectActive;
+        btnEvent.targetGuid = kDataVaultReleaseButtonGuid;
+        btnEvent.value = 1;
+        std::string areaDetail;
+        assert(!latePeer.ApplyAreaObjectEventMutation(btnEvent, areaDetail));
+        assert(areaDetail == "ignored_data_vault_release_button_area_event");
+        btnEvent.targetGuid = kDataVaultReleaseButtonGuid + 1;
+        assert(latePeer.ApplyAreaObjectEventMutation(btnEvent, areaDetail));
+        assert(areaDetail == "allowed_area_object_event");
+    }
+
+    latePeer.m_saveLoadGuardActive = true;
+    latePeer.m_arkLevelTransitionLoadActive = true;
+    latePeer.m_pendingPostLoadResync = true;
+    latePeer.HandleStoryEvent(lockdown);
+    latePeer.HandleStoryEvent(release);
+    assert(!latePeer.ApplyPendingDeepStorageLockdown());
+    assert(!latePeer.PlayPendingDataVaultRelease(100.0f));
+    assert(latePeer.m_pendingDataVaultRelease && latePeer.m_pendingDeepStorageLockdown &&
+        lockdownGraph.activateCalls == 0 && s_hookArkInteractiveObjectActivate.invokeCalls == 0 &&
+        latePeer.nativePartyTravelRequests == 0);
+
+    // ApplyPendingDeepStorageLockdown must wait while saveLoadGuardActive or arkLevelTransitionLoadActive is set.
+    latePeer.m_localLevelName = kDeepStorageLevel;
+    latePeer.m_pendingPostLoadResync = false;
+    latePeer.m_saveLoadGuardActive = true;
+    latePeer.m_arkLevelTransitionLoadActive = false;
+    assert(!latePeer.ApplyPendingDeepStorageLockdown() && lockdownGraph.activateCalls == 0);
+    latePeer.m_saveLoadGuardActive = false;
+    latePeer.m_arkLevelTransitionLoadActive = true;
+    assert(!latePeer.ApplyPendingDeepStorageLockdown() && lockdownGraph.activateCalls == 0);
+
+    // Once ready, ApplyPendingDeepStorageLockdown wraps ActivatePort with m_applyingRemoteStoryEvent = true.
+    latePeer.m_arkLevelTransitionLoadActive = false;
+    failNextGuardedVoidCall = true;
+    assert(!latePeer.ApplyPendingDeepStorageLockdown());
+    assert(latePeer.m_pendingDeepStorageLockdown && lockdownGraph.activateCalls == 0);
+    assert(latePeer.m_deepStorageAlexStartWait == 0.0f);
+    assert(latePeer.ApplyPendingDeepStorageLockdown());
+    assert(!latePeer.m_pendingDeepStorageLockdown && lockdownGraph.activateCalls == 1);
+    assert(lockdownGraph.sawApplyingRemoteStory && lockdownGraph.sawApplyingRemoteArea);
+    assert(!latePeer.m_applyingRemoteStoryEvent && !latePeer.m_applyingRemoteAreaObjectEvent);
+    assert(latePeer.m_deepStorageAlexStartWait == kDeepStorageAlexStartTimeout);
+
+    // PlayPendingDataVaultRelease waits for Alex and retains m_pendingDataVaultRelease when TryGuardedVoidCall fails.
+    latePeer.PlayPendingDataVaultRelease(1.0f);
+    assert(s_hookArkInteractiveObjectActivate.invokeCalls == 0);
+    latePeer.OnDeepStorageAlexStarted();
+    latePeer.PlayPendingDataVaultRelease(100.0f);
+    assert(s_hookArkInteractiveObjectActivate.invokeCalls == 0); // Active dialogue has no timeout.
+    latePeer.OnLocalStoryConversationStatusChanged(nullptr, kDeepStorageLockdownAlex,
+        static_cast<int>(EArkConversationStatus::completed), true, "native dialogue");
+
+    failNextGuardedVoidCall = true;
+    latePeer.PlayPendingDataVaultRelease(1.0f);
+    assert(s_hookArkInteractiveObjectActivate.invokeCalls == 0);
+    assert(latePeer.m_pendingDataVaultRelease && !latePeer.m_dataVaultReleaseActivatedLocally);
+    assert(!latePeer.m_applyingRemoteStoryEvent && !latePeer.m_applyingRemoteAreaObjectEvent);
+
+    // Next attempt succeeds, clears pending flag, sets local activation flag, and wrapped InvokeOrig with remote guards.
+    latePeer.PlayPendingDataVaultRelease(1.0f);
+    assert(s_hookArkInteractiveObjectActivate.invokeCalls == 1 && !latePeer.m_pendingDataVaultRelease);
+    assert(latePeer.m_dataVaultReleaseActivatedLocally);
+    assert(s_hookArkInteractiveObjectActivate.sawApplyingRemoteStory &&
+        s_hookArkInteractiveObjectActivate.sawApplyingRemoteArea);
+    assert(!latePeer.m_applyingRemoteStoryEvent && !latePeer.m_applyingRemoteAreaObjectEvent);
+    ++release.eventId;
+    latePeer.HandleStoryEvent(release);
+    latePeer.PlayPendingDataVaultRelease(1.0f);
+    assert(s_hookArkInteractiveObjectActivate.invokeCalls == 1);
+
+    // Retry cap aborts persistently failing Data Vault release without arming cabin transition.
+    {
+        ModMain brokenPeer;
+        activeTestMod = &brokenPeer;
+        brokenPeer.m_localLevelName = kDeepStorageLevel;
+        auto retryRelease = release;
+        retryRelease.eventId = 999;
+        brokenPeer.HandleStoryEvent(retryRelease);
+        assert(brokenPeer.m_pendingDataVaultRelease);
+        guardedVoidCallFailuresRemaining = kMaxDeepStorageReplayRetries;
+        for (uint8_t i = 0; i < kMaxDeepStorageReplayRetries - 1; ++i)
+        {
+            brokenPeer.PlayPendingDataVaultRelease(1.0f);
+            assert(brokenPeer.m_pendingDataVaultRelease && !brokenPeer.m_dataVaultReleaseActivatedLocally);
+        }
+        brokenPeer.PlayPendingDataVaultRelease(1.0f);
+        assert(!brokenPeer.m_pendingDataVaultRelease && !brokenPeer.m_dataVaultReleaseActivatedLocally);
+        activeTestMod = &latePeer;
+    }
+
+    // BeginCoopLoadGuard distinguishes genuine Data Vault cabin exit from manual save loads / quickloads.
+    {
+        // Genuine cabin exit after local activation sets m_arkLevelTransitionLoadActive = true.
+        ModMain cabinPeer;
+        cabinPeer.m_localLevelName = kDeepStorageLevel;
+        cabinPeer.m_dataVaultReleaseEpoch = cabinPeer.m_localWorldEpoch;
+        cabinPeer.m_dataVaultReleaseActivatedLocally = true;
+        cabinPeer.BeginCoopLoadGuard("LEVEL_UNLOAD");
+        assert(cabinPeer.m_arkLevelTransitionLoadActive);
+
+        // Unactivated remote release must NOT misclassify LEVEL_UNLOAD as cabin exit.
+        ModMain unactivatedPeer;
+        unactivatedPeer.m_localLevelName = kDeepStorageLevel;
+        unactivatedPeer.m_dataVaultReleaseEpoch = unactivatedPeer.m_localWorldEpoch;
+        unactivatedPeer.m_dataVaultReleaseActivatedLocally = false;
+        unactivatedPeer.BeginCoopLoadGuard("LEVEL_UNLOAD");
+        assert(!unactivatedPeer.m_arkLevelTransitionLoadActive);
+
+        // Manual save load via CCryAction::LoadGame clears release epoch and is NOT misclassified.
+        ModMain loadGamePeer;
+        loadGamePeer.m_localLevelName = kDeepStorageLevel;
+        loadGamePeer.m_dataVaultReleaseEpoch = loadGamePeer.m_localWorldEpoch;
+        loadGamePeer.m_dataVaultReleaseActivatedLocally = true;
+        loadGamePeer.BeginCoopLoadGuard("CCryAction::LoadGame");
+        assert(!loadGamePeer.m_arkLevelTransitionLoadActive && loadGamePeer.m_dataVaultReleaseEpoch == 0 &&
+            !loadGamePeer.m_dataVaultReleaseActivatedLocally);
+        loadGamePeer.m_saveLoadGuardActive = false;
+        loadGamePeer.BeginCoopLoadGuard("LEVEL_LOAD_PREPARE");
+        assert(!loadGamePeer.m_arkLevelTransitionLoadActive);
+
+        // ESYSTEM_EVENT_LOAD_SAVE_STARTED clears release epoch before LEVEL_LOAD_PREPARE / LEVEL_UNLOAD.
+        ModMain quickloadPeer;
+        quickloadPeer.m_localLevelName = kDeepStorageLevel;
+        quickloadPeer.m_dataVaultReleaseEpoch = quickloadPeer.m_localWorldEpoch;
+        quickloadPeer.m_dataVaultReleaseActivatedLocally = true;
+        quickloadPeer.SimulateLoadSaveStartedEvent();
+        assert(quickloadPeer.m_dataVaultReleaseEpoch == 0 && !quickloadPeer.m_dataVaultReleaseActivatedLocally);
+        quickloadPeer.BeginCoopLoadGuard("LEVEL_LOAD_PREPARE");
+        assert(!quickloadPeer.m_arkLevelTransitionLoadActive);
+    }
+
+    latePeer.ResetDeepStoragePlot();
+    latePeer.m_saveLoadGuardActive = true; // Real save rewind, not travel.
+    latePeer.m_appliedStoryEventIds.clear();
+    latePeer.HandleStoryEvent(lockdown);
+    latePeer.HandleStoryEvent(release);
+    assert(!latePeer.m_pendingDataVaultRelease && !latePeer.m_pendingDeepStorageLockdown);
+    assert(latePeer.m_lastStoryEvent == "drop_cross_area_story_during_save_load");
+    latePeer.m_saveLoadGuardActive = false;
+    ++latePeer.m_localWorldEpoch;
+    latePeer.HandleStoryEvent(release);
+    assert(!latePeer.m_pendingDataVaultRelease);
+
+    // Offsite EnsureDeepStorageForPlot waits while downed or loading, then travels when interactive.
+    ModMain offsite;
+    activeTestMod = &offsite;
+    offsite.m_localLevelName = "campaign/executive/arboretum";
+    auto wrongLevel = release;
+    wrongLevel.levelId = 12;
+    offsite.HandleStoryEvent(wrongLevel);
+    assert(!offsite.m_pendingDataVaultRelease && !offsite.PlayPendingDataVaultRelease(1.0f));
+    offsite.HandleStoryEvent(release);
+    assert(offsite.m_pendingDataVaultRelease);
+    const int scheduledBefore = engine.game.framework.scheduledEndLevelCount;
+    offsite.m_localPlayerDowned = true;
+    assert(!offsite.PlayPendingDataVaultRelease(1.0f));
+    assert(offsite.nativePartyTravelRequests == 0 &&
+        engine.game.framework.scheduledEndLevelCount == scheduledBefore);
+    offsite.m_localPlayerDowned = false;
+    offsite.m_saveLoadGuardActive = true;
+    assert(!offsite.EnsureDeepStorageForPlot());
+    offsite.m_saveLoadGuardActive = false;
+    gameReady = false;
+    assert(!offsite.EnsureDeepStorageForPlot());
+    gameReady = true;
+    assert(offsite.PlayPendingDataVaultRelease(1.0f));
+    assert(offsite.nativePartyTravelRequests == 1 &&
+        engine.game.framework.scheduledEndLevelCount == scheduledBefore + 1 &&
+        engine.game.framework.lastScheduledLevel == "CorporateIT" &&
+        offsite.tokenSystem.destinationToken.value == "From_Arboretum");
+    assert(s_hookArkInteractiveObjectActivate.invokeCalls == 1);
+    activeTestMod = nullptr;
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -852,7 +1342,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans and rewind passed")
+    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans, Deep Storage sequence and rewind passed")
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@
 namespace CoopProtocol
 {
 constexpr uint32_t kPacketMagic = 0x504F4F43; // "COOP" on little endian
-constexpr uint16_t kProtocolVersion = 271;
+constexpr uint16_t kProtocolVersion = 272;
 constexpr uint32_t kModBuild = 20260725;
 constexpr size_t kUsernameSize = 32;
 constexpr size_t kPasswordSize = 32;
@@ -267,6 +267,8 @@ constexpr uint16_t kStoryEventFlagShowHud = 1u << 1;
 constexpr uint16_t kStoryEventFlagResponseWriteback = 1u << 2;
 constexpr uint16_t kStoryEventFlagResponseConversation = 1u << 3;
 constexpr uint16_t kStoryEventFlagResponseComplete = 1u << 4;
+constexpr uint16_t kStoryEventFlagDataVaultRelease = 1u << 5;
+constexpr uint16_t kStoryEventFlagDeepStorageLockdown = 1u << 6;
 constexpr uint16_t kAreaObjectEventDoorOpen = 1;
 constexpr uint16_t kAreaObjectEventDoorLocked = 2;
 constexpr uint16_t kAreaObjectEventDoorPowered = 3;

@@ -1693,6 +1693,7 @@ public:
     void OnLocalDialogueCompleted(uint64_t dialogueId, bool complete, const char* reason);
     void OnLocalStoryConditionStateChanged(ArkGameStateConditionManager* manager, uint16_t eventKind, uint64_t id, int count, bool changed, const char* reason);
     void OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason);
+    void OnDeepStorageAlexStarted();
     void SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer);
     void ResetCoralQuestScans(ArkObjectiveComponent* component);
     bool RecordCoralQuestScan(uint64_t markerGuid, bool remote);
@@ -2049,6 +2050,12 @@ private:
     bool IsLocalStoryFabricationPlanComponent(const ArkFabricationPlanComponent* component) const;
     bool IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* component) const;
     void ApplyPendingCoralQuestScans();
+    void ResetDeepStoragePlot();
+    void PrepareAuthoredMissionTransition(const char* nextLevel);
+    bool EnsureDeepStorageForPlot();
+    bool ApplyPendingDeepStorageLockdown();
+    bool PlayPendingDataVaultRelease(float frameTime);
+    bool IsDataVaultWaitingForAlex(float frameTime);
     bool IsLocalStoryUtilityComponent(const ArkUtilityComponent* component) const;
     bool IsLocalStoryReadableComponent(const void* component, uint16_t eventKind) const;
     bool IsLocalStoryRosterComponent(const ArkRosterComponent* component) const;
@@ -3497,6 +3504,16 @@ private:
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;
+    uint32_t m_deepStorageLockdownEpoch = 0;
+    bool m_pendingDeepStorageLockdown = false;
+    bool m_pendingDeepStorageLockdownBroadcast = false;
+    uint8_t m_deepStorageLockdownRetryCount = 0;
+    float m_deepStorageAlexStartWait = 0.0f;
+    bool m_deepStorageAlexPlaying = false;
+    uint32_t m_dataVaultReleaseEpoch = 0;
+    bool m_pendingDataVaultRelease = false;
+    bool m_dataVaultReleaseActivatedLocally = false;
+    uint8_t m_dataVaultReleaseRetryCount = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
     std::string m_lastDialogueLeaseEvent = "-";
