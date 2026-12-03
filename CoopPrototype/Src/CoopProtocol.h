@@ -267,6 +267,7 @@ constexpr uint16_t kStoryEventFlagShowHud = 1u << 1;
 constexpr uint16_t kStoryEventFlagResponseWriteback = 1u << 2;
 constexpr uint16_t kStoryEventFlagResponseConversation = 1u << 3;
 constexpr uint16_t kStoryEventFlagResponseComplete = 1u << 4;
+constexpr uint16_t kStoryEventFlagSharedTimerTask = 1u << 8;
 constexpr uint16_t kAreaObjectEventDoorOpen = 1;
 constexpr uint16_t kAreaObjectEventDoorLocked = 2;
 constexpr uint16_t kAreaObjectEventDoorPowered = 3;
@@ -432,6 +433,7 @@ enum class PacketType : uint16_t
     EnemyDeathPresentation = 0x24,
     TextChat = 0x25,
     EnemyInteraction = 0x26,
+    ObjectiveTimer = 0x28,
 };
 
 enum class EnemyMannequinActionCommand : uint16_t
@@ -529,6 +531,31 @@ struct PacketHeader
     uint16_t version = kProtocolVersion;
     uint16_t type = 0;
     uint32_t sequence = 0;
+};
+
+enum class ObjectiveTimerPhase : uint8_t
+{
+    Running,
+    Stopped,
+    Elapsed,
+};
+
+// Proposals go through the session router, but only the owner runs the native timer.
+struct ObjectiveTimerPacket
+{
+    uint32_t magic = kPacketMagic;
+    uint16_t version = kProtocolVersion;
+    uint16_t type = static_cast<uint16_t>(PacketType::ObjectiveTimer);
+    uint32_t sequence = 0;
+    uint64_t taskId = 0;
+    uint64_t owner = 0;
+    uint64_t originLevel = 0;
+    uint32_t worldEpoch = 0;
+    uint32_t generation = 0;
+    float remaining = 0.0f;
+    ObjectiveTimerPhase phase = ObjectiveTimerPhase::Running;
+    uint8_t showOnHud = 0;
+    uint8_t start = 0;
 };
 
 struct PlayerPosePacket
@@ -1635,6 +1662,7 @@ static_assert(sizeof(EnemyProjectileEventPacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyAbilityFxEventPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyMannequinActionPacket) <= kReliablePayloadSize);
 static_assert(sizeof(StoryEventPacket) <= kReliablePayloadSize);
+static_assert(sizeof(ObjectiveTimerPacket) <= kReliablePayloadSize);
 static_assert(sizeof(AreaObjectEventPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyRosterPacket) <= kReliablePayloadSize);
 static_assert(sizeof(CorpsePhantomRequestPacket) <= kReliablePayloadSize);

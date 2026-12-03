@@ -27,7 +27,7 @@ def main():
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
-    flush = section("    if (!m_pendingSharedAccessGrants.empty()", "    TickReceivePackets(")
+    flush = section("    if (!m_pendingAreaStoryEvents.empty()", "    TickReceivePackets(")
     fixture = r"""
 #include "CoopProtocol.h"
 #include <algorithm>
@@ -128,7 +128,7 @@ struct ModMain
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     std::set<uint64_t> m_appliedStoryEventIds;
-    std::vector<StoryEventPacket> m_pendingSharedAccessGrants;
+    std::vector<StoryEventPacket> m_pendingAreaStoryEvents;
     std::vector<StoryEventPacket> sent;
     std::vector<StoryEventPacket> nativeApply;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
@@ -211,6 +211,7 @@ bool ModMain::RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket& packe
     const bool enemyReplicationReceiveReady = false;
     const bool sharedDropReplayReceiveReady = false;
     const bool m_loadControlNetworkPumpActive = true;
+    const auto reliablePayloadType = static_cast<PacketType>(packet.payloadType);
 """ + envelope + r"""
         return true;
     return false;
@@ -291,23 +292,23 @@ int main()
         observer.DispatchStoryEvent(PacketType::StoryEvent, envelope.payload, envelope.payloadSize);
         assert(observer.m_lastStoryEvent == "deferred_access_grant_during_area_load");
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        assert(observer.m_pendingAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         observer.m_arkLevelTransitionLoadActive = false;
         observer.m_saveLoadGuardActive = false;
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        assert(observer.m_pendingAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         observer.m_pendingPostLoadResync = false;
         gameReady = false;
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        assert(observer.m_pendingAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         gameReady = true;
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.empty() && observer.nativeApply.size() == 2);
+        assert(observer.m_pendingAreaStoryEvents.empty() && observer.nativeApply.size() == 2);
 
         ++later.eventId;
         observer.m_saveLoadGuardActive = true;
         observer.HandleStoryEvent(later);
-        assert(observer.m_pendingSharedAccessGrants.empty() && observer.nativeApply.size() == 2);
+        assert(observer.m_pendingAreaStoryEvents.empty() && observer.nativeApply.size() == 2);
         assert(observer.m_lastStoryEvent == "drop_access_grant_during_save_load");
         observer.m_saveLoadGuardActive = false;
         ++observer.m_localWorldEpoch;
@@ -346,8 +347,8 @@ int main()
     assert(scanner.RecordCoralQuestScan(a, false));
     assert(!scanner.RecordCoralQuestScan(a, false));
     assert(scanner.sent.size() == 1);
-    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, 123, 1));
-    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, a, 2));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, 123, 1, 0));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, a, 2, 0));
     observer.m_localLevelName = "campaign/station/lobby";
     observer.m_saveLoadGuardActive = true;
     observer.m_arkLevelTransitionLoadActive = true;
@@ -385,6 +386,31 @@ int main()
     assert(scanner.m_coralQuestScans == 1 && nativeCoralPulses == 2);
     assert(!scanner.RecordCoralQuestScan(a, false));
     assert(scanner.RecordCoralQuestScan(b, false));
+
+    ModMain timerOwner;
+    ModMain timerObserver;
+    assert(timerOwner.QueueLocalStoryEventForHook(kStoryEventTaskFailed, 17, 0,
+        kStoryEventFlagSharedTimerTask, "authored timeout outcome"));
+    const auto timedTask = timerOwner.sent.back();
+    assert(IsCrossAreaStoryPayload(wireKind, &timedTask, sizeof(timedTask)));
+    ReliableEnvelopePacket timerEnvelope;
+    timerEnvelope.payloadType = static_cast<uint16_t>(PacketType::ObjectiveTimer);
+    timerEnvelope.payloadSize = sizeof(ObjectiveTimerPacket);
+    assert(!timerObserver.RetireDuringLoad(timerEnvelope));
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.m_arkLevelTransitionLoadActive = true;
+    timerObserver.HandleStoryEvent(timedTask);
+    assert(timerObserver.m_pendingAreaStoryEvents.size() == 1 && timerObserver.nativeApply.empty());
+    timerObserver.m_saveLoadGuardActive = false;
+    timerObserver.m_arkLevelTransitionLoadActive = false;
+    timerObserver.FlushSharedAccessGrants();
+    assert(timerObserver.m_pendingAreaStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    auto later = timedTask;
+    ++later.eventId;
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.HandleStoryEvent(later);
+    assert(timerObserver.m_pendingAreaStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    assert(timerObserver.m_lastStoryEvent == "drop_timed_task_during_save_load");
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -396,7 +422,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Shared access and Coral: routing, native scan deduplication, area-load replay and rewind passed")
+    print("Cross-area story: shared access, unique Coral scans and timed outcomes passed")
 
 
 if __name__ == "__main__":

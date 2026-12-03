@@ -3433,9 +3433,16 @@ int CoralScanBit(uint64_t markerGuid)
     return 0;
 }
 
-bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count)
+bool IsSharedTimedTask(uint16_t eventKind, uint16_t flags)
+{
+    return (flags & CoopProtocol::kStoryEventFlagSharedTimerTask) != 0 &&
+        eventKind >= CoopProtocol::kStoryEventTaskActivated && eventKind <= CoopProtocol::kStoryEventTaskDeactivated;
+}
+
+bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint16_t flags)
 {
     return IsSharedAccessGrant(eventKind, targetId, count) ||
+        IsSharedTimedTask(eventKind, flags) ||
         (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId));
 }
 
@@ -3446,7 +3453,7 @@ bool IsCrossAreaStoryPayload(uint16_t payloadType, const void* payload, uint16_t
         return false;
     CoopProtocol::StoryEventPacket packet = {};
     std::memcpy(&packet, payload, sizeof(packet));
-    return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count);
+    return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
 }
 
 bool IsAreaScopedReliablePayload(uint16_t payloadType)
@@ -8169,6 +8176,10 @@ static auto s_hookArkObjectiveComponentDeactivateTask = ArkObjectiveComponent::F
 static auto s_hookArkObjectiveComponentCompleteTask = ArkObjectiveComponent::FCompleteTask.MakeHook();
 static auto s_hookArkObjectiveComponentFailTask = ArkObjectiveComponent::FFailTask.MakeHook();
 static auto s_hookArkObjectiveComponentSetObjectiveDescription = ArkObjectiveComponent::FSetObjectiveDescription.MakeHook();
+static auto s_hookArkObjectiveTimerSet = ArkObjectiveComponent::FSetTaskTimeRemaining.MakeHook();
+// ArkDelegate.h documents this native timer callback.
+static PreyFunction<void(void*)> s_funcArkObjectiveTimerElapsed(0x14BE670);
+static auto s_hookArkObjectiveTimerElapsed = s_funcArkObjectiveTimerElapsed.MakeHook();
 static auto s_hookArkSpeakerBaseTriggerRule = ArkSpeakerBase::FTriggerRule.MakeHook();
 static auto s_hookArkSpeakerBasePlayResponse = ArkSpeakerBase::FPlayResponse.MakeHook();
 static auto s_hookArkSpeakerBaseSetCharacter = ArkSpeakerBase::FSetCharacter.MakeHook();
@@ -22771,6 +22782,19 @@ static void ArkObjectiveComponent_FailTask_Hook(ArkObjectiveComponent* component
             "ArkObjectiveComponent::FailTask");
 }
 
+static void ArkObjectiveTimerSet_Hook(ArkObjectiveComponent* component, int64_t taskId, float remaining, bool showOnHud)
+{
+    s_hookArkObjectiveTimerSet.InvokeOrig(component, taskId, remaining, showOnHud);
+    if (gMod)
+        gMod->OnNativeObjectiveTimerSet(component, static_cast<uint64_t>(taskId), remaining, showOnHud);
+}
+
+static void ArkObjectiveTimerElapsed_Hook(void* node)
+{
+    if (!gMod || !node || gMod->OnNativeObjectiveTimerElapsed(node))
+        s_hookArkObjectiveTimerElapsed.InvokeOrig(node);
+}
+
 static bool TryReadStoryObjectiveDescriptionState(
     ArkObjectiveComponent* component,
     const int64_t descriptionId,
@@ -27138,7 +27162,8 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     ResetReplicationSequenceGuardsForWorldChange("local load complete");
     if (!loadFailed && !arkLevelTransitionComplete)
     {
-        m_pendingSharedAccessGrants.clear();
+        ResetObjectiveTimers();
+        m_pendingAreaStoryEvents.clear();
         m_pendingCoralQuestScans = 0;
         // A native save load starts a different save timeline. Never export
         // entity transforms or durable object outcomes captured from the
@@ -32564,6 +32589,8 @@ void ModMain::InitHooks()
         s_hookArkObjectiveComponentCompleteTask.SetHookFunc(&ArkObjectiveComponent_CompleteTask_Hook);
         s_hookArkObjectiveComponentFailTask.SetHookFunc(&ArkObjectiveComponent_FailTask_Hook);
         s_hookArkObjectiveComponentSetObjectiveDescription.SetHookFunc(&ArkObjectiveComponent_SetObjectiveDescription_Hook);
+        s_hookArkObjectiveTimerSet.SetHookFunc(&ArkObjectiveTimerSet_Hook);
+        s_hookArkObjectiveTimerElapsed.SetHookFunc(&ArkObjectiveTimerElapsed_Hook);
         s_hookArkSpeakerBaseTriggerRule.SetHookFunc(&ArkSpeakerBase_TriggerRule_CoopHook);
         s_hookArkSpeakerBasePlayResponse.SetHookFunc(&ArkSpeakerBase_PlayResponse_Hook);
         s_hookArkSpeakerBaseSetCharacter.SetHookFunc(&ArkSpeakerBase_SetCharacter_CoopHook);
@@ -36799,6 +36826,7 @@ void ModMain::MainUpdate(unsigned updateFlags)
     TickRemoteEnemySmoothing(frameTime, realFrameTime);
     tracePostProxyStep("after TickRemoteEnemySmoothing");
     TickAreaLease(frameTime);
+    TickObjectiveTimers(frameTime);
     tracePostProxyStep("after TickAreaLease");
     TickHostProxyCombatStimulus(frameTime);
     tracePostProxyStep("after TickHostProxyCombatStimulus");
@@ -53567,7 +53595,8 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_lastStoryEvent = lastEvent ? lastEvent : "-";
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
-    m_pendingSharedAccessGrants.clear();
+    ResetObjectiveTimers();
+    m_pendingAreaStoryEvents.clear();
     m_pendingCoralQuestScans = 0;
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
@@ -55104,9 +55133,9 @@ void ModMain::TickNetwork(float frameTime)
     m_localLevelName = networkLevelName;
     m_localLevelId = HashLevelName(m_localLevelName);
 
-    if (!m_pendingSharedAccessGrants.empty() && !m_pendingPostLoadResync && IsGameReady())
+    if (!m_pendingAreaStoryEvents.empty() && !m_pendingPostLoadResync && IsGameReady())
     {
-        for (const auto& packet : std::exchange(m_pendingSharedAccessGrants, {}))
+        for (const auto& packet : std::exchange(m_pendingAreaStoryEvents, {}))
             HandleStoryEvent(packet);
     }
     ApplyPendingCoralQuestScans();
@@ -60906,7 +60935,11 @@ void ModMain::OnLocalStoryTaskStateChanged(
         return;
     }
 
-    QueueLocalStoryEventForHook(eventKind, id, state, 0, reason);
+    const uint16_t flags = m_objectiveTimers.find(id) != m_objectiveTimers.end() ||
+        (eventKind == CoopProtocol::kStoryEventTaskActivated &&
+            component->GetTaskTimeRemaining(static_cast<int64_t>(id)) > 0.0f)
+        ? CoopProtocol::kStoryEventFlagSharedTimerTask : 0;
+    QueueLocalStoryEventForHook(eventKind, id, state, flags, reason);
 }
 
 void ModMain::OnLocalStoryObjectiveDescriptionChanged(
@@ -61407,7 +61440,7 @@ bool ModMain::QueueLocalStoryEventForHook(
     if (IsReplayingRemoteDialogue())
         return false;
 
-    const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count);
+    const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count, flags);
     // Restoring an older save is not a new event. Native area travel keeps the live world.
     if (crossAreaStory && !m_arkLevelTransitionLoadActive && (m_saveLoadGuardActive || m_pendingPostLoadResync))
         return false;
@@ -68640,7 +68673,7 @@ void ModMain::HandleStoryEvent(
     ++m_receivedStoryEventPackets;
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
-    const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count);
+    const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
     if (!crossAreaStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
@@ -68696,17 +68729,21 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    if (sharedAccessGrant && (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
+    const bool sharedTimedTask = IsSharedTimedTask(packet.eventKind, packet.flags);
+    if ((sharedAccessGrant || sharedTimedTask) &&
+        (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
     {
         if (m_arkLevelTransitionLoadActive)
         {
-            m_pendingSharedAccessGrants.push_back(packet);
-            m_lastStoryEvent = "deferred_access_grant_during_area_load";
+            m_pendingAreaStoryEvents.push_back(packet);
+            m_lastStoryEvent = sharedTimedTask ?
+                "deferred_timed_task_during_area_load" : "deferred_access_grant_during_area_load";
         }
         else
         {
             ++m_droppedStoryEventPackets;
-            m_lastStoryEvent = "drop_access_grant_during_save_load";
+            m_lastStoryEvent = sharedTimedTask ?
+                "drop_timed_task_during_save_load" : "drop_access_grant_during_save_load";
         }
         return;
     }
@@ -69366,7 +69403,9 @@ bool ModMain::QueueReliablePayloadToEndpoint(
                 bytes + sequenceEnd,
                 payloadSize - sequenceEnd) == 0;
     };
-    const auto duplicate = std::find_if(
+    // A native timer can be stopped or rearmed before its samples are acked.
+    const auto duplicate = payloadType == static_cast<uint16_t>(CoopProtocol::PacketType::ObjectiveTimer)
+        ? m_reliableSendQueue.rend() : std::find_if(
         m_reliableSendQueue.rbegin(),
         m_reliableSendQueue.rend(),
         [&](const PendingReliablePacket& pending)
@@ -69877,6 +69916,7 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         packet.payloadSize == sizeof(CoopProtocol::SharedDropPacket) && IsSharedDropServiceReady();
     if (!isCrossWorldControlPayload &&
         !IsCrossAreaStoryPayload(packet.payloadType, packet.payload, packet.payloadSize) &&
+        reliablePayloadType != CoopProtocol::PacketType::ObjectiveTimer &&
         !sharedDropServiceReceiveReady &&
         (m_loadControlNetworkPumpActive ||
             (!IsSessionGameplayReady() &&
@@ -70309,6 +70349,13 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
         {
             HandleDialogueLease(packet);
         }
+        return;
+    }
+    case CoopProtocol::PacketType::ObjectiveTimer:
+    {
+        CoopProtocol::ObjectiveTimerPacket packet;
+        if (CopyReliablePayload(payload, payloadSize, packet))
+            HandleObjectiveTimer(packet);
         return;
     }
     case CoopProtocol::PacketType::TimeDilation:
@@ -72759,6 +72806,13 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
             m_networkStatus = std::to_string(m_remotePeers.size() + 1) + " players connected";
             LogCoop(m_networkStatus);
         }
+    }
+
+    if (m_networkMode == CoopNetworkMode::Host && (newPeer || remoteBecameAvailable || remoteWorldChanged) &&
+        packetWorldEpoch == m_localWorldEpoch)
+    {
+        for (const auto& entry : m_objectiveTimers)
+            SendObjectiveTimer(entry.second.snapshot, fromAddress, fromPort);
     }
 
     if (packet.accountToken == m_primaryRemotePeerToken &&
