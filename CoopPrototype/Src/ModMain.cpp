@@ -23351,6 +23351,30 @@ struct StoryRemoteEventWhitelistEntry
 
 static constexpr uint64_t kDeepStorageVoiceUnlockEventId = 14667999412559947061ULL;
 static constexpr char kDeepStorageEntranceLevel[] = "campaign/executive/arboretum";
+static constexpr char kCookIntroLevel[] = "campaign/executive/crewfacilities";
+static constexpr uint64_t kCookIntroStartEventId = 12889009725035199949ULL;
+static constexpr uint64_t kCookIntroGraphGuid = 0x401B9E9497357DDAULL;
+static constexpr uint64_t kCookIntroConversation = 844024417275568834ULL;
+
+static bool IsCookIntroQuestEffect(uint16_t kind, uint64_t target, int32_t count)
+{
+    constexpr uint64_t kCookCabinCardShown = 1546502705;
+    constexpr uint64_t kCookWaitingForAward = 1391021953;
+    constexpr uint64_t kCookTalk = 12889009725031931472ULL;
+    constexpr uint64_t kCookFetchAward = 844024417275571221ULL;
+    return (kind == CoopProtocol::kStoryEventGlobalBool && count == 1 &&
+            (target == kCookCabinCardShown || target == kCookWaitingForAward)) ||
+        (kind == CoopProtocol::kStoryEventTaskCompleted && target == kCookTalk) ||
+        (kind == CoopProtocol::kStoryEventTaskActivated && target == kCookFetchAward);
+}
+
+static IFlowGraph* FindCookIntroGraph()
+{
+    auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+    auto* entity = entities ? entities->GetEntity(entities->FindEntityByGuid(kCookIntroGraphGuid)) : nullptr;
+    auto* proxy = entity ? static_cast<IEntityFlowGraphProxy*>(entity->GetProxy(ENTITY_PROXY_FLOWGRAPH)) : nullptr;
+    return proxy ? proxy->GetFlowGraph() : nullptr;
+}
 
 static bool IsDeepStorageVoiceBoxActivation(uint16_t eventKind, uint64_t guid)
 {
@@ -23360,6 +23384,7 @@ static bool IsDeepStorageVoiceBoxActivation(uint16_t eventKind, uint64_t guid)
 
 static constexpr StoryRemoteEventWhitelistEntry kStoryRemoteEventWhitelist[] = {
     { kDeepStorageVoiceUnlockEventId, "" },
+    { kCookIntroStartEventId, "" },
     { 5345056487424285856ull, "woot" },
     { 12889009725016286236ull, "PlayerUsedMedicalStation" },
     { 844024417286454381ull, "CoralNodeScanned" },
@@ -23517,8 +23542,15 @@ void FlowVoidOutput_Hook(IFlowGraph* graph, SFlowAddress address,
         return;
 
     uint64_t eventId = 0;
-    const bool voiceAccepted = gMod && graph && address.isOutput && address.port == 0 &&
-        ReadStoryRemoteEventNodeId(*graph, address.node, eventId) && eventId == kDeepStorageVoiceUnlockEventId;
+    const bool remoteEvent = gMod && graph && address.isOutput && address.port == 0 &&
+        ReadStoryRemoteEventNodeId(*graph, address.node, eventId);
+    const bool voiceAccepted = remoteEvent && eventId == kDeepStorageVoiceUnlockEventId;
+    if (remoteEvent && eventId == kCookIntroStartEventId && graph == FindCookIntroGraph())
+    {
+        if (!gMod->CanPlayNativeCookIntro())
+            return;
+        gMod->OnLocalStoryRemoteEventTriggered(eventId, "Cook intro started");
+    }
     s_hookFlowVoidOutput.InvokeOrig(graph, address, value);
     if (voiceAccepted && gMod)
         gMod->OnLocalStoryRemoteEventTriggered(eventId, "Deep Storage voice accepted");
@@ -23615,7 +23647,8 @@ static bool ActivateRegisteredMainLiftOutageRemoteEvent(std::string& reason)
 
 static bool ActivateRegisteredStoryRemoteEventById(
     uint64_t eventId,
-    std::string& reason)
+    std::string& reason,
+    const IFlowGraph* expectedGraph = nullptr)
 {
     CArkFlowGraphManager* manager = GetStoryFlowGraphManagerForCoop();
     IFlowSystem* flowSystem =
@@ -23627,6 +23660,7 @@ static bool ActivateRegisteredStoryRemoteEventById(
     }
 
     uint32_t activatedCount = 0;
+    bool expectedGraphActivated = !expectedGraph;
     for (const CArkFlowGraphManager::ConsoleEvent& registered : manager->m_remoteEvents)
     {
         IFlowGraph* graph = nullptr;
@@ -23638,24 +23672,7 @@ static bool ActivateRegisteredStoryRemoteEventById(
             [flowSystem, &registered, &graph, &registeredEventId]()
             {
                 graph = flowSystem->GetGraphById(registered.m_graphID);
-                if (!graph)
-                    return false;
-                const char* nodeType =
-                    graph->GetNodeTypeName(registered.m_nodeID);
-                if (!nodeType ||
-                    std::strcmp(nodeType, "Ark:RemoteEvent") != 0)
-                {
-                    return false;
-                }
-
-                const TFlowInputData* eventInput =
-                    graph->GetInputValue(registered.m_nodeID, 0);
-                string serializedEventId;
-                return eventInput &&
-                    eventInput->GetValueWithConversion(serializedEventId) &&
-                    TryParseUint64(
-                        serializedEventId.c_str(),
-                        registeredEventId);
+                return graph && ReadStoryRemoteEventNodeId(*graph, registered.m_nodeID, registeredEventId);
             },
             resolved,
             &guardReason) &&
@@ -23680,6 +23697,13 @@ static bool ActivateRegisteredStoryRemoteEventById(
             return false;
         }
         ++activatedCount;
+        expectedGraphActivated |= graph == expectedGraph;
+    }
+
+    if (!expectedGraphActivated)
+    {
+        reason = "registered_presentation_graph_not_found";
+        return false;
     }
 
     reason = activatedCount != 0
@@ -27166,6 +27190,8 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     ResetReplicationSequenceGuardsForWorldChange("local load complete");
     if (!loadFailed && !arkLevelTransitionComplete)
     {
+        m_storyRemoteEventCounts.erase(kCookIntroStartEventId);
+        m_mirroringCookIntro = false;
         m_pendingSharedAccessGrants.clear();
         m_pendingCoralQuestScans = 0;
         // A native save load starts a different save timeline. Never export
@@ -53595,6 +53621,7 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_lastStoryEvent = lastEvent ? lastEvent : "-";
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
+    m_mirroringCookIntro = false;
     m_pendingSharedAccessGrants.clear();
     m_pendingCoralQuestScans = 0;
     m_pendingDialogueWritebacks.clear();
@@ -60959,7 +60986,7 @@ void ModMain::OnLocalStoryConversationStatusChanged(
     if (!changed ||
         !IsLocalStoryResponseManager(manager) ||
         !IsValidStoryConversationStatus(status) ||
-        ShouldSuppressDialogueStoryEvent(id))
+        ShouldSuppressDialogueStoryEvent(id) || id == kCookIntroConversation)
     {
         return;
     }
@@ -61222,9 +61249,19 @@ void ModMain::OnLocalStoryConditionStateChanged(
     QueueLocalStoryEventForHook(eventKind, id, count, 0, reason);
 }
 
+bool ModMain::CanPlayNativeCookIntro() const
+{
+    const auto recorded = m_storyRemoteEventCounts.find(kCookIntroStartEventId);
+    return recorded == m_storyRemoteEventCounts.end() || recorded->second == 0;
+}
+
 void ModMain::OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason)
 {
     if (m_applyingRemoteStoryEvent)
+        return;
+
+    if (id == kCookIntroStartEventId &&
+        (!IsSessionGameplayReady() || !IsKnownSameLevel(m_localLevelName, kCookIntroLevel) || !CanPlayNativeCookIntro()))
         return;
 
     if (id == kDeepStorageVoiceUnlockEventId &&
@@ -61439,6 +61476,11 @@ bool ModMain::QueueLocalStoryEventForHook(
     int32_t contextChannel)
 {
     if (IsReplayingRemoteDialogue())
+        return false;
+
+    // Let the replay drive the local scene without committing its quest effects a second time.
+    if (m_mirroringCookIntro && IsKnownSameLevel(m_localLevelName, kCookIntroLevel) &&
+        IsCookIntroQuestEffect(eventKind, targetId, count))
         return false;
 
     const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count);
@@ -68072,6 +68114,12 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
 
     if (packet.eventKind == CoopProtocol::kStoryEventRemoteEvent)
     {
+        const bool cookIntro = packet.targetId == kCookIntroStartEventId;
+        if (cookIntro && (packet.levelId != m_localLevelId || !IsKnownSameLevel(m_localLevelName, kCookIntroLevel)))
+        {
+            detail = "cook_intro_wrong_level";
+            return false;
+        }
         if (packet.targetId == kDeepStorageVoiceUnlockEventId &&
             (packet.levelId != m_localLevelId || !IsKnownSameLevel(m_localLevelName, kDeepStorageEntranceLevel)))
         {
@@ -68097,6 +68145,22 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
             ? static_cast<uint32_t>(packet.count)
             : 1u;
         const uint32_t beforeCount = m_storyRemoteEventCounts[packet.targetId];
+        if (cookIntro)
+        {
+            if (beforeCount != 0)
+            {
+                detail = "already_started_cook_intro";
+                return true;
+            }
+            int status = static_cast<int>(EArkConversationStatus::not_started);
+            if (TryReadStoryConversationStatus(GetStoryResponseManager(), kCookIntroConversation,
+                status, "story apply cook intro status", nullptr) &&
+                status != static_cast<int>(EArkConversationStatus::not_started))
+            {
+                detail = "already_started_native_cook_intro";
+                return true;
+            }
+        }
         std::string reason;
         bool ok = false;
         if (entry->name && *entry->name)
@@ -68109,9 +68173,17 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
         }
         else
         {
-            ok = ActivateRegisteredStoryRemoteEventById(
-                entry->id,
-                reason);
+            IFlowGraph* presentationGraph = cookIntro ? FindCookIntroGraph() : nullptr;
+            if (cookIntro && !presentationGraph)
+            {
+                detail = "cook_intro_graph_not_loaded";
+                return false;
+            }
+            if (cookIntro)
+                m_mirroringCookIntro = true;
+            ok = ActivateRegisteredStoryRemoteEventById(entry->id, reason, presentationGraph);
+            if (cookIntro && !ok)
+                m_mirroringCookIntro = false;
         }
         if (ok)
         {
