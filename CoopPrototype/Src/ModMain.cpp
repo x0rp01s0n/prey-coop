@@ -3482,6 +3482,20 @@ bool IsSharedAccessGrant(uint16_t eventKind, uint64_t targetId, int32_t count)
             eventKind == CoopProtocol::kStoryEventRosterPassword);
 }
 
+bool IsArboretumRegulatorStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    constexpr uint64_t kFindRegulatorTask = 844024417276246077ULL;
+    constexpr uint64_t kInstallRegulatorTask = 844024417276408230ULL;
+    if (levelId != HashCanonicalLevelName("campaign/executive/arboretum"))
+        return false;
+
+    // Share the two journal changes from the greenhouse pickup, not the physical regulator.
+    return (eventKind == CoopProtocol::kStoryEventTaskCompleted && targetId == kFindRegulatorTask &&
+            count == static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED)) ||
+        (eventKind == CoopProtocol::kStoryEventTaskActivated && targetId == kInstallRegulatorTask &&
+            count == static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE));
+}
+
 bool IsCargoBayEarlyExitStoryEvent(const CoopProtocol::StoryEventPacket& packet)
 {
     return (packet.flags & CoopProtocol::kStoryEventFlagCargoBayEarlyExit) != 0 &&
@@ -3492,6 +3506,7 @@ bool IsCrossAreaStoryEvent(const CoopProtocol::StoryEventPacket& packet)
 {
     return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count) ||
         IsCargoBayEarlyExitStoryEvent(packet) ||
+        IsArboretumRegulatorStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId) ||
         IsReactorCompletionStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
 }
 
@@ -61321,6 +61336,7 @@ bool ModMain::QueueLocalStoryEventForHook(
 
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(eventKind, targetId, count, m_localLevelId);
     bool crossAreaStory = IsSharedAccessGrant(eventKind, targetId, count) ||
+        IsArboretumRegulatorStoryEvent(eventKind, targetId, count, m_localLevelId) ||
         IsReactorCompletionStoryEvent(eventKind, targetId, count, m_localLevelId);
     // Restored quest progress is not a new event. Native area travel keeps the live world.
     if ((crossAreaStory || cargoBayEarlyExit) && !m_arkLevelTransitionLoadActive &&
@@ -68611,19 +68627,22 @@ void ModMain::HandleStoryEvent(
 
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
     const bool reactorCompletion = IsReactorCompletionStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
+    const bool regulatorPickup = IsArboretumRegulatorStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
     if (crossAreaStory && (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
     {
         if (m_arkLevelTransitionLoadActive)
         {
             m_pendingAreaStoryEvents.push_back(packet);
             m_lastStoryEvent = cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
-                reactorCompletion ? "deferred_reactor_completion_during_area_load" : "deferred_access_grant_during_area_load";
+                reactorCompletion ? "deferred_reactor_completion_during_area_load" :
+                regulatorPickup ? "deferred_regulator_pickup_during_area_load" : "deferred_access_grant_during_area_load";
         }
         else
         {
             ++m_droppedStoryEventPackets;
             m_lastStoryEvent = cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
-                reactorCompletion ? "drop_reactor_completion_during_save_load" : "drop_access_grant_during_save_load";
+                reactorCompletion ? "drop_reactor_completion_during_save_load" :
+                regulatorPickup ? "drop_regulator_pickup_during_save_load" : "drop_access_grant_during_save_load";
         }
         return;
     }

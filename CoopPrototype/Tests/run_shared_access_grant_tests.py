@@ -561,6 +561,52 @@ int main()
         powerPlant.m_localLevelId = HashCanonicalLevelName(kLifeSupportLevel);
         assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "wrong source area"));
     }
+
+    constexpr uint64_t findRegulator = 844024417276246077ULL;
+    constexpr uint64_t installRegulator = 844024417276408230ULL;
+    const auto taskCompleted = static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED);
+    const auto taskActive = static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE);
+    ModMain pickingUp;
+    pickingUp.m_localLevelId = HashCanonicalLevelName("campaign/executive/arboretum");
+    assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskActivated, findRegulator, taskActive, 0, "find begins"));
+    assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, installRegulator, taskCompleted, 0, "install complete"));
+    assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, 123, taskCompleted, 0, "unrelated task"));
+    assert(pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, findRegulator, taskCompleted, 0, "regulator pickup"));
+    assert(pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskActivated, installRegulator, taskActive, 0, "regulator pickup"));
+
+    ModMain waitingInCrewQuarters;
+    waitingInCrewQuarters.m_networkMode = CoopNetworkMode::Host;
+    waitingInCrewQuarters.m_localLevelId = HashCanonicalLevelName("campaign/executive/crewfacilities");
+    waitingInCrewQuarters.save = pickingUp.save + 1;
+    for (const auto& event : pickingUp.sent)
+    {
+        assert(IsCrossAreaStoryPayload(wireKind, &event, sizeof(event)));
+        waitingInCrewQuarters.HandleStoryEvent(event);
+        waitingInCrewQuarters.HandleStoryEvent(event);
+    }
+    assert(waitingInCrewQuarters.nativeApply.size() == 2);
+    assert(waitingInCrewQuarters.nativeApply[0].targetId == findRegulator);
+    assert(waitingInCrewQuarters.nativeApply[1].targetId == installRegulator);
+
+    ModMain travelingToCrewQuarters;
+    travelingToCrewQuarters.m_arkLevelTransitionLoadActive = true;
+    for (const auto& event : pickingUp.sent)
+        travelingToCrewQuarters.HandleStoryEvent(event);
+    assert(travelingToCrewQuarters.nativeApply.empty() && travelingToCrewQuarters.m_pendingAreaStoryEvents.size() == 2);
+    travelingToCrewQuarters.m_arkLevelTransitionLoadActive = false;
+    travelingToCrewQuarters.FlushSharedAccessGrants();
+    assert(travelingToCrewQuarters.nativeApply.size() == 2 && travelingToCrewQuarters.m_pendingAreaStoryEvents.empty());
+
+    ++waitingInCrewQuarters.m_localWorldEpoch;
+    auto oldPickup = pickingUp.sent.front();
+    ++oldPickup.eventId;
+    waitingInCrewQuarters.HandleStoryEvent(oldPickup);
+    assert(waitingInCrewQuarters.nativeApply.size() == 2);
+    pickingUp.m_saveLoadGuardActive = true;
+    assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, findRegulator, taskCompleted, 0, "restore"));
+    pickingUp.m_saveLoadGuardActive = false;
+    pickingUp.m_localLevelId = waitingInCrewQuarters.m_localLevelId;
+    assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, findRegulator, taskCompleted, 0, "other area"));
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -572,7 +618,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Cross-area story: credentials, Cargo Bay early exit and reactor completion passed (relay, native branch, area load and rewind)")
+    print("Cross-area story: credentials, Cargo Bay exit, reactor completion and Cook regulator pickup passed")
 
 
 if __name__ == "__main__":
