@@ -412,6 +412,13 @@ constexpr const char* kCoopMainLiftOutageLink = "PhAmbush";
 constexpr uint64_t kLiveExamTriggerGuid = 0x492643BCF6871AE4ULL;
 constexpr uint64_t kLiveExamSpawnerGuid = 0x418C1753456051E0ULL;
 constexpr const char* kLiveExamWeaverName = "SpawnedArkNpcs.Overseers.Weaver.CoopLiveExamination";
+constexpr char kCargoBayLevel[] = "campaign/engineering/cargobay";
+constexpr uint64_t kCargoBayShippingObjective = 844024417256800186ULL;
+constexpr uint64_t kCargoBayEliminateTyphonTask = 4349723564945226064ULL;
+constexpr uint64_t kCargoBayEarlyExitDescription = 4349723564915766724ULL;
+constexpr uint64_t kLifeSupportLocation = 4349723564895209499ULL;
+constexpr uint64_t kCargoBayLifeSupportDoor = 0x4335CC75340305F8ULL;
+constexpr uint64_t kCargoBayTransitionsGraph = 0x4A897E55FC21B6ECULL;
 constexpr uint64_t kWeaverArchetypeId = 754;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
@@ -3412,6 +3419,29 @@ bool IsSharedDropReplayPayload(uint16_t payloadType, const void* payload, uint16
         packet.command == static_cast<uint16_t>(CoopProtocol::SharedDropCommand::SnapshotEnd);
 }
 
+constexpr uint64_t HashCanonicalLevelName(std::string_view level)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (unsigned char ch : level)
+    {
+        hash ^= ch;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+bool IsCargoBayEarlyExitStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId != HashCanonicalLevelName(kCargoBayLevel))
+        return false;
+
+    return (eventKind == CoopProtocol::kStoryEventTaskFailed && targetId == kCargoBayEliminateTyphonTask &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::FAILED)) ||
+        (eventKind == CoopProtocol::kStoryEventObjectiveCompleted && targetId == kCargoBayShippingObjective &&
+            count == static_cast<int32_t>(EArkObjectiveState::COMPLETED)) ||
+        (eventKind == CoopProtocol::kStoryEventObjectiveDescription && targetId == kCargoBayEarlyExitDescription && count == 1);
+}
+
 bool IsSharedAccessGrant(uint16_t eventKind, uint64_t targetId, int32_t count)
 {
     return targetId != 0 && count == 1 &&
@@ -3420,19 +3450,25 @@ bool IsSharedAccessGrant(uint16_t eventKind, uint64_t targetId, int32_t count)
             eventKind == CoopProtocol::kStoryEventRosterPassword);
 }
 
-bool IsSharedAccessGrant(const CoopProtocol::StoryEventPacket& packet)
+bool IsCargoBayEarlyExitStoryEvent(const CoopProtocol::StoryEventPacket& packet)
 {
-    return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
+    return (packet.flags & CoopProtocol::kStoryEventFlagCargoBayEarlyExit) != 0 &&
+        IsCargoBayEarlyExitStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
 }
 
-bool IsSharedAccessPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
+bool IsCrossAreaStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count) || IsCargoBayEarlyExitStoryEvent(packet);
+}
+
+bool IsCrossAreaStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
 {
     if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
         !payload || payloadSize != sizeof(CoopProtocol::StoryEventPacket))
         return false;
     CoopProtocol::StoryEventPacket packet = {};
     std::memcpy(&packet, payload, sizeof(packet));
-    return IsSharedAccessGrant(packet);
+    return IsCrossAreaStoryEvent(packet);
 }
 
 bool IsAreaScopedReliablePayload(uint16_t payloadType)
@@ -27018,7 +27054,8 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     ResetReplicationSequenceGuardsForWorldChange("local load complete");
     if (!loadFailed && !arkLevelTransitionComplete)
     {
-        m_pendingSharedAccessGrants.clear();
+        m_pendingAreaStoryEvents.clear();
+        m_cargoBayExitReplayEpoch = 0;
         // A native save load starts a different save timeline. Never export
         // entity transforms or durable object outcomes captured from the
         // previously loaded save into the new host/save scope.
@@ -41815,6 +41852,37 @@ bool FlowInputMatches(
     return false;
 }
 
+bool QueueNativeCargoBayEarlyExit()
+{
+    auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+    if (!entities)
+        return false;
+
+    auto* entity = entities->GetEntity(entities->FindEntityByGuid(kCargoBayTransitionsGraph));
+    auto* proxy = entity ? static_cast<IEntityFlowGraphProxy*>(entity->GetProxy(ENTITY_PROXY_FLOWGRAPH)) : nullptr;
+    auto* graph = proxy ? proxy->GetFlowGraph() : nullptr;
+    const EntityId doorId = entities->FindEntityByGuid(kCargoBayLifeSupportDoor);
+    if (!graph || doorId == INVALID_ENTITYID)
+        return false;
+
+    // Run the door's optional-fight consequence branch, not the travel branch.
+    auto edges = graph->CreateEdgeIterator();
+    IFlowEdgeIterator::Edge edge{};
+    while (edges && edges->Next(edge))
+    {
+        if (graph->GetEntityId(edge.fromNodeId) != doorId)
+            continue;
+        const char* type = graph->GetNodeTypeName(edge.toNodeId);
+        if (!type || std::strcmp(type, "Ark:Objectives:GetTaskState") != 0 ||
+            !FlowInputMatches(*graph, edge.toNodeId, "task_Task", std::to_string(kCargoBayEliminateTyphonTask)))
+            continue;
+
+        graph->ActivatePort(SFlowAddress(edge.toNodeId, edge.toPortId, false), SFlowSystemVoid());
+        return true;
+    }
+    return false;
+}
+
 bool FindAuthoredMissionTransitionEdge(
     IFlowGraph& graph,
     const std::string& nextLevel,
@@ -53442,7 +53510,8 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_lastStoryEvent = lastEvent ? lastEvent : "-";
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
-    m_pendingSharedAccessGrants.clear();
+    m_pendingAreaStoryEvents.clear();
+    m_cargoBayExitReplayEpoch = 0;
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
     m_applyingRemoteStoryEvent = false;
@@ -54978,9 +55047,9 @@ void ModMain::TickNetwork(float frameTime)
     m_localLevelName = networkLevelName;
     m_localLevelId = HashLevelName(m_localLevelName);
 
-    if (!m_pendingSharedAccessGrants.empty() && !m_pendingPostLoadResync && IsGameReady())
+    if (!m_pendingAreaStoryEvents.empty() && !m_pendingPostLoadResync && IsGameReady())
     {
-        for (const auto& packet : std::exchange(m_pendingSharedAccessGrants, {}))
+        for (const auto& packet : std::exchange(m_pendingAreaStoryEvents, {}))
             HandleStoryEvent(packet);
     }
 
@@ -61216,10 +61285,24 @@ bool ModMain::QueueLocalStoryEventForHook(
     if (IsReplayingRemoteDialogue())
         return false;
 
-    const bool sharedAccessGrant = IsSharedAccessGrant(eventKind, targetId, count);
-    // Restoring an older save is not a new grant. Native area travel keeps the live world.
-    if (sharedAccessGrant && !m_arkLevelTransitionLoadActive && (m_saveLoadGuardActive || m_pendingPostLoadResync))
+    const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(eventKind, targetId, count, m_localLevelId);
+    bool crossAreaStory = IsSharedAccessGrant(eventKind, targetId, count);
+    // Restored quest progress is not a new event. Native area travel keeps the live world.
+    if ((crossAreaStory || cargoBayEarlyExit) && !m_arkLevelTransitionLoadActive &&
+        (m_saveLoadGuardActive || m_pendingPostLoadResync))
         return false;
+
+    if (cargoBayEarlyExit)
+    {
+        // The native branch queues callbacks after the remote mutation has returned.
+        if (m_cargoBayExitReplayEpoch != 0 && m_cargoBayExitReplayEpoch == m_localWorldEpoch)
+            return false;
+        if (m_arkLevelTransitionLoadActive && m_pendingArkTransitionLocationId == kLifeSupportLocation)
+        {
+            flags |= CoopProtocol::kStoryEventFlagCargoBayEarlyExit;
+            crossAreaStory = true;
+        }
+    }
 
     const bool classifiedStoryKind =
         eventKind >= CoopProtocol::kStoryEventGrantKeycard &&
@@ -61259,7 +61342,7 @@ bool ModMain::QueueLocalStoryEventForHook(
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
-        (!sharedAccessGrant && !IsSessionGameplayReady()))
+        (!crossAreaStory && !IsSessionGameplayReady()))
     {
         m_lastStoryEvent =
             "story_event_local_no_network_kind_" + std::to_string(eventKind) +
@@ -68435,15 +68518,15 @@ void ModMain::HandleStoryEvent(
 {
     ++m_receivedStoryEventPackets;
 
-    const bool sharedAccessGrant = IsSharedAccessGrant(packet);
-    if (!sharedAccessGrant && !IsSessionGameplayReady())
+    const bool crossAreaStory = IsCrossAreaStoryEvent(packet);
+    if (!crossAreaStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = "drop_story_event_not_ready";
         return;
     }
 
-    if ((sharedAccessGrant && packet.worldEpoch == 0) ||
+    if ((crossAreaStory && packet.worldEpoch == 0) ||
         (packet.worldEpoch != 0 && packet.worldEpoch != m_localWorldEpoch))
     {
         ++m_droppedStoryEventPackets;
@@ -68460,10 +68543,10 @@ void ModMain::HandleStoryEvent(
     const uint64_t localSaveHash =
         CurrentHostSaveKeyHash();
 
-    // A quicksave changes the key, not the live world that owns the credential.
+    // A quicksave changes the key, not the live world that owns the event.
     if (packet.hostSaveKeyHash == 0 ||
         localSaveHash == 0 ||
-        (!sharedAccessGrant && packet.hostSaveKeyHash != localSaveHash))
+        (!crossAreaStory && packet.hostSaveKeyHash != localSaveHash))
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent =
@@ -68491,17 +68574,18 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    if (sharedAccessGrant && (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
+    const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
+    if (crossAreaStory && (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
     {
         if (m_arkLevelTransitionLoadActive)
         {
-            m_pendingSharedAccessGrants.push_back(packet);
-            m_lastStoryEvent = "deferred_access_grant_during_area_load";
+            m_pendingAreaStoryEvents.push_back(packet);
+            m_lastStoryEvent = cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" : "deferred_access_grant_during_area_load";
         }
         else
         {
             ++m_droppedStoryEventPackets;
-            m_lastStoryEvent = "drop_access_grant_during_save_load";
+            m_lastStoryEvent = cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" : "drop_access_grant_during_save_load";
         }
         return;
     }
@@ -68544,8 +68628,21 @@ void ModMain::HandleStoryEvent(
     std::string detail;
 
     m_applyingRemoteStoryEvent = true;
-    const bool applied =
-        ApplyStoryEventMutation(packet, detail);
+    const bool inCargoBay = cargoBayEarlyExit && IsKnownSameLevel(m_localLevelName, kCargoBayLevel);
+    if (inCargoBay && packet.eventKind == CoopProtocol::kStoryEventTaskFailed && m_cargoBayExitReplayEpoch != packet.worldEpoch)
+    {
+        int taskState = -1;
+        if (auto* component = GetStoryObjectiveComponent();
+            component && TryReadStoryTaskState(component, kCargoBayEliminateTyphonTask, taskState,
+                "Cargo Bay native exit task", nullptr) &&
+            taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE) && QueueNativeCargoBayEarlyExit())
+            m_cargoBayExitReplayEpoch = packet.worldEpoch;
+    }
+
+    const bool nativeCargoBayExit = inCargoBay && m_cargoBayExitReplayEpoch == packet.worldEpoch;
+    const bool applied = nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
+    if (nativeCargoBayExit)
+        detail = "native_cargo_bay_early_exit_queued";
     m_applyingRemoteStoryEvent = false;
 
     if (!applied)
@@ -69085,14 +69182,14 @@ bool ModMain::SendReliablePayloadTo(
 
     if (broadcastFromHost && !m_remotePeers.empty())
     {
-        const bool sharedAccessGrant = IsSharedAccessPayload(payloadType, payload, payloadSize);
+        const bool crossAreaStory = IsCrossAreaStoryPayload(payloadType, payload, payloadSize);
         bool sentAny = false;
         bool allQueued = true;
         for (const auto& entry : m_remotePeers)
         {
             const RemotePeerSession& peer = entry.second;
             if (peer.address == 0 || peer.port == 0 ||
-                (sharedAccessGrant ? peer.worldEpoch != m_localWorldEpoch :
+                (crossAreaStory ? peer.worldEpoch != m_localWorldEpoch :
                     (type != CoopProtocol::PacketType::PeerPresence && !peer.sessionReady)))
                 continue;
             sentAny = true;
@@ -69663,7 +69760,7 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         reliablePayloadType == CoopProtocol::PacketType::SharedDrop &&
         packet.payloadSize == sizeof(CoopProtocol::SharedDropPacket) && IsSharedDropServiceReady();
     if (!isCrossWorldControlPayload &&
-        !IsSharedAccessPayload(packet.payloadType, packet.payload, packet.payloadSize) &&
+        !IsCrossAreaStoryPayload(packet.payloadType, packet.payload, packet.payloadSize) &&
         !sharedDropServiceReceiveReady &&
         (m_loadControlNetworkPumpActive ||
             (!IsSessionGameplayReady() &&
@@ -70606,12 +70703,12 @@ void ModMain::RelayReliablePayloadToPeers(
     if (!relayShared)
         return;
 
-    const bool sharedAccessGrant = IsSharedAccessPayload(packet.payloadType, packet.payload, packet.payloadSize);
+    const bool crossAreaStory = IsCrossAreaStoryPayload(packet.payloadType, packet.payload, packet.payloadSize);
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
         const bool worldReady =
-            (sharedAccessGrant || (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0) &&
+            (crossAreaStory || (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0) &&
             peer.worldEpoch != 0 && peer.worldEpoch == m_localWorldEpoch;
         if (peer.address == 0 || peer.port == 0 || !worldReady ||
             (peer.address == fromAddress && peer.port == fromPort) ||
@@ -82278,15 +82375,7 @@ std::string ModMain::GetCurrentLevelName() const
 
 uint64_t ModMain::HashLevelName(const std::string& levelName) const
 {
-    const std::string normalized = NormalizeLevelName(levelName);
-    uint64_t hash = 1469598103934665603ULL;
-    for (char ch : normalized)
-    {
-        hash ^= static_cast<unsigned char>(ch);
-        hash *= 1099511628211ULL;
-    }
-
-    return hash;
+    return HashCanonicalLevelName(NormalizeLevelName(levelName));
 }
 
 std::string ModMain::NormalizeLevelName(std::string levelName) const

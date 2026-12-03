@@ -3481,7 +3481,8 @@ private:
     std::unordered_set<uint64_t> m_remoteDialogueStoryIds;
     std::unordered_map<uint64_t, ArkSpeakerBase*> m_dialogueSpeakersByGuid;
     std::unordered_map<uint64_t, ArkSpeakerBase*> m_dialogueSpeakersByCharacterId;
-    std::vector<CoopProtocol::StoryEventPacket> m_pendingSharedAccessGrants;
+    std::vector<CoopProtocol::StoryEventPacket> m_pendingAreaStoryEvents;
+    uint32_t m_cargoBayExitReplayEpoch = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
     std::string m_lastDialogueLeaseEvent = "-";

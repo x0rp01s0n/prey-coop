@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production grant routing with stubbed engine and transport calls."""
+"""Exercise cross-area story routing with stubbed engine and transport calls."""
 
 import os
 from pathlib import Path
@@ -16,16 +16,19 @@ def main():
         first = source.index(start)
         return source[first:source.index(end, first)]
 
-    access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
+    cargo = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kWeaverArchetypeId")
+    graph = section("bool QueueNativeCargoBayEarlyExit()", "bool FindAuthoredMissionTransitionEdge(")
+    access = section("constexpr uint64_t HashCanonicalLevelName(", "bool IsAreaScopedReliablePayload(")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
-    envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsSharedAccessPayload", "    {\n")
-    relay = section("    const bool sharedAccessGrant = IsSharedAccessPayload(packet.payloadType", "\n}\n")
+    apply = section("    m_applyingRemoteStoryEvent = true;\n    const bool inCargoBay", "\n    if (!applied)")
+    envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsCrossAreaStoryPayload", "    {\n")
+    relay = section("    const bool crossAreaStory = IsCrossAreaStoryPayload(packet.payloadType", "\n}\n")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
-    flush = section("    if (!m_pendingSharedAccessGrants.empty()", "    TickReceivePackets(")
+    flush = section("    if (!m_pendingAreaStoryEvents.empty()", "    TickReceivePackets(")
     fixture = r"""
 #include "CoopProtocol.h"
 #include <algorithm>
@@ -33,6 +36,7 @@ def main():
 #include <cstring>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -40,11 +44,76 @@ def main():
 using CoopProtocol::PacketType;
 using CoopProtocol::StoryEventPacket;
 enum class CoopNetworkMode { Off, Host, Client };
+enum class EArkObjectiveTaskState { ACTIVE = 1, COMPLETED = 2, FAILED = 3 };
+enum class EArkObjectiveState { COMPLETED = 2 };
+struct ArkObjectiveComponent { EArkObjectiveTaskState taskState = EArkObjectiveTaskState::ACTIVE; };
 constexpr int kInvalidNetworkSocket = -1;
 bool gameReady = true;
 bool IsGameReady() { return gameReady; }
 void LogCoop(const std::string&) {}
 std::string StatusToken(const std::string& value) { return value; }
+bool IsKnownSameLevel(const std::string& a, const std::string& b) { return a == b; }
+bool TryReadStoryTaskState(const ArkObjectiveComponent* objectives, uint64_t, int& state, const char*, void*)
+{
+    state = static_cast<int>(objectives->taskState);
+    return true;
+}
+""" + cargo + r"""
+using EntityId = int;
+constexpr EntityId INVALID_ENTITYID = 0;
+constexpr int ENTITY_PROXY_FLOWGRAPH = 1;
+struct IFlowEdgeIterator
+{
+    struct Edge { int fromNodeId; int toNodeId; int toPortId; };
+    const std::vector<Edge> edges{{1, 21, 0}, {2, 22, 0}, {2, 23, 3}, {2, 24, 4}};
+    size_t index = 0;
+    bool Next(Edge& edge)
+    {
+        if (index == edges.size())
+            return false;
+        edge = edges[index++];
+        return true;
+    }
+};
+struct SFlowAddress
+{
+    int nodeId, portId;
+    bool output;
+    SFlowAddress(int node, int port, bool isOutput) : nodeId(node), portId(port), output(isOutput) {}
+};
+struct SFlowSystemVoid {};
+struct IFlowGraph
+{
+    IFlowEdgeIterator iterator;
+    std::vector<SFlowAddress> activations;
+    IFlowEdgeIterator* CreateEdgeIterator() { iterator.index = 0; return &iterator; }
+    EntityId GetEntityId(int node) const { return node + 5; }
+    const char* GetNodeTypeName(int node) const
+    {
+        return node == 22 ? "Mission:LoadNextLevel" : "Ark:Objectives:GetTaskState";
+    }
+    void ActivatePort(SFlowAddress address, SFlowSystemVoid) { activations.push_back(address); }
+};
+bool FlowInputMatches(IFlowGraph&, int node, const char* port, const std::string& value)
+{
+    return node != 23 && std::string(port) == "task_Task" && value == std::to_string(kCargoBayEliminateTyphonTask);
+}
+struct IEntityFlowGraphProxy
+{
+    IFlowGraph* graph = nullptr;
+    IFlowGraph* GetFlowGraph() { return graph; }
+    IEntityFlowGraphProxy* GetProxy(int type) { return type == ENTITY_PROXY_FLOWGRAPH ? this : nullptr; }
+};
+IFlowGraph cargoGraph;
+struct EntitySystem
+{
+    IEntityFlowGraphProxy proxy{&cargoGraph};
+    EntityId FindEntityByGuid(uint64_t guid) { return guid == kCargoBayLifeSupportDoor ? 7 : guid == kCargoBayTransitionsGraph ? 8 : 0; }
+    IEntityFlowGraphProxy* GetEntity(EntityId id) { return id == 8 ? &proxy : nullptr; }
+} entities;
+struct GameEnvironment { EntitySystem* pEntitySystem; } environment{&entities};
+GameEnvironment* gEnv = &environment;
+""" + graph + r"""
 
 struct RemotePeerSession
 {
@@ -71,7 +140,10 @@ struct ModMain
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
     uint32_t m_localWorldEpoch = 6;
+    uint32_t m_cargoBayExitReplayEpoch = 0;
     uint64_t m_localLevelId = 0;
+    uint64_t m_pendingArkTransitionLocationId = 0;
+    std::string m_localLevelName;
     uint64_t save = 100;
     uint32_t m_storyRevision = 0;
     uint32_t m_reentrantStoryEventSkips = 0;
@@ -83,11 +155,12 @@ struct ModMain
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
     std::set<uint64_t> m_appliedStoryEventIds;
-    std::vector<StoryEventPacket> m_pendingSharedAccessGrants;
+    std::vector<StoryEventPacket> m_pendingAreaStoryEvents;
     std::vector<StoryEventPacket> sent;
     std::vector<StoryEventPacket> nativeApply;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
     std::vector<uint32_t> queuedAddresses;
+    ArkObjectiveComponent objectives;
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
 
     bool IsReplayingRemoteDialogue() const { return false; }
@@ -95,6 +168,14 @@ struct ModMain
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
     uint64_t GetLocalAccountToken() const { return 42; }
+    ArkObjectiveComponent* GetStoryObjectiveComponent() { return &objectives; }
+    bool ApplyStoryEventMutation(const StoryEventPacket& packet, std::string& detail)
+    {
+        assert(m_applyingRemoteStoryEvent);
+        nativeApply.push_back(packet);
+        detail = "applied_story";
+        return true;
+    }
     bool BuildStoryEventPacket(StoryEventPacket& p, uint16_t kind, uint64_t id, int32_t count,
         uint16_t flags, const char*, const char* text)
     {
@@ -132,7 +213,9 @@ struct ModMain
     void FlushSharedAccessGrants();
 };
 """ + access + send + broadcast + receive + r"""
-    nativeApply.push_back(packet);
+    std::string detail;
+""" + apply + r"""
+    assert(applied);
     m_appliedStoryEventIds.insert(packet.eventId);
 }
 
@@ -158,8 +241,6 @@ bool ModMain::RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket& packe
         return true;
     return false;
 }
-
-bool IsKnownSameLevel(const std::string& a, const std::string& b) { return a == b; }
 
 void ModMain::RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket& packet, const RemotePeerSession& sender)
 {
@@ -201,8 +282,8 @@ int main()
 
         assert(source.QueueLocalStoryEventForHook(kind, id, 1, 0, "native", code));
         const auto packet = source.sent.back();
-        assert(IsSharedAccessPayload(wireKind, &packet, sizeof(packet)));
-        assert(!IsSharedAccessPayload(wireKind, &packet, sizeof(packet) - 1));
+        assert(IsCrossAreaStoryPayload(wireKind, &packet, sizeof(packet)));
+        assert(!IsCrossAreaStoryPayload(wireKind, &packet, sizeof(packet) - 1));
         observer.save = 101; // A quicksave does not replace the live world.
         const auto* payload = reinterpret_cast<const uint8_t*>(&packet);
         observer.DispatchStoryEvent(PacketType::StoryEvent, payload, sizeof(packet));
@@ -234,23 +315,23 @@ int main()
         observer.DispatchStoryEvent(PacketType::StoryEvent, envelope.payload, envelope.payloadSize);
         assert(observer.m_lastStoryEvent == "deferred_access_grant_during_area_load");
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        assert(observer.m_pendingAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         observer.m_arkLevelTransitionLoadActive = false;
         observer.m_saveLoadGuardActive = false;
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        assert(observer.m_pendingAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         observer.m_pendingPostLoadResync = false;
         gameReady = false;
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.size() == 1 && observer.nativeApply.size() == 1);
+        assert(observer.m_pendingAreaStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         gameReady = true;
         observer.FlushSharedAccessGrants();
-        assert(observer.m_pendingSharedAccessGrants.empty() && observer.nativeApply.size() == 2);
+        assert(observer.m_pendingAreaStoryEvents.empty() && observer.nativeApply.size() == 2);
 
         ++later.eventId;
         observer.m_saveLoadGuardActive = true;
         observer.HandleStoryEvent(later);
-        assert(observer.m_pendingSharedAccessGrants.empty() && observer.nativeApply.size() == 2);
+        assert(observer.m_pendingAreaStoryEvents.empty() && observer.nativeApply.size() == 2);
         assert(observer.m_lastStoryEvent == "drop_access_grant_during_save_load");
         observer.m_saveLoadGuardActive = false;
         ++observer.m_localWorldEpoch;
@@ -275,12 +356,100 @@ int main()
     mod.sameAreaReady = true;
     assert(mod.QueueLocalStoryEventForHook(kStoryEventGrantFabricationPlan, 123, 1, 0, "same area"));
     const auto unrelated = mod.sent.back();
-    assert(!IsSharedAccessPayload(wireKind, &unrelated, sizeof(unrelated)));
+    assert(!IsCrossAreaStoryPayload(wireKind, &unrelated, sizeof(unrelated)));
     ReliableEnvelopePacket unrelatedEnvelope;
     unrelatedEnvelope.payloadType = wireKind;
     unrelatedEnvelope.payloadSize = sizeof(unrelated);
     std::memcpy(unrelatedEnvelope.payload, &unrelated, sizeof(unrelated));
     assert(mod.RetireDuringLoad(unrelatedEnvelope));
+
+    ModMain departing;
+    departing.m_localLevelId = HashCanonicalLevelName(kCargoBayLevel);
+    const auto failed = static_cast<int32_t>(EArkObjectiveTaskState::FAILED);
+    const auto completed = static_cast<int32_t>(EArkObjectiveState::COMPLETED);
+    assert(!departing.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kCargoBayEliminateTyphonTask, failed, 0, "not traveling"));
+    departing.m_arkLevelTransitionLoadActive = true;
+    departing.m_pendingArkTransitionLocationId = 1;
+    assert(!departing.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kCargoBayEliminateTyphonTask, failed, 0, "other door"));
+    departing.m_pendingArkTransitionLocationId = kLifeSupportLocation;
+    assert(!departing.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kCargoBayEliminateTyphonTask, 2, 0, "normal defense"));
+    assert(departing.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kCargoBayEliminateTyphonTask, failed, 0, "Life Support departure"));
+    assert(departing.QueueLocalStoryEventForHook(kStoryEventObjectiveCompleted, kCargoBayShippingObjective, completed, 0, "Life Support departure"));
+    assert(departing.QueueLocalStoryEventForHook(kStoryEventObjectiveDescription, kCargoBayEarlyExitDescription, 1, 0, "Life Support departure"));
+    for (const auto& packet : departing.sent)
+        assert(IsCrossAreaStoryPayload(wireKind, &packet, sizeof(packet)));
+
+    auto packet = departing.sent.front();
+    packet.flags = 0;
+    assert(!IsCrossAreaStoryEvent(packet));
+    packet.flags = kStoryEventFlagCargoBayEarlyExit;
+    packet.levelId = exterior;
+    assert(!IsCrossAreaStoryEvent(packet));
+    packet = departing.sent.front();
+    packet.count = 0;
+    assert(!IsCrossAreaStoryEvent(packet));
+    packet = departing.sent.front();
+    packet.targetId = 1;
+    assert(!IsCrossAreaStoryEvent(packet));
+
+    ModMain staying;
+    staying.m_localLevelName = kCargoBayLevel;
+    staying.m_localLevelId = departing.m_localLevelId;
+    staying.save = departing.save + 1; // Live quicksave mismatch, not a loaded timeline.
+    for (const auto& event : departing.sent)
+        staying.HandleStoryEvent(event);
+    staying.HandleStoryEvent(departing.sent.front());
+    assert(cargoGraph.activations.size() == 1 && staying.nativeApply.empty());
+    const auto& address = cargoGraph.activations.front();
+    assert(address.nodeId == 24 && address.portId == 4 && !address.output);
+    assert(!staying.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kCargoBayEliminateTyphonTask, failed, 0, "native replay echo"));
+
+    const RemotePeerSession sender{11, 1, 6, false, 0, 1, "cargobay"};
+    staying.m_networkMode = CoopNetworkMode::Host;
+    staying.m_remotePeers = {{2, {12, 1, 6, false, 0, 2, "lobby"}}, {3, {34, 1, 5, true, 0, 3, "labs"}}};
+    const auto& departure = departing.sent.front();
+    assert(staying.SendReliablePayloadTo(wireKind, &departure, sizeof(departure), 1, 1, "send"));
+    assert(staying.queuedAddresses == std::vector<uint32_t>{12});
+    ReliableEnvelopePacket departureEnvelope;
+    departureEnvelope.payloadType = wireKind;
+    departureEnvelope.payloadSize = sizeof(departure);
+    std::memcpy(departureEnvelope.payload, &departure, sizeof(departure));
+    assert(!staying.RetireDuringLoad(departureEnvelope));
+    staying.queuedAddresses.clear();
+    staying.m_remotePeers.push_back({1, sender});
+    staying.RelaySharedAccessGrant(departureEnvelope, sender);
+    assert(staying.queuedAddresses == std::vector<uint32_t>{12});
+
+    ModMain elsewhere;
+    elsewhere.m_arkLevelTransitionLoadActive = true;
+    for (const auto& event : departing.sent)
+        elsewhere.HandleStoryEvent(event);
+    assert(elsewhere.nativeApply.empty() && elsewhere.m_pendingAreaStoryEvents.size() == 3);
+    elsewhere.m_arkLevelTransitionLoadActive = false;
+    elsewhere.FlushSharedAccessGrants();
+    assert(elsewhere.nativeApply.size() == 3 && cargoGraph.activations.size() == 1);
+
+    ModMain fallback;
+    fallback.m_localLevelName = kCargoBayLevel;
+    entities.proxy.graph = nullptr;
+    fallback.HandleStoryEvent(departing.sent.front());
+    assert(fallback.nativeApply.size() == 1 && cargoGraph.activations.size() == 1);
+    ModMain defenseWon;
+    defenseWon.m_localLevelName = kCargoBayLevel;
+    defenseWon.objectives.taskState = EArkObjectiveTaskState::COMPLETED;
+    entities.proxy.graph = &cargoGraph;
+    defenseWon.HandleStoryEvent(departing.sent.front());
+    assert(cargoGraph.activations.size() == 1);
+
+    ModMain rewind;
+    rewind.m_localLevelName = kCargoBayLevel;
+    rewind.m_saveLoadGuardActive = true;
+    rewind.HandleStoryEvent(departing.sent.front());
+    assert(rewind.nativeApply.empty() && rewind.m_pendingAreaStoryEvents.empty());
+    rewind.m_saveLoadGuardActive = false;
+    ++rewind.m_localWorldEpoch;
+    rewind.HandleStoryEvent(departing.sent.front());
+    assert(rewind.nativeApply.empty() && cargoGraph.activations.size() == 1);
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -292,7 +461,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Shared access grants: cross-area delivery, area-load deferral, quicksave and rewind passed")
+    print("Cross-area story: credential routing and Cargo Bay early exit, relay, native branch, area load and rewind passed")
 
 
 if __name__ == "__main__":
