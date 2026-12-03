@@ -3534,6 +3534,7 @@ bool IsAreaScopedReliablePayload(uint16_t payloadType)
     case CoopProtocol::PacketType::HazardEvent:
     case CoopProtocol::PacketType::CorpsePhantomRequest:
     case CoopProtocol::PacketType::EnemyInteraction:
+    case CoopProtocol::PacketType::NpcConsciousness:
         return true;
     default:
         return false;
@@ -8470,6 +8471,7 @@ static auto s_hookPhysicsActionImpulseFlow = s_physicsActionImpulseFlow.MakeHook
 static auto s_hookArkNpcMakeUnconscious = ArkNpc::FMakeUnconscious.MakeHook();
 static auto s_hookArkNpcMakeConscious = ArkNpc::FMakeConscious.MakeHook();
 static auto s_hookArkNpcStartStun = ArkNpc::FStartStun.MakeHook();
+static auto s_hookArkNpcStopStun = ArkNpc::FStopStun.MakeHook();
 static auto s_hookArkNpcRagdoll = ArkNpc::FRagdoll.MakeHook();
 static auto s_hookArkNpcPushIndefiniteRagdoll = ArkNpc::FPushIndefiniteRagdoll.MakeHook();
 static auto s_hookArkNpcOnCollisionSignal = ArkNpc::FOnCollisionSignal.MakeHook();
@@ -15277,9 +15279,13 @@ static void ArkNpc_MakeUnconscious_LifecycleTrace_Hook(ArkNpc* npc)
     }
     if (gMod)
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeUnconscious before", entityId, npc, nullptr);
+    const bool wasUnconscious = npc && npc->IsUnconscious();
     s_hookArkNpcMakeUnconscious.InvokeOrig(npc);
     if (gMod)
+    {
+        gMod->OnNativeNpcConsciousnessChanged(entityId, npc, wasUnconscious);
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeUnconscious after", entityId, nullptr, nullptr);
+    }
 }
 
 static void ArkNpc_MakeConscious_LifecycleTrace_Hook(ArkNpc* npc)
@@ -15294,9 +15300,13 @@ static void ArkNpc_MakeConscious_LifecycleTrace_Hook(ArkNpc* npc)
     }
     if (gMod)
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeConscious before", entityId, npc, nullptr);
+    const bool wasUnconscious = npc && npc->IsUnconscious();
     s_hookArkNpcMakeConscious.InvokeOrig(npc);
     if (gMod)
+    {
+        gMod->OnNativeNpcConsciousnessChanged(entityId, npc, wasUnconscious);
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeConscious after", entityId, nullptr, nullptr);
+    }
 }
 
 static void ArkNpc_StartStun_ProxyGuard_Hook(ArkNpc* npc, unsigned instigatorId, float duration)
@@ -15309,7 +15319,26 @@ static void ArkNpc_StartStun_ProxyGuard_Hook(ArkNpc* npc, unsigned instigatorId,
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::StartStun suppressed proxy", entityId, npc, nullptr);
         return;
     }
+    if (gMod && gMod->DeferNativeNpcStun(entityId, npc, instigatorId, duration))
+        return;
     s_hookArkNpcStartStun.InvokeOrig(npc, instigatorId, duration);
+    if (gMod)
+    {
+        gMod->OnNativeNpcStunChanged(entityId, npc, instigatorId, duration, true);
+        gMod->RecordNativeEntityLifecycleTrace("ArkNpc::StartStun after", entityId, nullptr, nullptr);
+    }
+}
+
+static void ArkNpc_StopStun_Hook(ArkNpc* npc)
+{
+    const EntityId entityId = ResolveNpcEntityIdForLifecycleTrace(npc);
+    const bool wasStunned = npc && npc->IsStunned();
+    s_hookArkNpcStopStun.InvokeOrig(npc);
+    if (gMod && wasStunned)
+    {
+        gMod->OnNativeNpcStunChanged(entityId, npc, INVALID_ENTITYID, 0.0f, false);
+        gMod->RecordNativeEntityLifecycleTrace("ArkNpc::StopStun after", entityId, nullptr, nullptr);
+    }
 }
 
 static void ArkNpc_PushFear_ProxyGuard_Hook(
@@ -33008,6 +33037,7 @@ void ModMain::InitHooks()
         s_hookArkNpcMakeUnconscious.SetHookFunc(&ArkNpc_MakeUnconscious_LifecycleTrace_Hook);
         s_hookArkNpcMakeConscious.SetHookFunc(&ArkNpc_MakeConscious_LifecycleTrace_Hook);
         s_hookArkNpcStartStun.SetHookFunc(&ArkNpc_StartStun_ProxyGuard_Hook);
+        s_hookArkNpcStopStun.SetHookFunc(&ArkNpc_StopStun_Hook);
         s_hookArkNpcRagdoll.SetHookFunc(&ArkNpc_Ragdoll_CoopAuthority_Hook);
         s_hookArkNpcPushIndefiniteRagdoll.SetHookFunc(&ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook);
         s_hookArkNpcStartGlooEffects.SetHookFunc(&ArkNpc_StartGlooEffects_Hook);
@@ -69452,6 +69482,7 @@ bool ModMain::SendReliablePayloadTo(
             type == CoopProtocol::PacketType::EnemyAbilityFxEvent ||
             type == CoopProtocol::PacketType::EnemyMannequinAction ||
             type == CoopProtocol::PacketType::EnemyDeathPresentation ||
+            type == CoopProtocol::PacketType::NpcConsciousness ||
             type == CoopProtocol::PacketType::StoryEvent ||
             type == CoopProtocol::PacketType::AreaObjectEvent ||
             type == CoopProtocol::PacketType::EnemyRoster ||
@@ -69532,7 +69563,9 @@ bool ModMain::QueueReliablePayloadToEndpoint(
                 bytes + sequenceEnd,
                 payloadSize - sequenceEnd) == 0;
     };
-    const auto duplicate = std::find_if(
+    // A start/stop/start can queue before the first start is acknowledged.
+    const auto duplicate = payloadType == static_cast<uint16_t>(CoopProtocol::PacketType::NpcConsciousness) ?
+        m_reliableSendQueue.rend() : std::find_if(
         m_reliableSendQueue.rbegin(),
         m_reliableSendQueue.rend(),
         [&](const PendingReliablePacket& pending)
@@ -69875,6 +69908,7 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         reliablePayloadType == CoopProtocol::PacketType::EnemyMannequinAction ||
         reliablePayloadType == CoopProtocol::PacketType::EnemyRoster ||
         reliablePayloadType == CoopProtocol::PacketType::CorpsePhantomRequest ||
+        reliablePayloadType == CoopProtocol::PacketType::NpcConsciousness ||
         reliablePayloadType == CoopProtocol::PacketType::EnemyInteraction;
     const bool enemyReplicationReceiveReady =
         IsEnemyReplicationGameplayReady() ||
@@ -70270,6 +70304,13 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
         CoopProtocol::EnemyInteractionPacket packet = {};
         std::memcpy(&packet, payload, sizeof(packet));
         HandleEnemyInteraction(packet);
+        return;
+    }
+    case CoopProtocol::PacketType::NpcConsciousness:
+    {
+        CoopProtocol::NpcConsciousnessPacket packet;
+        if (CopyReliablePayload(payload, payloadSize, packet) && IsEnemyReplicationGameplayReady())
+            HandleNpcConsciousness(packet);
         return;
     }
     case CoopProtocol::PacketType::EnemyDamageRequest:
@@ -70904,6 +70945,7 @@ void ModMain::RelayReliablePayloadToPeers(
         type == CoopProtocol::PacketType::EnemyAbilityFxEvent ||
         type == CoopProtocol::PacketType::EnemyMannequinAction ||
         type == CoopProtocol::PacketType::EnemyDeathPresentation ||
+        type == CoopProtocol::PacketType::NpcConsciousness ||
         type == CoopProtocol::PacketType::StoryEvent ||
         type == CoopProtocol::PacketType::AreaObjectEvent ||
         type == CoopProtocol::PacketType::EnemyRoster ||

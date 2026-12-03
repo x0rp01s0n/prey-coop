@@ -433,6 +433,7 @@ enum class PacketType : uint16_t
     EnemyDeathPresentation = 0x24,
     TextChat = 0x25,
     EnemyInteraction = 0x26,
+    NpcConsciousness = 0x27,
 };
 
 enum class EnemyMannequinActionCommand : uint16_t
@@ -825,6 +826,31 @@ struct EnemyInteractionPacket
     uint32_t interactionRevision = 0;
     uint16_t command = static_cast<uint16_t>(EnemyInteractionCommand::HackCompleted);
     uint16_t reserved = 0;
+};
+
+enum class NpcConsciousnessCommand : uint16_t
+{
+    ReportKnockout = 1,
+    SetUnconscious = 2,
+    SetConscious = 3,
+    ReportStun = 4,
+    StartStun = 5,
+    StopStun = 6,
+};
+
+struct NpcConsciousnessPacket
+{
+    uint32_t magic = kPacketMagic;
+    uint16_t version = kProtocolVersion;
+    uint16_t type = static_cast<uint16_t>(PacketType::NpcConsciousness);
+    uint32_t sequence = 0;
+    uint32_t worldEpoch = 0;
+    uint64_t levelId = 0;
+    uint64_t stableEnemyId = 0;
+    uint64_t archetypeId = 0;
+    NpcConsciousnessCommand command = NpcConsciousnessCommand::SetUnconscious;
+    float stunDuration = 0.0f;
+    uint64_t instigatorAccountToken = 0;
 };
 
 // Direct enemy snapshots carry an interaction revision in addition to the
@@ -1629,6 +1655,7 @@ static_assert(sizeof(TestMimicSpawnPacket) <= kMaxPacketSize);
 static_assert(sizeof(TestMimicStatePacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyStateWirePacket) == 150);
 static_assert(sizeof(EnemyInteractionPacket) <= kReliablePayloadSize);
+static_assert(sizeof(NpcConsciousnessPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyStateWirePacket) < sizeof(TestMimicStatePacket));
 static_assert(sizeof(EnemyDamageRequestPacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyDeathPresentationPacket) <= kReliablePayloadSize);
