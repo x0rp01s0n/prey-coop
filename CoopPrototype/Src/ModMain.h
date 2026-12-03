@@ -2018,6 +2018,7 @@ private:
     void HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
     void HandleEnemyMannequinAction(const CoopProtocol::EnemyMannequinActionPacket& packet);
     void HandleClientTurretStateRequest(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
+    void FlushPendingStoryEvents();
     void HandleStoryEvent(const CoopProtocol::StoryEventPacket& packet);
     void HandleAreaObjectEvent(const CoopProtocol::AreaObjectEventPacket& packet, uint64_t& doorOpenConfirmationGuid);
     void ResetStoryEventState(const char* lastEvent);
@@ -3483,7 +3484,7 @@ private:
     std::unordered_set<uint64_t> m_remoteDialogueStoryIds;
     std::unordered_map<uint64_t, ArkSpeakerBase*> m_dialogueSpeakersByGuid;
     std::unordered_map<uint64_t, ArkSpeakerBase*> m_dialogueSpeakersByCharacterId;
-    std::vector<CoopProtocol::StoryEventPacket> m_pendingSharedAccessGrants;
+    std::vector<CoopProtocol::StoryEventPacket> m_pendingStoryEvents;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
     std::string m_lastDialogueLeaseEvent = "-";
