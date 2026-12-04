@@ -422,6 +422,7 @@ constexpr int64_t kCargoBayShippingDoorOpenDescription = 4349723564915766508LL;
 constexpr int64_t kCargoBayShippingSarahKilledDescription = 4349723564960786029LL;
 constexpr int64_t kCargoBayShippingFinalTurretsDescription = 4349723564915766589LL;
 constexpr int64_t kCargoBayEarlyExitDescription = 4349723564915766724LL;
+constexpr uint64_t kCargoBayTurretsReadyToken = 1965443384;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -3492,6 +3493,18 @@ bool SupersedesCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& newer, 
         (pending.targetId == kCargoBayOpenBayBTask && newer.eventKind == CoopProtocol::kStoryEventTaskCompleted);
 }
 
+bool IsCargoBayJournalPrerequisite(uint16_t kind, uint64_t targetId, uint64_t levelId)
+{
+    // Completing Open Bay B makes the native graph choose its description from this fact.
+    return kind == CoopProtocol::kStoryEventGlobalBool && targetId == kCargoBayTurretsReadyToken &&
+        levelId == HashNormalizedLevelName(kCargoBayLevel);
+}
+
+bool IsAreaStoryUpdate(uint16_t kind, uint64_t targetId, uint64_t levelId)
+{
+    return IsStoryJournalUpdate(kind) || IsCargoBayJournalPrerequisite(kind, targetId, levelId);
+}
+
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
 {
     if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
@@ -3499,7 +3512,8 @@ bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_
         return false;
     CoopProtocol::StoryEventPacket packet = {};
     std::memcpy(&packet, payload, sizeof(packet));
-    return IsSharedAccessGrant(packet) || (packet.levelId != 0 && IsStoryJournalUpdate(packet.eventKind));
+    return IsSharedAccessGrant(packet) ||
+        (packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId));
 }
 
 bool IsAreaScopedReliablePayload(uint16_t payloadType)
@@ -61324,7 +61338,7 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
 
     const bool sharedAccessGrant = IsSharedAccessGrant(eventKind, targetId, count);
-    const bool journalUpdate = IsStoryJournalUpdate(eventKind);
+    const bool journalUpdate = IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     // Restoring an older save is not a new grant. Native area travel keeps the live world.
     if ((sharedAccessGrant && loading && !m_arkLevelTransitionLoadActive) ||
@@ -68589,7 +68603,7 @@ void ModMain::HandleStoryEvent(
     ++m_receivedStoryEventPackets;
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
-    const bool journalUpdate = packet.levelId != 0 && IsStoryJournalUpdate(packet.eventKind);
+    const bool journalUpdate = packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
     const bool travelSafeStory = sharedAccessGrant || journalUpdate;
     if (!travelSafeStory && !IsSessionGameplayReady())
     {
@@ -68662,6 +68676,7 @@ void ModMain::HandleStoryEvent(
     const bool cargoArrivalSeed = IsCargoArrivalCatchup(packet);
     // Once an area has catch-up work, keep its subsequent native journal writes in order.
     const bool keepUntilArea = journalUpdate && (cargoArrivalSeed ||
+        IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId) ||
         std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
         {
             return pending.keepUntilArea && sameAreaAndWorld(pending);
@@ -69115,14 +69130,16 @@ bool CopyReliablePayload(const void* payload, uint16_t payloadSize, T& packet)
     return true;
 }
 
-bool IsSupersedableStoryKind(uint16_t kind)
+bool IsSupersedableStoryPacket(const CoopProtocol::StoryEventPacket& packet)
 {
     // Objective/task lifecycle states are encoded as different event kinds.
     // Replacing an older same-kind packet in place can move a later
     // Activated edge ahead of an intervening Deactivated edge, reversing the
     // final Vanilla state. A description ID identifies a particular text,
     // not its objective; replacing the first A in A, B, A also reorders it.
-    switch (kind)
+    if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
+        return false;
+    switch (packet.eventKind)
     {
     case CoopProtocol::kStoryEventUtilityEnabled:
     case CoopProtocol::kStoryEventUtilityHidden:
@@ -69231,7 +69248,7 @@ ReliableSemanticKey BuildReliableSemanticKey(uint16_t payloadType, const void* p
     {
         CoopProtocol::StoryEventPacket packet;
         if (!CopyReliablePayload(payload, payloadSize, packet) ||
-            !IsSupersedableStoryKind(packet.eventKind))
+            !IsSupersedableStoryPacket(packet))
         {
             break;
         }

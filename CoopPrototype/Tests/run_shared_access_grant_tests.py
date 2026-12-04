@@ -18,7 +18,7 @@ def main():
 
     cargo_ids = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId")
     access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
-    coalescing = section("bool IsSupersedableStoryKind(", "ReliableSemanticKey BuildReliableSemanticKey(")
+    coalescing = section("bool IsSupersedableStoryPacket(", "ReliableSemanticKey BuildReliableSemanticKey(")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
@@ -91,6 +91,8 @@ struct ModMain
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
     std::vector<StoryEventPacket> sent;
     std::vector<StoryEventPacket> nativeApply;
+    bool nativeTurretsReady = false;
+    std::vector<uint64_t> nativeBayCompletionDescriptions;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
     std::vector<uint32_t> queuedAddresses;
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
@@ -137,6 +139,14 @@ struct ModMain
     void FlushPendingStoryEvents();
 };
 """ + cargo_ids + access + send + broadcast + receive + r"""
+    if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
+        nativeTurretsReady = packet.count != 0;
+    if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
+    {
+        // Model the native completion callback's GameTokenCheck, before the next packet applies.
+        nativeBayCompletionDescriptions.push_back(nativeTurretsReady
+            ? kCargoBayShippingFinalTurretsDescription : kCargoBayEarlyExitDescription);
+    }
     nativeApply.push_back(packet);
     m_appliedStoryEventIds.insert(packet.eventId);
 }
@@ -407,11 +417,19 @@ int main()
         const auto greeting = publish(kStoryEventDialogueLine, kCargoBayFindSarahTask, 1);
         assert(!IsTravelSafeStoryPayload(wireKind, &greeting, sizeof(greeting)));
         assert(receiver.m_pendingStoryEvents.size() == 3 && receiver.nativeApply.empty());
+        actor.sameAreaReady = false;
+        assert(!actor.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kCargoBayTurretsReadyToken - 1,
+            1, 0, "unrelated native token"));
+        actor.m_localLevelId = labs;
+        assert(!actor.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kCargoBayTurretsReadyToken,
+            1, 0, "unrelated area"));
+        actor.m_localLevelId = cargo;
 
         // The native keypad/defense phase replaces the obsolete arrival fields before the second player enters.
         ModMain advancedReceiver = receiver;
         constexpr uint64_t eliminateTyphon = 4349723564945226064ull;
         const std::tuple<uint16_t, uint64_t, int> laterPhase[] = {
+            {kStoryEventGlobalBool, kCargoBayTurretsReadyToken, 1},
             {kStoryEventTaskCompleted, kCargoBayOpenBayBTask, 2},
             {kStoryEventObjectiveDescription, kCargoBayShippingFinalTurretsDescription, 1},
             {kStoryEventTaskActivated, eliminateTyphon, 0},
@@ -425,24 +443,46 @@ int main()
         }
         const auto phaseDuplicate = actor.sent.back();
         advancedReceiver.HandleStoryEvent(phaseDuplicate);
-        assert(advancedReceiver.m_pendingStoryEvents.size() == 4 && advancedReceiver.nativeApply.empty());
+        assert(advancedReceiver.m_pendingStoryEvents.size() == 5 && advancedReceiver.nativeApply.empty());
         advancedReceiver.m_localLevelId = labs;
         advancedReceiver.FlushPendingStoryEvents();
-        assert(advancedReceiver.m_pendingStoryEvents.size() == 4 && advancedReceiver.nativeApply.empty());
+        assert(advancedReceiver.m_pendingStoryEvents.size() == 5 && advancedReceiver.nativeApply.empty());
+        assert(!advancedReceiver.nativeTurretsReady);
+        const auto turretFact = actor.sent[firstLater];
+        assert(IsTravelSafeStoryPayload(wireKind, &turretFact, sizeof(turretFact)));
+        assert(!IsSupersedableStoryPacket(turretFact));
+        auto unrelatedFact = turretFact;
+        unrelatedFact.levelId = labs;
+        assert(!IsTravelSafeStoryPayload(wireKind, &unrelatedFact, sizeof(unrelatedFact)));
+        assert(IsSupersedableStoryPacket(unrelatedFact));
 
         ModMain rolledBackReceiver = advancedReceiver;
         ++rolledBackReceiver.m_localWorldEpoch;
         rolledBackReceiver.FlushPendingStoryEvents();
         rolledBackReceiver.m_localLevelId = cargo;
+        rolledBackReceiver.HandleStoryEvent(turretFact);
         rolledBackReceiver.HandleStoryEvent(phaseDuplicate);
         assert(rolledBackReceiver.m_pendingStoryEvents.empty() && rolledBackReceiver.nativeApply.empty());
+        assert(!rolledBackReceiver.nativeTurretsReady);
 
         advancedReceiver.m_localLevelId = cargo;
         advancedReceiver.FlushPendingStoryEvents();
-        assert(advancedReceiver.m_pendingStoryEvents.empty() && advancedReceiver.nativeApply.size() == 4);
+        assert(advancedReceiver.m_pendingStoryEvents.empty() && advancedReceiver.nativeApply.size() == 5);
         assert(advancedReceiver.nativeApply.front().eventId == sarah.eventId);
         for (size_t i = 0; i < std::size(laterPhase); ++i)
             assert(advancedReceiver.nativeApply[i + 1].eventId == actor.sent[firstLater + i].eventId);
+        assert(advancedReceiver.nativeBayCompletionDescriptions == std::vector<uint64_t>{kCargoBayShippingFinalTurretsDescription});
+
+        ModMain unpreparedReceiver = receiver;
+        unpreparedReceiver.HandleStoryEvent(turretFact);
+        assert(actor.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kCargoBayTurretsReadyToken, 0, 0, "native turret reset"));
+        unpreparedReceiver.HandleStoryEvent(actor.sent.back());
+        assert(actor.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kCargoBayOpenBayBTask, 2, 0, "native unprepared opening"));
+        unpreparedReceiver.HandleStoryEvent(actor.sent.back());
+        unpreparedReceiver.m_localLevelId = cargo;
+        unpreparedReceiver.FlushPendingStoryEvents();
+        assert(unpreparedReceiver.m_pendingStoryEvents.empty() && !unpreparedReceiver.nativeTurretsReady);
+        assert(unpreparedReceiver.nativeBayCompletionDescriptions == std::vector<uint64_t>{kCargoBayEarlyExitDescription});
 
         receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = true;
         actor.m_localLevelId = labs;
@@ -495,7 +535,9 @@ int main()
         assert(receiver.m_lastStoryEvent == "drop_journal_update_during_save_load");
         assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 3);
     }
-    assert(!IsSupersedableStoryKind(kStoryEventObjectiveDescription));
+    StoryEventPacket description = {};
+    description.eventKind = kStoryEventObjectiveDescription;
+    assert(!IsSupersedableStoryPacket(description));
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
