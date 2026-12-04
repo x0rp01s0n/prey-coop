@@ -159,6 +159,19 @@ bool CoopAreaObjectJournal::Record(const std::string& levelName, const CoopProto
     return true;
 }
 
+void CoopAreaObjectJournal::AdvanceLiveSave(uint32_t worldEpoch, uint64_t previousSaveHash, uint64_t nextSaveHash)
+{
+    if (worldEpoch == 0 || previousSaveHash == 0 || nextSaveHash == 0 || previousSaveHash == nextSaveHash)
+        return;
+
+    for (auto& pair : m_entries)
+    {
+        auto& packet = pair.second.packet;
+        if (packet.worldEpoch == worldEpoch && packet.hostSaveKeyHash == previousSaveHash)
+            packet.hostSaveKeyHash = nextSaveHash;
+    }
+}
+
 bool CoopAreaObjectJournal::ExportLevelJsonl(const std::string& levelName, std::ostream& output) const
 {
     for (const auto& pair : m_entries)
@@ -267,6 +280,21 @@ bool CoopAreaObjectJournal::ReplayLevelJsonl(
         packet.preVersion = static_cast<uint32_t>(preVersion);
         packet.postVersion = static_cast<uint32_t>(postVersion);
         packet.areaRevision = static_cast<uint32_t>(areaRevision);
+
+        // A live update can arrive while a snapshot waits to be applied.
+        const auto latest = m_entries.find(BuildKey(packet.levelId, packet.targetGuid, packet.eventKind, packet.count));
+        if (latest != m_entries.end())
+        {
+            const auto& live = latest->second.packet;
+            if (packet.sourcePeerHash != 0 && live.sourcePeerHash == packet.sourcePeerHash &&
+                live.worldEpoch == packet.worldEpoch && live.hostSaveKeyHash == packet.hostSaveKeyHash &&
+                live.postVersion > packet.postVersion)
+            {
+                ++stats.duplicates;
+                stats.last = "superseded_by_live_update";
+                continue;
+            }
+        }
 
         std::string detail;
         if (!apply || !apply(packet, detail))

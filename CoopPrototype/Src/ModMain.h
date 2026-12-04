@@ -1679,6 +1679,8 @@ public:
     void OnLocalStoryFabricationPlanGranted(ArkFabricationPlanComponent* component, uint64_t id, int count, bool unlimited, bool changed, const char* reason);
     void OnLocalStoryObjectiveStateChanged(ArkObjectiveComponent* component, uint64_t id, int state, bool showOnHud, bool changed, const char* reason);
     void OnLocalStoryTaskStateChanged(ArkObjectiveComponent* component, uint64_t id, int state, bool changed, const char* reason);
+    bool PreserveCompletedCargoArrivalTask(const ArkObjectiveComponent* component, uint64_t taskId, int state) const;
+    bool PreserveCargoBayShippingDescription(const ArkObjectiveComponent* component, int64_t descriptionId) const;
     void OnLocalStoryObjectiveDescriptionChanged(ArkObjectiveComponent* component, uint64_t id, bool changed, const char* reason);
     void OnLocalStoryConversationStatusChanged(ArkResponseManager* manager, uint64_t id, int status, bool changed, const char* reason);
     void OnLocalStoryGlobalBoolChanged(IGameToken* token, bool value, bool changed, const char* reason);
@@ -2019,6 +2021,7 @@ private:
     void HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
     void HandleEnemyMannequinAction(const CoopProtocol::EnemyMannequinActionPacket& packet);
     void HandleClientTurretStateRequest(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
+    void FlushPendingStoryEvents();
     void HandleStoryEvent(const CoopProtocol::StoryEventPacket& packet);
     void HandleAreaObjectEvent(const CoopProtocol::AreaObjectEventPacket& packet, uint64_t& doorOpenConfirmationGuid);
     void ResetStoryEventState(const char* lastEvent);
@@ -3485,7 +3488,12 @@ private:
     std::unordered_set<uint64_t> m_remoteDialogueStoryIds;
     std::unordered_map<uint64_t, ArkSpeakerBase*> m_dialogueSpeakersByGuid;
     std::unordered_map<uint64_t, ArkSpeakerBase*> m_dialogueSpeakersByCharacterId;
-    std::vector<CoopProtocol::StoryEventPacket> m_pendingSharedAccessGrants;
+    struct PendingStoryEvent
+    {
+        CoopProtocol::StoryEventPacket packet;
+        bool keepUntilArea;
+    };
+    std::vector<PendingStoryEvent> m_pendingStoryEvents;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;

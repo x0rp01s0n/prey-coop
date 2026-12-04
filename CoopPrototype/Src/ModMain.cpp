@@ -414,6 +414,16 @@ constexpr uint64_t kLiveExamTriggerGuid = 0x492643BCF6871AE4ULL;
 constexpr uint64_t kLiveExamSpawnerGuid = 0x418C1753456051E0ULL;
 constexpr const char* kLiveExamWeaverName = "SpawnedArkNpcs.Overseers.Weaver.CoopLiveExamination";
 constexpr uint64_t kWeaverArchetypeId = 754;
+constexpr char kCargoBayLevel[] = "campaign/engineering/cargobay";
+constexpr uint64_t kCargoBayShippingObjective = 844024417256800186ULL;
+constexpr uint64_t kCargoBayFindSarahTask = 4349723564878623606ULL;
+constexpr uint64_t kCargoBayOpenBayBTask = 4349723564878622331ULL;
+constexpr int64_t kCargoBayShippingInitialDescription = 4349723564878700142LL;
+constexpr int64_t kCargoBayShippingDoorOpenDescription = 4349723564915766508LL;
+constexpr int64_t kCargoBayShippingSarahKilledDescription = 4349723564960786029LL;
+constexpr int64_t kCargoBayShippingFinalTurretsDescription = 4349723564915766589LL;
+constexpr int64_t kCargoBayEarlyExitDescription = 4349723564915766724LL;
+constexpr uint64_t kCargoBayTurretsReadyToken = 1965443384;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -3439,14 +3449,85 @@ bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count)
         (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId));
 }
 
-bool IsCrossAreaStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
+bool IsStoryJournalUpdate(uint16_t kind)
+{
+    switch (kind)
+    {
+    case CoopProtocol::kStoryEventObjectiveAssigned:
+    case CoopProtocol::kStoryEventObjectiveCompleted:
+    case CoopProtocol::kStoryEventObjectiveFailed:
+    case CoopProtocol::kStoryEventObjectiveUnassigned:
+    case CoopProtocol::kStoryEventTaskActivated:
+    case CoopProtocol::kStoryEventTaskCompleted:
+    case CoopProtocol::kStoryEventTaskFailed:
+    case CoopProtocol::kStoryEventTaskDeactivated:
+    case CoopProtocol::kStoryEventObjectiveDescription:
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr uint64_t HashNormalizedLevelName(std::string_view levelName)
+{
+    uint64_t hash = 1469598103934665603ULL;
+    for (char ch : levelName)
+    {
+        hash ^= static_cast<unsigned char>(ch);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+bool IsLaterCargoShippingDescription(uint64_t descriptionId)
+{
+    return descriptionId == kCargoBayShippingSarahKilledDescription ||
+        descriptionId == kCargoBayShippingFinalTurretsDescription ||
+        descriptionId == kCargoBayEarlyExitDescription;
+}
+
+bool IsCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& packet)
+{
+    constexpr uint64_t cargoLevelId = HashNormalizedLevelName(kCargoBayLevel);
+    return packet.levelId == cargoLevelId &&
+        ((packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayFindSarahTask) ||
+         (packet.eventKind == CoopProtocol::kStoryEventObjectiveDescription && packet.targetId == kCargoBayShippingDoorOpenDescription) ||
+         (packet.eventKind == CoopProtocol::kStoryEventTaskActivated && packet.targetId == kCargoBayOpenBayBTask));
+}
+
+bool SupersedesCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& newer, const CoopProtocol::StoryEventPacket& pending)
+{
+    if (newer.levelId != pending.levelId || newer.worldEpoch != pending.worldEpoch || !IsCargoArrivalCatchup(pending))
+        return false;
+    if (pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription)
+        return newer.eventKind == CoopProtocol::kStoryEventObjectiveDescription && IsLaterCargoShippingDescription(newer.targetId);
+    if (newer.targetId != pending.targetId)
+        return false;
+    return newer.eventKind == CoopProtocol::kStoryEventTaskFailed ||
+        (pending.targetId == kCargoBayOpenBayBTask && newer.eventKind == CoopProtocol::kStoryEventTaskCompleted);
+}
+
+bool IsCargoBayJournalPrerequisite(uint16_t kind, uint64_t targetId, uint64_t levelId)
+{
+    // Completing Open Bay B makes the native graph choose its description from this fact.
+    return kind == CoopProtocol::kStoryEventGlobalBool && targetId == kCargoBayTurretsReadyToken &&
+        levelId == HashNormalizedLevelName(kCargoBayLevel);
+}
+
+bool IsAreaStoryUpdate(uint16_t kind, uint64_t targetId, uint64_t levelId)
+{
+    return IsStoryJournalUpdate(kind) || IsCargoBayJournalPrerequisite(kind, targetId, levelId);
+}
+
+bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
 {
     if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
         !payload || payloadSize != sizeof(CoopProtocol::StoryEventPacket))
         return false;
     CoopProtocol::StoryEventPacket packet = {};
     std::memcpy(&packet, payload, sizeof(packet));
-    return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count);
+    return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count) ||
+        (packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId));
 }
 
 bool IsAreaScopedReliablePayload(uint16_t payloadType)
@@ -22697,6 +22778,9 @@ static void ArkObjectiveComponent_ActivateTask_Hook(ArkObjectiveComponent* compo
     std::string reason;
     TryReadStoryTaskState(component, taskId, before, "story task Activate before", &reason);
 
+    if (gMod && gMod->PreserveCompletedCargoArrivalTask(component, taskId, before))
+        return;
+
     s_hookArkObjectiveComponentActivateTask.InvokeOrig(component, taskId);
 
     int after = before;
@@ -22819,6 +22903,9 @@ static void ArkObjectiveComponent_SetObjectiveDescription_Hook(
     ArkObjectiveComponent* component,
     const int64_t descriptionId)
 {
+    if (gMod && gMod->PreserveCargoBayShippingDescription(component, descriptionId))
+        return;
+
     bool knownBefore = false;
     bool activeBefore = false;
     bool knownAfter = false;
@@ -27138,7 +27225,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     ResetReplicationSequenceGuardsForWorldChange("local load complete");
     if (!loadFailed && !arkLevelTransitionComplete)
     {
-        m_pendingSharedAccessGrants.clear();
+        m_pendingStoryEvents.clear();
         m_pendingCoralQuestScans = 0;
         // A native save load starts a different save timeline. Never export
         // entity transforms or durable object outcomes captured from the
@@ -53567,7 +53654,7 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_lastStoryEvent = lastEvent ? lastEvent : "-";
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
-    m_pendingSharedAccessGrants.clear();
+    m_pendingStoryEvents.clear();
     m_pendingCoralQuestScans = 0;
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
@@ -55104,11 +55191,7 @@ void ModMain::TickNetwork(float frameTime)
     m_localLevelName = networkLevelName;
     m_localLevelId = HashLevelName(m_localLevelName);
 
-    if (!m_pendingSharedAccessGrants.empty() && !m_pendingPostLoadResync && IsGameReady())
-    {
-        for (const auto& packet : std::exchange(m_pendingSharedAccessGrants, {}))
-            HandleStoryEvent(packet);
-    }
+    FlushPendingStoryEvents();
     ApplyPendingCoralQuestScans();
 
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ? "host receive failed" : "client receive failed");
@@ -59863,6 +59946,11 @@ void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retain
         ResetAreaObjectEventState("host save identity changed", m_arkLevelTransitionLoadActive);
     }
 
+    // A native checkpoint keeps the live world. Carry its committed object
+    // state forward without loosening the save checks on received journals.
+    if (retainPrevious && !saveKey.empty() && saveKey != "unknown_save")
+        m_areaObjectJournal.AdvanceLiveSave(m_localWorldEpoch, CurrentHostSaveKeyHash(), HashStoryString(saveKey));
+
     if (retainPrevious && m_networkMode == CoopNetworkMode::Client &&
         m_localInventoryDirty && m_localInventoryDirtySaveKey == m_currentHostSaveStateKey &&
         m_localInventoryDirtyHostAccountToken == GetSessionHostAccountToken())
@@ -60740,6 +60828,39 @@ void ModMain::ApplyPendingCoralQuestScans()
     m_applyingRemoteStoryEvent = wasApplying;
 }
 
+bool ModMain::PreserveCompletedCargoArrivalTask(
+    const ArkObjectiveComponent* component, uint64_t taskId, int state) const
+{
+    // Both dock routes can activate Find Sarah again when a second player arrives.
+    return taskId == kCargoBayFindSarahTask &&
+        state == static_cast<int>(EArkObjectiveTaskState::COMPLETED) &&
+        m_networkMode != CoopNetworkMode::Off && m_hasRemoteEndpoint &&
+        IsKnownSameLevel(m_localLevelName, kCargoBayLevel) && IsLocalStoryObjectiveComponent(component);
+}
+
+bool ModMain::PreserveCargoBayShippingDescription(const ArkObjectiveComponent* component, int64_t descriptionId) const
+{
+    const bool initial = descriptionId == kCargoBayShippingInitialDescription;
+    const bool remoteGreeting = m_applyingRemoteStoryEvent && descriptionId == kCargoBayShippingDoorOpenDescription;
+    if ((!initial && !remoteGreeting) ||
+        m_networkMode == CoopNetworkMode::Off || !m_hasRemoteEndpoint ||
+        !IsKnownSameLevel(m_localLevelName, kCargoBayLevel) || !IsLocalStoryObjectiveComponent(component))
+    {
+        return false;
+    }
+
+    bool progressed = false;
+    return TryGuardedCall("Cargo Bay current Shipping and Receiving description", [component, initial]()
+    {
+        const ArkObjective* objective = component->FindObjective(kCargoBayShippingObjective);
+        if (!objective)
+            return false;
+
+        const int64_t current = objective->m_currentDescriptionId;
+        return (initial && current == kCargoBayShippingDoorOpenDescription) || IsLaterCargoShippingDescription(current);
+    }, progressed, nullptr) && progressed;
+}
+
 bool ModMain::IsLocalStoryUtilityComponent(const ArkUtilityComponent* component) const
 {
     const ArkPlayer* player = ArkPlayer::GetInstancePtr();
@@ -61408,8 +61529,11 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
 
     const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count);
+    const bool journalUpdate = IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
+    const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     // Restoring an older save is not a new event. Native area travel keeps the live world.
-    if (crossAreaStory && !m_arkLevelTransitionLoadActive && (m_saveLoadGuardActive || m_pendingPostLoadResync))
+    if ((crossAreaStory && loading && !m_arkLevelTransitionLoadActive) ||
+        (journalUpdate && loading))
         return false;
 
     const bool classifiedStoryKind =
@@ -61447,10 +61571,12 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
     }
 
+    const bool travelSafeStory = crossAreaStory ||
+        (journalUpdate && m_localLevelId != 0 && !m_localLevelName.empty() && m_localLevelName != "unknown");
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
-        (!crossAreaStory && !IsSessionGameplayReady()))
+        (!travelSafeStory && !IsSessionGameplayReady()))
     {
         m_lastStoryEvent =
             "story_event_local_no_network_kind_" + std::to_string(eventKind) +
@@ -67622,6 +67748,18 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
             detail = "already_task_state_" + std::to_string(static_cast<int>(desiredState));
             return true;
         }
+        if (desiredState == EArkObjectiveTaskState::ACTIVE &&
+            PreserveCompletedCargoArrivalTask(component, packet.targetId, before))
+        {
+            detail = "already_completed_cargo_arrival_task";
+            return true;
+        }
+        if (IsCargoArrivalCatchup(packet) && (before == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+            before == static_cast<int>(EArkObjectiveTaskState::FAILED)))
+        {
+            detail = "already_terminal_cargo_arrival_task";
+            return true;
+        }
 
         bool ok = false;
         if (packet.eventKind == CoopProtocol::kStoryEventTaskActivated)
@@ -67688,6 +67826,12 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
         }
 
         const int64_t descriptionId = static_cast<int64_t>(packet.targetId);
+        if (PreserveCargoBayShippingDescription(component, descriptionId))
+        {
+            detail = "already_progressed_shipping_description";
+            return true;
+        }
+
         bool knownBefore = false;
         bool activeBefore = false;
         bool knownAfter = false;
@@ -68634,6 +68778,29 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
     return false;
 }
 
+void ModMain::FlushPendingStoryEvents()
+{
+    if (m_pendingStoryEvents.empty() || m_saveLoadGuardActive || m_arkLevelTransitionLoadActive ||
+        m_pendingPostLoadResync)
+        return;
+
+    const auto waitingForArea = [this](const auto& pending)
+    {
+        return pending.keepUntilArea && pending.packet.levelId != m_localLevelId &&
+            pending.packet.worldEpoch == m_localWorldEpoch;
+    };
+    if (std::all_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), waitingForArea) || !IsGameReady())
+        return;
+
+    for (const auto& pending : std::exchange(m_pendingStoryEvents, {}))
+    {
+        if (waitingForArea(pending))
+            m_pendingStoryEvents.push_back(pending);
+        else
+            HandleStoryEvent(pending.packet);
+    }
+}
+
 void ModMain::HandleStoryEvent(
     const CoopProtocol::StoryEventPacket& packet)
 {
@@ -68641,14 +68808,16 @@ void ModMain::HandleStoryEvent(
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
     const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count);
-    if (!crossAreaStory && !IsSessionGameplayReady())
+    const bool journalUpdate = packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
+    const bool travelSafeStory = crossAreaStory || journalUpdate;
+    if (!travelSafeStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = "drop_story_event_not_ready";
         return;
     }
 
-    if ((crossAreaStory && packet.worldEpoch == 0) ||
+    if ((travelSafeStory && packet.worldEpoch == 0) ||
         (packet.worldEpoch != 0 && packet.worldEpoch != m_localWorldEpoch))
     {
         ++m_droppedStoryEventPackets;
@@ -68665,10 +68834,10 @@ void ModMain::HandleStoryEvent(
     const uint64_t localSaveHash =
         CurrentHostSaveKeyHash();
 
-    // A quicksave changes the key, not the live world that owns the event.
+    // A quicksave changes the key, not the live world that owns this progress.
     if (packet.hostSaveKeyHash == 0 ||
         localSaveHash == 0 ||
-        (!crossAreaStory && packet.hostSaveKeyHash != localSaveHash))
+        (!travelSafeStory && packet.hostSaveKeyHash != localSaveHash))
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent =
@@ -68696,26 +68865,58 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    if (sharedAccessGrant && (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync))
+    const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
+    if (travelSafeStory && loading && !m_arkLevelTransitionLoadActive)
     {
-        if (m_arkLevelTransitionLoadActive)
-        {
-            m_pendingSharedAccessGrants.push_back(packet);
-            m_lastStoryEvent = "deferred_access_grant_during_area_load";
-        }
-        else
-        {
-            ++m_droppedStoryEventPackets;
-            m_lastStoryEvent = "drop_access_grant_during_save_load";
-        }
+        ++m_droppedStoryEventPackets;
+        m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
+            journalUpdate ? "drop_journal_update_during_save_load" : "drop_coral_quest_scan_during_save_load";
         return;
     }
 
-    if (packet.eventKind == CoopProtocol::kStoryEventCoralQuestScan &&
-        !m_arkLevelTransitionLoadActive && (m_saveLoadGuardActive || m_pendingPostLoadResync))
+    const bool otherArea = packet.levelId != m_localLevelId;
+    const auto sameAreaAndWorld = [&packet](const auto& pending)
     {
-        ++m_droppedStoryEventPackets;
-        m_lastStoryEvent = "drop_coral_quest_scan_during_save_load";
+        return pending.packet.levelId == packet.levelId && pending.packet.worldEpoch == packet.worldEpoch;
+    };
+    const bool cargoArrivalSeed = IsCargoArrivalCatchup(packet);
+    // Once an area has catch-up work, keep its subsequent native journal writes in order.
+    const bool keepUntilArea = journalUpdate && (cargoArrivalSeed ||
+        IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId) ||
+        std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
+        {
+            return pending.keepUntilArea && sameAreaAndWorld(pending);
+        }));
+    if (journalUpdate && !loading && otherArea && !keepUntilArea)
+    {
+        // Ignore locally without preventing the host from relaying to a
+        // third player in the area that authored the update.
+        m_lastStoryEvent = "skip_journal_update_other_area";
+        return;
+    }
+
+    if (((sharedAccessGrant || journalUpdate) && loading) ||
+        (journalUpdate && !IsGameReady()) || (otherArea && keepUntilArea))
+    {
+        if (keepUntilArea)
+        {
+            const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
+            {
+                return sameAreaAndWorld(pending) &&
+                    ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
+                     (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
+            });
+            if (prior != m_pendingStoryEvents.end())
+                return;
+            m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+                [&packet](const auto& pending) { return SupersedesCargoArrivalCatchup(packet, pending.packet); }),
+                m_pendingStoryEvents.end());
+        }
+        m_pendingStoryEvents.push_back({packet, keepUntilArea});
+        m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
+            "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
+        if (journalUpdate)
+            LogCoop(m_lastStoryEvent);
         return;
     }
 
@@ -69135,19 +69336,21 @@ bool CopyReliablePayload(const void* payload, uint16_t payloadSize, T& packet)
     return true;
 }
 
-bool IsSupersedableStoryKind(uint16_t kind)
+bool IsSupersedableStoryPacket(const CoopProtocol::StoryEventPacket& packet)
 {
     // Objective/task lifecycle states are encoded as different event kinds.
     // Replacing an older same-kind packet in place can move a later
     // Activated edge ahead of an intervening Deactivated edge, reversing the
-    // final Vanilla state. Only single-kind absolute values are replaceable.
-    switch (kind)
+    // final Vanilla state. A description ID identifies a particular text,
+    // not its objective; replacing the first A in A, B, A also reorders it.
+    if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
+        return false;
+    switch (packet.eventKind)
     {
     case CoopProtocol::kStoryEventUtilityEnabled:
     case CoopProtocol::kStoryEventUtilityHidden:
     case CoopProtocol::kStoryEventUtilityButtonEnabled:
     case CoopProtocol::kStoryEventUtilityButtonHidden:
-    case CoopProtocol::kStoryEventObjectiveDescription:
     case CoopProtocol::kStoryEventConversationStatus:
     case CoopProtocol::kStoryEventGlobalBool:
     case CoopProtocol::kStoryEventGlobalInt:
@@ -69251,7 +69454,7 @@ ReliableSemanticKey BuildReliableSemanticKey(uint16_t payloadType, const void* p
     {
         CoopProtocol::StoryEventPacket packet;
         if (!CopyReliablePayload(payload, payloadSize, packet) ||
-            !IsSupersedableStoryKind(packet.eventKind))
+            !IsSupersedableStoryPacket(packet))
         {
             break;
         }
@@ -69298,14 +69501,14 @@ bool ModMain::SendReliablePayloadTo(
 
     if (broadcastFromHost && !m_remotePeers.empty())
     {
-        const bool crossAreaStory = IsCrossAreaStoryPayload(payloadType, payload, payloadSize);
+        const bool travelSafeStory = IsTravelSafeStoryPayload(payloadType, payload, payloadSize);
         bool sentAny = false;
         bool allQueued = true;
         for (const auto& entry : m_remotePeers)
         {
             const RemotePeerSession& peer = entry.second;
             if (peer.address == 0 || peer.port == 0 ||
-                (crossAreaStory ? peer.worldEpoch != m_localWorldEpoch :
+                (travelSafeStory ? peer.worldEpoch != m_localWorldEpoch :
                     (type != CoopProtocol::PacketType::PeerPresence && !peer.sessionReady)))
                 continue;
             sentAny = true;
@@ -69876,7 +70079,7 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         reliablePayloadType == CoopProtocol::PacketType::SharedDrop &&
         packet.payloadSize == sizeof(CoopProtocol::SharedDropPacket) && IsSharedDropServiceReady();
     if (!isCrossWorldControlPayload &&
-        !IsCrossAreaStoryPayload(packet.payloadType, packet.payload, packet.payloadSize) &&
+        !IsTravelSafeStoryPayload(packet.payloadType, packet.payload, packet.payloadSize) &&
         !sharedDropServiceReceiveReady &&
         (m_loadControlNetworkPumpActive ||
             (!IsSessionGameplayReady() &&
@@ -70819,12 +71022,12 @@ void ModMain::RelayReliablePayloadToPeers(
     if (!relayShared)
         return;
 
-    const bool crossAreaStory = IsCrossAreaStoryPayload(packet.payloadType, packet.payload, packet.payloadSize);
+    const bool travelSafeStory = IsTravelSafeStoryPayload(packet.payloadType, packet.payload, packet.payloadSize);
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
         const bool worldReady =
-            (crossAreaStory || (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0) &&
+            (travelSafeStory || (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0) &&
             peer.worldEpoch != 0 && peer.worldEpoch == m_localWorldEpoch;
         if (peer.address == 0 || peer.port == 0 || !worldReady ||
             (peer.address == fromAddress && peer.port == fromPort) ||
@@ -80720,6 +80923,10 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
 
     if (m_networkMode == CoopNetworkMode::Host && uploadToHost)
     {
+        // Native area travel keeps the inventory world. Only a load that may
+        // replace it must fence these file-only uploads.
+        const bool loadingInventoryWorld = m_saveLoadGuardActive &&
+            !(m_arkLevelTransitionLoadActive && HasContinuingHostInventoryWorld());
         auto failUpload = [this, accountToken = packet.accountToken](const std::string& event)
         {
             ++m_hostPlayerStateUploadFailures;
@@ -80741,7 +80948,7 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
         if (command == CoopProtocol::PlayerStateTransferCommand::Start)
         {
             if (!CoopPlayerStateStore::MatchesTimeline(m_currentHostTimelineId, packet.timelineId,
-                    m_localWorldEpoch, packet.worldEpoch, m_saveLoadGuardActive))
+                    m_localWorldEpoch, packet.worldEpoch, loadingInventoryWorld))
             {
                 failUpload(
                     "rejected client player state from stale host timeline packetEpoch=" +
@@ -80788,7 +80995,8 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
             m_lastPlayerStateTransferEvent =
                 "receiving client player state account=" + Hex64(packet.accountToken) +
                 " bytes=" + std::to_string(packet.totalBytes) +
-                " active=" + std::to_string(m_hostPlayerStateUploadReceives.size());
+                " active=" + std::to_string(m_hostPlayerStateUploadReceives.size()) +
+                (m_saveLoadGuardActive ? " during native area load" : "");
             LogCoop(m_lastPlayerStateTransferEvent);
             return;
         }
@@ -80807,7 +81015,7 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
             receiveIt->second.worldEpoch != packet.worldEpoch ||
             receiveIt->second.timelineId != packet.timelineId ||
             !CoopPlayerStateStore::MatchesTimeline(m_currentHostTimelineId, packet.timelineId,
-                m_localWorldEpoch, packet.worldEpoch, m_saveLoadGuardActive))
+                m_localWorldEpoch, packet.worldEpoch, loadingInventoryWorld))
         {
             failUpload(
                 "client player state upload has no matching start account=" +
@@ -82486,15 +82694,7 @@ std::string ModMain::GetCurrentLevelName() const
 
 uint64_t ModMain::HashLevelName(const std::string& levelName) const
 {
-    const std::string normalized = NormalizeLevelName(levelName);
-    uint64_t hash = 1469598103934665603ULL;
-    for (char ch : normalized)
-    {
-        hash ^= static_cast<unsigned char>(ch);
-        hash *= 1099511628211ULL;
-    }
-
-    return hash;
+    return HashNormalizedLevelName(NormalizeLevelName(levelName));
 }
 
 std::string ModMain::NormalizeLevelName(std::string levelName) const
@@ -89965,6 +90165,23 @@ void ModMain::TickClientAreaAuthority(float frameTime)
             m_clientLocalAreaEnteredByTransitionLevel.clear();
             m_lastAreaAuthorityEvent = "client local area authority inactive";
             LogCoop(m_lastAreaAuthorityEvent);
+        }
+        else if (m_networkMode == CoopNetworkMode::Client &&
+            IsSessionGameplayReady() &&
+            IsKnownSameLevel(m_clientLocalAreaEnteredByTransitionLevel, m_localLevelName) &&
+            m_lastRequestedServerAreaStateLevel != m_localLevelName)
+        {
+            // Native travel into the Host's live area doesn't acquire a lease,
+            // but still needs the mutations made while this Client was away.
+            const bool hostSharesArea = std::any_of(m_remotePeers.begin(), m_remotePeers.end(), [&](const auto& entry)
+            {
+                const RemotePeerSession& peer = entry.second;
+                const auto readyHost = CoopProtocol::kSessionFlagHostAuthority | CoopProtocol::kSessionFlagWorldReady;
+                return (peer.sessionFlags & readyHost) == readyHost &&
+                    peer.worldEpoch == m_localWorldEpoch && IsKnownSameLevel(peer.levelName, m_localLevelName);
+            });
+            if (hostSharesArea && RequestRemoteAreaJournal("client arrived in host's live area", m_localLevelName))
+                m_lastRequestedServerAreaStateLevel = m_localLevelName;
         }
         return;
     }

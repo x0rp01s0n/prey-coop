@@ -25,6 +25,7 @@ public:
 
     void Reset();
     bool Record(const std::string& levelName, const CoopProtocol::AreaObjectEventPacket& packet);
+    void AdvanceLiveSave(uint32_t worldEpoch, uint64_t previousSaveHash, uint64_t nextSaveHash);
     bool ExportLevelJsonl(const std::string& levelName, std::ostream& output) const;
     bool ReplayLevelJsonl(
         const std::filesystem::path& path,

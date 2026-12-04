@@ -2041,9 +2041,11 @@ void ModMain::EnterLocalDowned(uint32_t reason, bool sendStatus, bool clampHealt
         SetLocalPlayerHealthSafe(m_downedEngineHealthFloor, "enter local downed");
 
     if (!wasAlreadyDowned)
+    {
         if (auto* scope = ArkPlayer::GetInstance().m_playerComponent.m_pScopeComponent.get())
             scope->Close();
         StopLocalFocusModeForDowned("enter");
+    }
 
     ApplyLocalPlayerDownedAttentionState(ArkPlayer::GetInstance());
     ApplyLocalDownedControls(0.0f);

@@ -13,6 +13,7 @@ root = Path(__file__).resolve().parents[1]
 main = (root / "Src/ModMain.cpp").read_text()
 header = (root / "Src/ModMain.h").read_text()
 sidecar = (root / "Src/CoopPlayerSidecar.cpp").read_text()
+player_store = (root / "Src/CoopPlayerStateStore.cpp").read_text()
 
 
 def region(text, start, end):
@@ -107,6 +108,19 @@ reset_guard = region(reset,
                      "    m_hostPlayerStatePreloadSent = false;\n")
 timeline_guard = region(main, "    const bool incomingHostState = m_networkMode == CoopNetworkMode::Client &&\n",
                         "    if (command == CoopProtocol::PlayerStateTransferCommand::StoredAck)\n")
+host_upload = region(main, "    if (m_networkMode == CoopNetworkMode::Host && uploadToHost)\n    {\n",
+                     "    if (command == CoopProtocol::PlayerStateTransferCommand::Start)\n    {\n"
+                     "        if ((m_networkMode == CoopNetworkMode::Host && !uploadToHost) ||\n")
+upload_load_scope = host_upload[host_upload.index("    {\n") + 6:host_upload.index("        auto failUpload")]
+upload_start_guard = region(host_upload, "        if (command == CoopProtocol::PlayerStateTransferCommand::Start)\n",
+                            "            if (packet.totalBytes == 0 || packet.chunkCount == 0)\n")
+upload_continue_guard = region(host_upload,
+                               "        const auto receiveIt = m_hostPlayerStateUploadReceives.find(packet.accountToken);\n"
+                               "        if (receiveIt ==",
+                               "        HostPlayerStateUploadReceive& receive = receiveIt->second;\n")
+upload_save_guard = region(host_upload, "        if (storedSaveKey.empty() ||\n",
+                           "        const std::filesystem::path receivePath =")
+scope_check = region(player_store, "bool MatchesTimeline(", "std::filesystem::path Store::LiveDirectory(")
 hello = region(main, "bool ModMain::HandleSessionHello(", "void ModMain::HandleAreaLease(")
 world_change = region(hello, "    if (remoteWorldChanged)\n", "    if (newPeer)\n")
 remove_peer = region(main, "void ModMain::RemoveRemotePeer(", "void ModMain::KickRemotePeer(")
@@ -125,12 +139,39 @@ selected += host_start_gate + host_start_timeline
 selected += client_entry
 selected += client_start_gate
 selected += host_stop_inventory + host_stop_reset + reset_host_inventory + carry_forward_guard
+selected += upload_load_scope + upload_start_guard + upload_continue_guard + upload_save_guard + scope_check
 print("selected_timeline_controls_sha256=" + hashlib.sha256(selected.encode()).hexdigest(), flush=True)
 actual = pending + callback + dirty + save_guard + "    (void)reason;\n    return true;\n}\n"
 actual += "void ModMain::RequestCheckpointSave(const char* path, bool forceImmediate, bool internalHostSnapshot)\n{\n    const bool internalCoopSnapshot = internalHostSnapshot;\n" + request + "}\n"
 actual += "void ModMain::ResetTimelineBarrier(bool resetHostSaveIdentity)\n{\n" + reset_guard + "}\n"
 actual += "bool ModMain::AcceptTimelinePacket(const TimelinePacket& packet, CoopProtocol::PlayerStateTransferCommand command, const std::string& saveKey, bool hostAuthoritative)\n{\n"
 actual += timeline_guard.replace("        return;\n", "        return false;\n") + "    return true;\n}\n"
+actual += "namespace CoopPlayerStateStore\n{\n" + scope_check + "}\n"
+actual += """
+bool ModMain::AcceptHostUploadStage(const CoopProtocol::PlayerStateTransferPacket& packet, const std::string& storedSaveKey)
+{
+    const auto command = static_cast<CoopProtocol::PlayerStateTransferCommand>(packet.command);
+    const auto failUpload = [&](const std::string& event)
+    {
+        m_hostPlayerStateUploadReceives.erase(packet.accountToken);
+        logs.push_back(event);
+    };
+"""
+actual += (upload_load_scope + upload_start_guard).replace("return;", "return false;")
+actual += """            m_hostPlayerStateUploadReceives[packet.accountToken] = {
+                packet.transferId, packet.worldEpoch, packet.timelineId };
+            return true;
+        }
+"""
+actual += upload_continue_guard.replace("return;", "return false;")
+actual += "        if (command == CoopProtocol::PlayerStateTransferCommand::Complete)\n        {\n"
+actual += upload_save_guard.replace("return;", "return false;")
+actual += """            m_hostPlayerStateUploadReceives.erase(packet.accountToken);
+            ++acceptedUploadCommits;
+        }
+    return true;
+}
+"""
 actual += "void TransportHarness::ObservePeerWorldChange(bool remoteWorldChanged, Peer& peer)\n{\n"
 actual += "    [[maybe_unused]] const auto fromAddress = peer.address;\n    [[maybe_unused]] const auto fromPort = peer.port;\n"
 actual += world_change + "}\n"
