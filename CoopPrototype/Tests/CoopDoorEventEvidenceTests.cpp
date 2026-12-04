@@ -34,6 +34,8 @@ int main(int argc, char** argv)
     open.levelId = 7;
     open.targetGuid = 9;
     open.sourcePeerHash = 11;
+    open.worldEpoch = 5;
+    open.hostSaveKeyHash = 12;
     open.postVersion = 3;
     open.value = 1;
     open.flags = kAreaObjectDoorStateFlagSnapshot | kAreaObjectDoorStateFlagPowered |
@@ -93,6 +95,46 @@ int main(int argc, char** argv)
         assert(packet.flags == other.flags);
         return true;
     }, stats));
+
+    // A new checkpoint in the same live world keeps the committed door
+    // snapshot replayable, without importing rows from another save or world.
+    journal.Reset();
+    assert(journal.Record("hardware", open));
+    auto otherWorld = open;
+    ++otherWorld.targetGuid;
+    ++otherWorld.eventId;
+    --otherWorld.worldEpoch;
+    assert(journal.Record("hardware", otherWorld));
+    auto otherSave = open;
+    otherSave.targetGuid += 2;
+    otherSave.eventId += 2;
+    --otherSave.hostSaveKeyHash;
+    assert(journal.Record("hardware", otherSave));
+    journal.AdvanceLiveSave(open.worldEpoch, open.hostSaveKeyHash, 13);
+    journal.AdvanceLiveSave(open.worldEpoch, 13, 14);
+    {
+        std::ofstream file(path);
+        assert(journal.ExportLevelJsonl("hardware", file));
+    }
+    replay.Reset();
+    assert(replay.ReplayLevelJsonl(path, "hardware", [&](const auto& packet, std::string& detail) {
+        if (packet.targetGuid == open.targetGuid)
+        {
+            assert(check(packet, detail));
+            assert(packet.hostSaveKeyHash == 14 && packet.worldEpoch == open.worldEpoch);
+        }
+        else if (packet.targetGuid == otherWorld.targetGuid)
+        {
+            assert(packet.hostSaveKeyHash == otherWorld.hostSaveKeyHash);
+        }
+        else
+        {
+            assert(packet.targetGuid == otherSave.targetGuid);
+            assert(packet.hostSaveKeyHash == otherSave.hostSaveKeyHash);
+        }
+        return true;
+    }, stats));
+    assert(stats.applied == 3 && stats.rejected == 0);
 
     // Use the production reorder buffer: a delayed old Open cannot overtake Close.
     CoopReliableReorder::Buffer<AreaObjectEventPacket> ordered;

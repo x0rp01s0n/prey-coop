@@ -159,6 +159,19 @@ bool CoopAreaObjectJournal::Record(const std::string& levelName, const CoopProto
     return true;
 }
 
+void CoopAreaObjectJournal::AdvanceLiveSave(uint32_t worldEpoch, uint64_t previousSaveHash, uint64_t nextSaveHash)
+{
+    if (worldEpoch == 0 || previousSaveHash == 0 || nextSaveHash == 0 || previousSaveHash == nextSaveHash)
+        return;
+
+    for (auto& pair : m_entries)
+    {
+        auto& packet = pair.second.packet;
+        if (packet.worldEpoch == worldEpoch && packet.hostSaveKeyHash == previousSaveHash)
+            packet.hostSaveKeyHash = nextSaveHash;
+    }
+}
+
 bool CoopAreaObjectJournal::ExportLevelJsonl(const std::string& levelName, std::ostream& output) const
 {
     for (const auto& pair : m_entries)

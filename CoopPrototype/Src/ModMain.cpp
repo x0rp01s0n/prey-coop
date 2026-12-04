@@ -59805,6 +59805,11 @@ void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retain
         ResetAreaObjectEventState("host save identity changed", m_arkLevelTransitionLoadActive);
     }
 
+    // A native checkpoint keeps the live world. Carry its committed object
+    // state forward without loosening the save checks on received journals.
+    if (retainPrevious && !saveKey.empty() && saveKey != "unknown_save")
+        m_areaObjectJournal.AdvanceLiveSave(m_localWorldEpoch, CurrentHostSaveKeyHash(), HashStoryString(saveKey));
+
     if (retainPrevious && m_networkMode == CoopNetworkMode::Client &&
         m_localInventoryDirty && m_localInventoryDirtySaveKey == m_currentHostSaveStateKey &&
         m_localInventoryDirtyHostAccountToken == GetSessionHostAccountToken())
