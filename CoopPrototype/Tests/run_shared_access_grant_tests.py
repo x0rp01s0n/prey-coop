@@ -17,7 +17,9 @@ def main():
         return source[first:source.index(end, first)]
 
     cargo_ids = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId")
+    voice_ids = section("static constexpr uint64_t kDeepStorageVoiceUnlockEventId", "\n\n")
     access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
+    voice_callback = section("void ModMain::OnLocalStoryRemoteEventTriggered(", "bool ModMain::OnLocalMainLiftOutageRemoteEvent(")
     coalescing = section("bool IsSupersedableStoryPacket(", "ReliableSemanticKey BuildReliableSemanticKey(")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
@@ -42,6 +44,8 @@ def main():
 #include <cassert>
 #include <cctype>
 #include <cstring>
+#include <limits>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -55,6 +59,8 @@ using string = std::string;
 using TFlowNodeId = uint16_t;
 using TFlowPortId = uint8_t;
 enum class CoopNetworkMode { Off, Host, Client };
+""" + voice_ids + r"""
+bool FindStoryRemoteEventById(uint64_t id) { return id == kDeepStorageVoiceUnlockEventId; }
 enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED };
 constexpr uint64_t kCoralResearchTopic = 3149325216948275658ull;
 constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
@@ -215,6 +221,7 @@ struct ModMain
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;
+    std::map<uint64_t, uint32_t> m_storyRemoteEventCounts;
     std::set<uint64_t> m_appliedStoryEventIds;
     struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea; };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
@@ -267,6 +274,7 @@ struct ModMain
     }
     bool QueueLocalStoryEventForHook(uint16_t, uint64_t, int32_t, uint16_t, const char*,
         const char* = nullptr, uint64_t = 0, uint64_t = 0, uint16_t = 0, int32_t = 0);
+    void OnLocalStoryRemoteEventTriggered(uint64_t, const char*);
     bool SendReliablePayloadTo(uint16_t, const void*, uint16_t, uint32_t, uint16_t, const char*);
     void HandleStoryEvent(const StoryEventPacket&);
     void DispatchStoryEvent(PacketType, const uint8_t*, uint16_t);
@@ -275,7 +283,7 @@ struct ModMain
     void FlushPendingStoryEvents();
     void EndCoopLoadGuardCoralCleanup(bool loadFailed);
 };
-""" + cargo_ids + access + coral_topic_filter + send + coral + broadcast + coral_receive + r"""
+""" + cargo_ids + access + coral_topic_filter + send + voice_callback + coral + broadcast + coral_receive + r"""
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
         nativeTurretsReady = packet.count != 0;
     if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
@@ -838,6 +846,81 @@ int main()
         assert(receiver.m_lastStoryEvent == "drop_journal_update_during_save_load");
         assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 3);
     }
+    // Let the player at the voice lock finish natively while the other is still in Exterior.
+    constexpr uint64_t arboretum = HashNormalizedLevelName(kDeepStorageEntranceLevel);
+    for (const auto actorMode : {CoopNetworkMode::Host, CoopNetworkMode::Client})
+    {
+        ModMain actor;
+        actor.m_networkMode = actorMode;
+        actor.m_localLevelId = arboretum;
+        actor.m_localLevelName = kDeepStorageEntranceLevel;
+        actor.OnLocalStoryRemoteEventTriggered(kDeepStorageVoiceUnlockEventId, "native voice accepted");
+        assert(actor.sent.size() == 1);
+        const auto accepted = actor.sent.back();
+        assert(accepted.eventKind == kStoryEventRemoteEvent && accepted.levelId == arboretum);
+        assert(IsTravelSafeStoryPayload(wireKind, &accepted, sizeof(accepted)));
+        // Only the authored event and its owning level get this route.
+        auto wrongId = accepted;
+        ++wrongId.targetId;
+        assert(!IsTravelSafeStoryPayload(wireKind, &wrongId, sizeof(wrongId)));
+        auto wrongLevel = accepted;
+        wrongLevel.levelId = exterior;
+        assert(!IsTravelSafeStoryPayload(wireKind, &wrongLevel, sizeof(wrongLevel)));
+        actor.m_localLevelId = exterior;
+        actor.m_localLevelName = "exterior";
+        actor.sameAreaReady = true;
+        actor.OnLocalStoryRemoteEventTriggered(kDeepStorageVoiceUnlockEventId, "wrong area");
+        assert(actor.sent.size() == 1);
+
+        ModMain receiver;
+        receiver.m_networkMode = actorMode == CoopNetworkMode::Host ? CoopNetworkMode::Client : CoopNetworkMode::Host;
+        receiver.m_localLevelId = exterior;
+        ReliableEnvelopePacket envelope = {};
+        envelope.payloadType = wireKind;
+        envelope.payloadSize = sizeof(accepted);
+        std::memcpy(envelope.payload, &accepted, sizeof(accepted));
+        assert(!receiver.RetireDuringLoad(envelope));
+        receiver.DispatchStoryEvent(PacketType::StoryEvent, envelope.payload, envelope.payloadSize);
+        receiver.HandleStoryEvent(accepted);
+        assert(receiver.m_pendingStoryEvents.size() == 1 && receiver.nativeApply.empty());
+
+        // A pending voice acceptance must not retain unrelated journal writes in Arboretum.
+        auto unrelated = accepted;
+        ++unrelated.eventId;
+        unrelated.eventKind = kStoryEventObjectiveDescription;
+        unrelated.targetId = 123;
+        receiver.HandleStoryEvent(unrelated);
+        assert(receiver.m_pendingStoryEvents.size() == 1 && receiver.nativeApply.empty());
+
+        ModMain rewound = receiver;
+        ++rewound.m_localWorldEpoch;
+        rewound.m_localLevelId = arboretum;
+        rewound.FlushPendingStoryEvents();
+        rewound.HandleStoryEvent(accepted);
+        assert(rewound.m_pendingStoryEvents.empty() && rewound.nativeApply.empty());
+        auto duringRestore = accepted;
+        duringRestore.worldEpoch = rewound.m_localWorldEpoch;
+        rewound.m_saveLoadGuardActive = true;
+        rewound.HandleStoryEvent(duringRestore);
+        assert(rewound.m_pendingStoryEvents.empty() && rewound.nativeApply.empty());
+
+        ++receiver.save; // Same timeline: a quicksave need not have the same key.
+        receiver.FlushPendingStoryEvents();
+        assert(receiver.m_pendingStoryEvents.size() == 1 && receiver.nativeApply.empty());
+        receiver.m_localLevelId = arboretum;
+        receiver.m_localLevelName = kDeepStorageEntranceLevel;
+        receiver.m_arkLevelTransitionLoadActive = true;
+        receiver.FlushPendingStoryEvents();
+        assert(receiver.m_pendingStoryEvents.size() == 1 && receiver.nativeApply.empty());
+        receiver.m_arkLevelTransitionLoadActive = false;
+        receiver.FlushPendingStoryEvents();
+        receiver.HandleStoryEvent(accepted);
+        assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 1);
+        assert(receiver.nativeApply.front().eventId == accepted.eventId);
+        receiver.m_applyingRemoteStoryEvent = true;
+        receiver.OnLocalStoryRemoteEventTriggered(kDeepStorageVoiceUnlockEventId, "remote replay callback");
+        assert(receiver.sent.empty());
+    }
     StoryEventPacket description = {};
     description.eventKind = kStoryEventObjectiveDescription;
     assert(!IsSupersedableStoryPacket(description));
@@ -852,7 +935,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans and rewind passed")
+    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans, Deep Storage voice lock and rewind passed")
 
 
 if __name__ == "__main__":

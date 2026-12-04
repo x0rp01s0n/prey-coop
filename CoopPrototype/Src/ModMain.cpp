@@ -425,6 +425,8 @@ constexpr int64_t kCargoBayShippingFinalTurretsDescription = 4349723564915766589
 constexpr int64_t kCargoBayEarlyExitDescription = 4349723564915766724LL;
 constexpr uint64_t kCargoBayTurretsReadyToken = 1965443384;
 constexpr int kGatheringEchoesPercentToken = 1023170492;
+static constexpr uint64_t kDeepStorageVoiceUnlockEventId = 14667999412559947061ULL;
+static constexpr char kDeepStorageEntranceLevel[] = "campaign/executive/arboretum";
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -3515,9 +3517,16 @@ bool IsCargoBayJournalPrerequisite(uint16_t kind, uint64_t targetId, uint64_t le
         levelId == HashNormalizedLevelName(kCargoBayLevel);
 }
 
+bool IsDeepStorageVoiceUnlock(uint16_t kind, uint64_t targetId, uint64_t levelId)
+{
+    return kind == CoopProtocol::kStoryEventRemoteEvent && targetId == kDeepStorageVoiceUnlockEventId &&
+        levelId == HashNormalizedLevelName(kDeepStorageEntranceLevel);
+}
+
 bool IsAreaStoryUpdate(uint16_t kind, uint64_t targetId, uint64_t levelId)
 {
-    return IsStoryJournalUpdate(kind) || IsCargoBayJournalPrerequisite(kind, targetId, levelId);
+    return IsStoryJournalUpdate(kind) || IsCargoBayJournalPrerequisite(kind, targetId, levelId) ||
+        IsDeepStorageVoiceUnlock(kind, targetId, levelId);
 }
 
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
@@ -23436,9 +23445,6 @@ struct StoryRemoteEventWhitelistEntry
     uint64_t id = 0;
     const char* name = "";
 };
-
-static constexpr uint64_t kDeepStorageVoiceUnlockEventId = 14667999412559947061ULL;
-static constexpr char kDeepStorageEntranceLevel[] = "campaign/executive/arboretum";
 
 static bool IsDeepStorageVoiceBoxActivation(uint16_t eventKind, uint64_t guid)
 {
@@ -61571,8 +61577,7 @@ void ModMain::OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason)
     if (m_applyingRemoteStoryEvent)
         return;
 
-    if (id == kDeepStorageVoiceUnlockEventId &&
-        (!IsSessionGameplayReady() || !IsKnownSameLevel(m_localLevelName, kDeepStorageEntranceLevel)))
+    if (id == kDeepStorageVoiceUnlockEventId && !IsKnownSameLevel(m_localLevelName, kDeepStorageEntranceLevel))
     {
         return;
     }
@@ -69164,13 +69169,14 @@ void ModMain::HandleStoryEvent(
         return pending.packet.levelId == packet.levelId && pending.packet.worldEpoch == packet.worldEpoch;
     };
     const bool cargoArrivalSeed = IsCargoArrivalCatchup(packet);
-    // Once an area has catch-up work, keep its subsequent native journal writes in order.
-    const bool keepUntilArea = journalUpdate && (cargoArrivalSeed ||
-        IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId) ||
-        std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
-        {
-            return pending.keepUntilArea && sameAreaAndWorld(pending);
-        }));
+    // Keep Cargo's subsequent native journal writes in order once its catch-up starts.
+    const bool keepUntilArea = IsDeepStorageVoiceUnlock(packet.eventKind, packet.targetId, packet.levelId) ||
+        (journalUpdate && packet.levelId == HashNormalizedLevelName(kCargoBayLevel) && (cargoArrivalSeed ||
+            IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId) ||
+            std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
+            {
+                return pending.keepUntilArea && sameAreaAndWorld(pending);
+            })));
     if (journalUpdate && !loading && otherArea && !keepUntilArea)
     {
         // Ignore locally without preventing the host from relaying to a
