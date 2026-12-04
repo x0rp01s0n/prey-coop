@@ -89960,6 +89960,23 @@ void ModMain::TickClientAreaAuthority(float frameTime)
             m_lastAreaAuthorityEvent = "client local area authority inactive";
             LogCoop(m_lastAreaAuthorityEvent);
         }
+        else if (m_networkMode == CoopNetworkMode::Client &&
+            IsSessionGameplayReady() &&
+            IsKnownSameLevel(m_clientLocalAreaEnteredByTransitionLevel, m_localLevelName) &&
+            m_lastRequestedServerAreaStateLevel != m_localLevelName)
+        {
+            // Native travel into the Host's live area doesn't acquire a lease,
+            // but still needs the mutations made while this Client was away.
+            const bool hostSharesArea = std::any_of(m_remotePeers.begin(), m_remotePeers.end(), [&](const auto& entry)
+            {
+                const RemotePeerSession& peer = entry.second;
+                const auto readyHost = CoopProtocol::kSessionFlagHostAuthority | CoopProtocol::kSessionFlagWorldReady;
+                return (peer.sessionFlags & readyHost) == readyHost &&
+                    peer.worldEpoch == m_localWorldEpoch && IsKnownSameLevel(peer.levelName, m_localLevelName);
+            });
+            if (hostSharesArea && RequestRemoteAreaJournal("client arrived in host's live area", m_localLevelName))
+                m_lastRequestedServerAreaStateLevel = m_localLevelName;
+        }
         return;
     }
 
