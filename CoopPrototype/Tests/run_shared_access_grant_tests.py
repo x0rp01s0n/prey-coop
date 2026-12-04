@@ -24,6 +24,9 @@ def main():
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
     envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsTravelSafeStoryPayload", "    {\n")
     relay = section("    const bool travelSafeStory = IsTravelSafeStoryPayload(packet.payloadType", "\n}\n")
+    coral = section("void ModMain::SerializeCoralQuestScans(", "void ModMain::ApplyPendingCoralQuestScans(")
+    coral += section("void ModMain::ApplyPendingCoralQuestScans(", "\n}\n") + "\n}\n"
+    coral_receive = section("bool ModMain::ApplyStoryEventMutation(", "    ArkPlayer* player =")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
@@ -31,6 +34,7 @@ def main():
     fixture = r"""
 #include "CoopProtocol.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <set>
@@ -43,6 +47,43 @@ def main():
 using CoopProtocol::PacketType;
 using CoopProtocol::StoryEventPacket;
 enum class CoopNetworkMode { Off, Host, Client };
+enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED };
+constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
+constexpr int eST_SaveGame = 1;
+enum class SerializationMode { Read, Write };
+struct TSerialize
+{
+    int target;
+    SerializationMode mode;
+    int& data;
+    int GetSerializationTarget() const { return target; }
+    void ValueWithDefault(const char*, int& value, int)
+    {
+        if (mode == SerializationMode::Read)
+            value = data;
+        else
+            data = value;
+    }
+};
+struct ArkObjectiveComponent
+{
+    EArkObjectiveTaskState state = EArkObjectiveTaskState::ACTIVE;
+    EArkObjectiveTaskState GetTaskState(uint64_t id) const
+    {
+        assert(id == kCoralExteriorTask);
+        return state;
+    }
+};
+bool graphReady = true;
+int nativeCoralPulses = 0;
+bool ActivateCoralQuestOutput()
+{
+    if (!graphReady)
+        return false;
+    ++nativeCoralPulses;
+    return true;
+}
+bool IsKnownSameLevel(const std::string&, const std::string&);
 constexpr int kInvalidNetworkSocket = -1;
 bool gameReady = true;
 bool IsGameReady() { return gameReady; }
@@ -70,6 +111,7 @@ struct ModMain
     bool m_saveLoadGuardActive = false;
     bool m_pendingPostLoadResync = false;
     bool m_arkLevelTransitionLoadActive = false;
+    bool m_loadControlNetworkPumpActive = false;
     bool sameAreaReady = false;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
@@ -86,6 +128,9 @@ struct ModMain
     uint32_t m_enemyAuthorityCandidateRouteSends = 0;
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
+    ArkObjectiveComponent objective;
+    int m_coralQuestScans = 0;
+    int m_pendingCoralQuestScans = 0;
     std::set<uint64_t> m_appliedStoryEventIds;
     struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea; };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
@@ -98,6 +143,13 @@ struct ModMain
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
 
     bool IsReplayingRemoteDialogue() const { return false; }
+    ArkObjectiveComponent* GetStoryObjectiveComponent() { return &objective; }
+    bool IsLocalStoryObjectiveComponent(ArkObjectiveComponent* component) { return component == &objective; }
+    void SerializeCoralQuestScans(ArkObjectiveComponent*, TSerialize);
+    void ResetCoralQuestScans(ArkObjectiveComponent*);
+    bool RecordCoralQuestScan(uint64_t, bool);
+    void ApplyPendingCoralQuestScans();
+    bool ApplyStoryEventMutation(const StoryEventPacket&, std::string&);
     bool IsClientAreaAuthorityActive() const { return false; }
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
@@ -138,7 +190,7 @@ struct ModMain
     void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
     void FlushPendingStoryEvents();
 };
-""" + cargo_ids + access + send + broadcast + receive + r"""
+""" + cargo_ids + access + send + coral + broadcast + coral_receive + r"""
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
         nativeTurretsReady = packet.count != 0;
     if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
@@ -148,7 +200,12 @@ struct ModMain
             ? kCargoBayShippingFinalTurretsDescription : kCargoBayEarlyExitDescription);
     }
     nativeApply.push_back(packet);
-    m_appliedStoryEventIds.insert(packet.eventId);
+    return true;
+}
+""" + receive + r"""
+    std::string detail;
+    if (ApplyStoryEventMutation(packet, detail))
+        m_appliedStoryEventIds.insert(packet.eventId);
 }
 
 void ModMain::DispatchStoryEvent(PacketType type, const uint8_t* payload, uint16_t payloadSize)
@@ -291,6 +348,60 @@ int main()
     unrelatedEnvelope.payloadSize = sizeof(unrelated);
     std::memcpy(unrelatedEnvelope.payload, &unrelated, sizeof(unrelated));
     assert(mod.RetireDuringLoad(unrelatedEnvelope));
+
+    ModMain scanner;
+    ModMain observer;
+    const uint64_t a = kCoralExteriorMarkers[0];
+    const uint64_t b = kCoralExteriorMarkers[1];
+    assert(scanner.RecordCoralQuestScan(a, false));
+    assert(!scanner.RecordCoralQuestScan(a, false));
+    assert(scanner.sent.size() == 1);
+    assert(IsTravelSafeStoryPayload(wireKind, &scanner.sent.back(), sizeof(StoryEventPacket)));
+    auto invalidCoral = scanner.sent.back();
+    invalidCoral.targetId = 123;
+    assert(!IsTravelSafeStoryPayload(wireKind, &invalidCoral, sizeof(invalidCoral)));
+    invalidCoral.targetId = a;
+    invalidCoral.count = 2;
+    assert(!IsTravelSafeStoryPayload(wireKind, &invalidCoral, sizeof(invalidCoral)));
+    observer.m_localLevelName = "campaign/station/lobby";
+    observer.m_saveLoadGuardActive = true;
+    observer.HandleStoryEvent(scanner.sent.back());
+    assert(observer.m_pendingCoralQuestScans == 0 && observer.m_pendingStoryEvents.empty());
+    observer.m_arkLevelTransitionLoadActive = true;
+    observer.HandleStoryEvent(scanner.sent.back());
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && observer.m_pendingStoryEvents.empty() && nativeCoralPulses == 0);
+    observer.m_saveLoadGuardActive = false;
+    observer.m_arkLevelTransitionLoadActive = false;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && nativeCoralPulses == 0);
+    observer.m_localLevelName = "campaign/station/exterior";
+    graphReady = false;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && observer.m_coralQuestScans == 0);
+    graphReady = true;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 0 && nativeCoralPulses == 1);
+    assert(!observer.RecordCoralQuestScan(a, false));
+    assert(observer.RecordCoralQuestScan(b, false));
+    assert(observer.sent.size() == 1);
+    observer.sent.back().eventId = 2;
+    int olderSave = 0;
+    scanner.SerializeCoralQuestScans(&scanner.objective, {eST_SaveGame, SerializationMode::Write, olderSave});
+    assert(olderSave == 1);
+    scanner.m_localLevelName = observer.m_localLevelName;
+    scanner.HandleStoryEvent(observer.sent.back());
+    scanner.ApplyPendingCoralQuestScans();
+    assert(scanner.m_coralQuestScans == 3 && observer.m_coralQuestScans == 3 && nativeCoralPulses == 2);
+
+    scanner.ResetCoralQuestScans(&scanner.objective);
+    scanner.SerializeCoralQuestScans(&scanner.objective, {eST_SaveGame, SerializationMode::Read, olderSave});
+    ++scanner.m_localWorldEpoch;
+    scanner.HandleStoryEvent(observer.sent.back());
+    scanner.ApplyPendingCoralQuestScans();
+    assert(scanner.m_coralQuestScans == 1 && nativeCoralPulses == 2);
+    assert(!scanner.RecordCoralQuestScan(a, false));
+    assert(scanner.RecordCoralQuestScan(b, false));
 
     // Both roles can author and receive journal progress during native Continue.
     // A parked player in another area must not get those native setters.
@@ -549,7 +660,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, late Cargo journal and rewind passed")
+    print("Story routing: shared access, native travel, late Cargo journal, unique Coral scans and rewind passed")
 
 
 if __name__ == "__main__":
