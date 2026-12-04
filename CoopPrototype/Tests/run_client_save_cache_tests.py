@@ -8,7 +8,8 @@ import subprocess
 import tempfile
 
 
-source = (Path(__file__).resolve().parents[1] / "Src" / "ModMain.cpp").read_text()
+src = Path(__file__).resolve().parents[1] / "Src"
+source = (src / "ModMain.cpp").read_text()
 
 
 def region(start, end):
@@ -22,6 +23,7 @@ def function(signature):
 
 
 fixture = r"""
+#include "CoopAreaObjectJournal.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -32,6 +34,7 @@ fixture = r"""
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -53,6 +56,8 @@ struct ModMain
     uint64_t host = 0;
     std::string m_currentHostSaveStateKey;
     uint64_t m_currentHostTimelineId = 0;
+    uint32_t m_localWorldEpoch = 5;
+    CoopAreaObjectJournal m_areaObjectJournal;
     std::string m_activeClientCoopSaveSlotDirectory, m_activeClientCoopLevelStateDirectory;
     uint32_t m_activeClientCoopSaveTransferId = 0;
     bool m_clientCoopArkTempBridgeActive = false, m_clientCoopArkTempBridgeNeedsCleanup = false;
@@ -66,10 +71,12 @@ struct ModMain
     void CleanupClientCoopLevelStateBridge(const char*) { assert(false); }
     void ResetAreaJournalTransferState(const char*) {}
     void ResetStoryEventState(const char*) {}
-    void ResetAreaObjectEventState(const char*, bool) {}
+    void ResetAreaObjectEventState(const char*, bool) { m_areaObjectJournal.Reset(); }
     void ReconcileLocalInventoryDirtyForSaveKey(const std::string&) {}
     void ActivateClientCoopSaveSlot(const std::string&, uint32_t, const char*);
     bool SeedClientCoopLevelStateFromSaveSlot(const char*);
+    uint64_t HashStoryString(const std::string&) const;
+    uint64_t CurrentHostSaveKeyHash() const;
     void SetCurrentHostSaveStateKey(const std::string&, bool);
 };
 """
@@ -94,6 +101,8 @@ for signature in (
     "bool ExtractCoopSavePackageToSlot(",
     "void ModMain::ActivateClientCoopSaveSlot(",
     "bool ModMain::SeedClientCoopLevelStateFromSaveSlot(",
+    "uint64_t ModMain::HashStoryString(",
+    "uint64_t ModMain::CurrentHostSaveKeyHash(",
     "void ModMain::SetCurrentHostSaveStateKey(",
 ):
     fixture += function(signature)
@@ -173,7 +182,18 @@ int main(int argc, char** argv)
     assert(!fs::exists(original / "save.CSF"));
     Put(original / "labs.level", "live client area state");
 
+    CoopProtocol::AreaObjectEventPacket door = {};
+    door.eventKind = CoopProtocol::kAreaObjectEventDoorOpen;
+    door.eventId = 1;
+    door.targetGuid = 2;
+    door.levelId = 3;
+    door.worldEpoch = mod.m_localWorldEpoch;
+    door.hostSaveKeyHash = mod.CurrentHostSaveKeyHash();
+    assert(mod.m_areaObjectJournal.Record("labs", door));
     mod.SetCurrentHostSaveStateKey("new", true);
+    std::ostringstream liveArea;
+    assert(mod.m_areaObjectJournal.ExportLevelJsonl("labs", liveArea));
+    assert(liveArea.str().find("\"hostSaveKeyHash\":" + std::to_string(mod.CurrentHostSaveKeyHash()) + ",") != std::string::npos);
     const auto checkpoint = active();
     assert(original != checkpoint && !fs::exists(original));
     assert(Get(checkpoint / "labs.level") == "live client area state");
@@ -182,6 +202,7 @@ int main(int argc, char** argv)
 
     mod.m_currentHostTimelineId = 13;
     mod.SetCurrentHostSaveStateKey("old", false);
+    assert(mod.m_areaObjectJournal.GetEntryCount() == 0);
     save = Import(false);
     mod.ActivateClientCoopSaveSlot(save, 7, "rewind with incomplete package");
     const auto rollback = active();
@@ -204,7 +225,7 @@ with tempfile.TemporaryDirectory(prefix="prey-client-save-cache-") as directory:
     binary = test.with_suffix("")
     subprocess.run([
         *shlex.split(os.environ.get("CXX", "c++")), "-std=c++17", "-Wall", "-Wextra", "-Werror",
-        str(test), "-o", str(binary),
+        "-I", str(src), str(test), str(src / "CoopAreaObjectJournal.cpp"), "-o", str(binary),
     ], check=True)
     subprocess.run([str(binary), directory], check=True)
 print("Client save cache: native transfer reuse, incomplete packages, checkpoint, rejoin, rollback and host isolation")

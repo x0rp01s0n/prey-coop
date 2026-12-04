@@ -12,6 +12,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include "../Src/CoopProtocol.h"
 #include "../Src/CoopReliableReorderBuffer.h"
 #include "../Src/CoopSerialSequence.h"
 
@@ -67,11 +68,6 @@ std::string ToLowerAscii(std::string value)
     for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return value;
 }
-namespace CoopProtocol
-{
-enum class PlayerStateTransferCommand { Start, HostSaveIdentity, StoredAck };
-}
-
 struct TimelinePacket
 {
     uint64_t timelineId = 11;
@@ -125,6 +121,10 @@ struct ModMain
     bool m_pendingPostLoadResync = false;
     bool gameReady = true;
     std::string m_networkStatus;
+    uint32_t m_localWorldEpoch = 2;
+    struct Upload { uint32_t transferId; uint32_t worldEpoch; uint64_t timelineId; };
+    std::unordered_map<uint64_t, Upload> m_hostPlayerStateUploadReceives;
+    unsigned acceptedUploadCommits = 0;
 
     void OnCryActionSaveGameReturned(const char*, bool, bool, int, bool, const char*, bool);
     void OnCryActionLoadGameRequested(const char*, bool, bool);
@@ -147,6 +147,7 @@ struct ModMain
     void ResetHostInventoryContextForTest(bool);
     bool AcceptTimelinePacket(const TimelinePacket&, CoopProtocol::PlayerStateTransferCommand,
         const std::string&, bool);
+    bool AcceptHostUploadStage(const CoopProtocol::PlayerStateTransferPacket&, const std::string&);
     void CancelClientPlayerStateForTimelineChange(const char*)
     { actions.push_back("cancel"); m_clientHostTimelineRestorePending = true; }
     bool ShouldSuppressPlayerSidecarInventoryFeedback() const { return suppressFeedback; }
@@ -1100,6 +1101,67 @@ int main()
         bootstrap.m_currentHostTimelineId == 12 && bootstrap.m_clientHostTimelineRestorePending &&
         bootstrap.actions == std::vector<std::string>({"cancel"}),
         "new Host identity fences the abandoned lineage before accepting the replacement");
+
+    ModMain uploadHost;
+    uploadHost.m_networkMode = CoopNetworkMode::Host;
+    uploadHost.m_hostInventorySession = ModMain::HostInventorySession::Continuing;
+    uploadHost.m_hostPlayerStateStore = std::make_unique<CoopPlayerStateStore::Store>(
+        "host_store", nullptr);
+    CoopProtocol::PlayerStateTransferPacket upload;
+    upload.accountToken = 7;
+    upload.transferId = 3;
+    upload.timelineId = uploadHost.m_currentHostTimelineId;
+    upload.worldEpoch = uploadHost.m_localWorldEpoch;
+    const auto uploadStage = [&](Command command, const std::string& saveKey = "save_A")
+    {
+        upload.command = static_cast<uint32_t>(command);
+        return uploadHost.AcceptHostUploadStage(upload, saveKey);
+    };
+
+    uploadHost.m_saveLoadGuardActive = true;
+    uploadHost.m_arkLevelTransitionLoadActive = true;
+    Check(uploadStage(Command::Start) && uploadStage(Command::Chunk) && uploadStage(Command::Complete) &&
+        uploadHost.acceptedUploadCommits == 1,
+        "accept all stages of a same-scope recovery upload during a native area load");
+
+    ++upload.transferId;
+    uploadHost.m_saveLoadGuardActive = false;
+    uploadHost.m_arkLevelTransitionLoadActive = false;
+    Check(uploadStage(Command::Start), "receive upload Start before native travel");
+    uploadHost.m_saveLoadGuardActive = true;
+    uploadHost.m_arkLevelTransitionLoadActive = true;
+    Check(uploadStage(Command::Chunk), "retain the in-flight upload across the area load start");
+    uploadHost.m_saveLoadGuardActive = false;
+    uploadHost.m_arkLevelTransitionLoadActive = false;
+    Check(uploadStage(Command::Complete) && uploadHost.acceptedUploadCommits == 2,
+        "commit the same upload after native travel without a new Start");
+
+    ++upload.transferId;
+    uploadHost.m_saveLoadGuardActive = true;
+    uploadHost.m_arkLevelTransitionLoadActive = true;
+    Check(uploadStage(Command::Start), "start a same-timeline upload during area travel");
+    ++uploadHost.m_currentHostTimelineId;
+    Check(!uploadStage(Command::Chunk), "a changed timeline rejects an in-flight upload during area travel");
+    uploadHost.m_saveLoadGuardActive = false;
+    uploadHost.m_arkLevelTransitionLoadActive = false;
+    Check(!uploadStage(Command::Start) && uploadHost.acceptedUploadCommits == 2,
+        "an upload from the abandoned timeline still cannot restart after native travel");
+    uploadHost.m_saveLoadGuardActive = true;
+    uploadHost.m_arkLevelTransitionLoadActive = true;
+    upload.timelineId = uploadHost.m_currentHostTimelineId;
+    --upload.worldEpoch;
+    Check(!uploadStage(Command::Start), "a stale world epoch is still rejected during area travel");
+    upload.worldEpoch = uploadHost.m_localWorldEpoch;
+    Check(uploadStage(Command::Start) && uploadStage(Command::Chunk) &&
+        !uploadStage(Command::Complete, "save_old") && uploadHost.acceptedUploadCommits == 2,
+        "area travel does not let a stale save key commit");
+
+    uploadHost.m_hostInventorySession = ModMain::HostInventorySession::LoadingCheckpoint;
+    Check(!uploadStage(Command::Start), "the travel flag alone cannot bypass a checkpoint load");
+    uploadHost.m_hostInventorySession = ModMain::HostInventorySession::Continuing;
+    uploadHost.m_arkLevelTransitionLoadActive = false;
+    Check(!uploadStage(Command::Start) && uploadHost.acceptedUploadCommits == 2,
+        "a guarded load without native travel still rejects even an otherwise matching upload");
 
     TransportHarness transport;
     TransportHarness::Peer peer;
