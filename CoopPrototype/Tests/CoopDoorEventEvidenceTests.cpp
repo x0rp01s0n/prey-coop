@@ -63,6 +63,32 @@ int main(int argc, char** argv)
     assert(replay.ReplayLevelJsonl(path, "hardware", check, stats));
     assert(stats.applied == 1 && stats.rejected == 0);
 
+    auto newer = open;
+    ++newer.eventId;
+    ++newer.postVersion;
+    newer.value = 0;
+    replay.Reset();
+    assert(replay.Record("hardware", newer));
+    assert(replay.ReplayLevelJsonl(path, "hardware", [](const auto&, auto&) { return false; }, stats));
+    assert(stats.duplicates == 1 && stats.applied == 0 && stats.rejected == 0);
+
+    // A different object, author, save, or world does not share the revision order.
+    for (auto outsideScope : { &AreaObjectEventPacket::targetGuid, &AreaObjectEventPacket::sourcePeerHash,
+        &AreaObjectEventPacket::hostSaveKeyHash })
+    {
+        auto unrelated = newer;
+        ++(unrelated.*outsideScope);
+        replay.Reset();
+        assert(replay.Record("hardware", unrelated));
+        assert(replay.ReplayLevelJsonl(path, "hardware", check, stats));
+        assert(stats.applied == 1 && stats.duplicates == 0);
+    }
+    ++newer.worldEpoch;
+    replay.Reset();
+    assert(replay.Record("hardware", newer));
+    assert(replay.ReplayLevelJsonl(path, "hardware", check, stats));
+    assert(stats.applied == 1 && stats.duplicates == 0);
+
     // Even an input journal containing the live bit must not replay that proof.
     auto stale = stored.str();
     const auto flagsKey = std::string("\"flags\":") + std::to_string(durableFlags);

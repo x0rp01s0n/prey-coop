@@ -281,6 +281,21 @@ bool CoopAreaObjectJournal::ReplayLevelJsonl(
         packet.postVersion = static_cast<uint32_t>(postVersion);
         packet.areaRevision = static_cast<uint32_t>(areaRevision);
 
+        // A live update can arrive while a snapshot waits to be applied.
+        const auto latest = m_entries.find(BuildKey(packet.levelId, packet.targetGuid, packet.eventKind, packet.count));
+        if (latest != m_entries.end())
+        {
+            const auto& live = latest->second.packet;
+            if (packet.sourcePeerHash != 0 && live.sourcePeerHash == packet.sourcePeerHash &&
+                live.worldEpoch == packet.worldEpoch && live.hostSaveKeyHash == packet.hostSaveKeyHash &&
+                live.postVersion > packet.postVersion)
+            {
+                ++stats.duplicates;
+                stats.last = "superseded_by_live_update";
+                continue;
+            }
+        }
+
         std::string detail;
         if (!apply || !apply(packet, detail))
         {
