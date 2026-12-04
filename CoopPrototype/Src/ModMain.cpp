@@ -59521,6 +59521,10 @@ bool ModMain::BuildEnemyStatePacket(EnemyAuthorityState& state, CoopProtocol::Te
         if (!state.sentDeadState && state.deathCommitRepeatsRemaining == 0)
             state.deathCommitRepeatsRemaining = kMimicDeathCommitRepeatCount;
     }
+    else if (HasCommittedEnemyDeath(state.netId, state.stableEnemyId, state.archetypeId))
+    {
+        return false;
+    }
     else if (state.lastDamage > 0.0f)
     {
         packet.flags |= CoopProtocol::kTestMimicStateFlagHitCommit;
@@ -70091,7 +70095,7 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
 
         CoopProtocol::TestMimicStatePacket packet = {};
         std::memcpy(&packet, payload, sizeof(packet));
-        HandleTestMimicState(packet);
+        HandleTestMimicState(packet, true);
         return;
     }
     case CoopProtocol::PacketType::EnemyInteraction:
@@ -72375,7 +72379,7 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
 
             if (m_networkMode == CoopNetworkMode::Host)
                 m_activePacketSourceAccountToken = endpointPeer ? endpointPeer->accountToken : 0;
-            HandleTestMimicState(packet);
+            HandleTestMimicState(packet, false);
             if (m_networkMode == CoopNetworkMode::Host)
             {
                 StoreActiveRemotePeerContext();
@@ -73222,6 +73226,12 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
         return;
     }
 
+    if ((packet.flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
+        HasCommittedEnemyDeath(packet.enemyNetId, packet.stableEnemyId, packet.archetypeId))
+    {
+        return;
+    }
+
     if (packet.stableEnemyId == kLiveExamSpawnerGuid)
         RestoreLiveExamWeaverBinding();
 
@@ -73424,14 +73434,14 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
     }
 }
 
-void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet)
+void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet, bool reliable)
 {
     if (!IsGameReady())
         return;
 
     if (m_networkMode == CoopNetworkMode::Host)
     {
-        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet);
+        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet, reliable);
         return;
     }
 
@@ -73445,7 +73455,7 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
         authorityCandidate &&
         packet.authorityOwnerAccountToken != GetLocalAccountToken())
     {
-        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet);
+        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet, reliable);
         return;
     }
 
@@ -73473,6 +73483,8 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
 
     EnemyRosterRecord* rosterRecord = nullptr;
     if (!ValidateEnemyPoseRoster(packet, rosterRecord))
+        return;
+    if (SuppressLivingEnemyStateAfterDeath(packet))
         return;
 
     if (packet.authorityOwnerAccountToken == 0 ||
@@ -89593,6 +89605,7 @@ ModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(IEntity& entity
         m_enemyStableSpawnIdsByEntity[entityId] = stableEnemyId;
     }
 
+    const bool deathCommitted = HasCommittedEnemyDeath(netId, stableEnemyId, archetypeId);
     EnemyAuthorityState& state = m_enemyAuthorities[netId];
     state.entityId = entityId;
     state.netId = netId;
@@ -89635,6 +89648,8 @@ ModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(IEntity& entity
         state.ethericDoppelgangerGeneration = ethericGenerationIt->second;
     state.rosterAreaId = m_localLevelId;
     uint32_t rosterFlags = BuildEnemyRosterFlags(entity);
+    if (deathCommitted)
+        rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
     if (raisedSourceIt != m_enemyRaisedFromCorpseSourcesByEntity.end())
         rosterFlags |= CoopProtocol::kEnemyRosterFlagRaisedFromCorpse;
     if (ethericSourceIt != m_enemyEthericDoppelgangerSourcesByEntity.end())
