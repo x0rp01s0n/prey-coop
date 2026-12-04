@@ -87,7 +87,8 @@ struct ModMain
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
     std::set<uint64_t> m_appliedStoryEventIds;
-    std::vector<StoryEventPacket> m_pendingStoryEvents;
+    struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea; };
+    std::vector<PendingStoryEvent> m_pendingStoryEvents;
     std::vector<StoryEventPacket> sent;
     std::vector<StoryEventPacket> nativeApply;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
@@ -398,38 +399,58 @@ int main()
         for (const auto& packet : {sarah, bayDoor, doorOpen})
             assert(IsTravelSafeStoryPayload(wireKind, &packet, sizeof(packet)));
 
-        // A later peer's arrival resets must not displace the completed greeting.
-        publish(kStoryEventTaskActivated, kCargoBayFindSarahTask, 0);
-        publish(kStoryEventObjectiveDescription, kCargoBayShippingInitialDescription, 1);
+        // An area's catch-up must not admit journal updates from other areas.
+        actor.m_localLevelId = labs;
         publish(kStoryEventTaskCompleted, kCargoBayFindSarahTask + 1, 2);
-        publish(kStoryEventObjectiveDescription, kCargoBayShippingDoorOpenDescription + 1, 1);
+        actor.m_localLevelId = cargo;
         actor.sameAreaReady = true;
         const auto greeting = publish(kStoryEventDialogueLine, kCargoBayFindSarahTask, 1);
         assert(!IsTravelSafeStoryPayload(wireKind, &greeting, sizeof(greeting)));
         assert(receiver.m_pendingStoryEvents.size() == 3 && receiver.nativeApply.empty());
 
-        // Later outcomes invalidate only the obsolete greeting fields. They are not catch-up writes.
+        // The native keypad/defense phase replaces the obsolete arrival fields before the second player enters.
         ModMain advancedReceiver = receiver;
+        constexpr uint64_t eliminateTyphon = 4349723564945226064ull;
         const std::tuple<uint16_t, uint64_t, int> laterPhase[] = {
-            {kStoryEventObjectiveDescription, kCargoBayShippingFinalTurretsDescription, 1},
             {kStoryEventTaskCompleted, kCargoBayOpenBayBTask, 2},
+            {kStoryEventObjectiveDescription, kCargoBayShippingFinalTurretsDescription, 1},
+            {kStoryEventTaskActivated, eliminateTyphon, 0},
         };
+        const auto firstLater = actor.sent.size();
+        ++advancedReceiver.save; // Auto-save in another area is not a timeline rollback.
         for (const auto& [kind, id, count] : laterPhase)
         {
             assert(actor.QueueLocalStoryEventForHook(kind, id, count, 0, "later Cargo phase"));
             advancedReceiver.HandleStoryEvent(actor.sent.back());
         }
-        assert(advancedReceiver.m_pendingStoryEvents.size() == 1 && advancedReceiver.nativeApply.empty());
+        const auto phaseDuplicate = actor.sent.back();
+        advancedReceiver.HandleStoryEvent(phaseDuplicate);
+        assert(advancedReceiver.m_pendingStoryEvents.size() == 4 && advancedReceiver.nativeApply.empty());
+        advancedReceiver.m_localLevelId = labs;
+        advancedReceiver.FlushPendingStoryEvents();
+        assert(advancedReceiver.m_pendingStoryEvents.size() == 4 && advancedReceiver.nativeApply.empty());
+
+        ModMain rolledBackReceiver = advancedReceiver;
+        ++rolledBackReceiver.m_localWorldEpoch;
+        rolledBackReceiver.FlushPendingStoryEvents();
+        rolledBackReceiver.m_localLevelId = cargo;
+        rolledBackReceiver.HandleStoryEvent(phaseDuplicate);
+        assert(rolledBackReceiver.m_pendingStoryEvents.empty() && rolledBackReceiver.nativeApply.empty());
+
         advancedReceiver.m_localLevelId = cargo;
         advancedReceiver.FlushPendingStoryEvents();
-        assert(advancedReceiver.m_pendingStoryEvents.empty() && advancedReceiver.nativeApply.size() == 1);
+        assert(advancedReceiver.m_pendingStoryEvents.empty() && advancedReceiver.nativeApply.size() == 4);
         assert(advancedReceiver.nativeApply.front().eventId == sarah.eventId);
+        for (size_t i = 0; i < std::size(laterPhase); ++i)
+            assert(advancedReceiver.nativeApply[i + 1].eventId == actor.sent[firstLater + i].eventId);
 
         receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = true;
+        actor.m_localLevelId = labs;
         publish(kStoryEventObjectiveDescription, kCargoBayShippingDoorOpenDescription + 1, 1);
+        actor.m_localLevelId = cargo;
         receiver.FlushPendingStoryEvents();
         assert(receiver.m_pendingStoryEvents.size() == 4 && receiver.nativeApply.empty());
-        receiver.m_localLevelId = labs; // Cargo work survives an unrelated native visit.
+        receiver.m_localLevelId = HashNormalizedLevelName("other area");
         receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = false;
         receiver.FlushPendingStoryEvents();
         assert(receiver.m_pendingStoryEvents.size() == 3 && receiver.nativeApply.empty());

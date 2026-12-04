@@ -68566,20 +68566,20 @@ void ModMain::FlushPendingStoryEvents()
         m_pendingPostLoadResync)
         return;
 
-    const auto waitingForCargo = [this](const auto& packet)
+    const auto waitingForArea = [this](const auto& pending)
     {
-        return packet.levelId != m_localLevelId && packet.worldEpoch == m_localWorldEpoch &&
-            IsCargoArrivalCatchup(packet);
+        return pending.keepUntilArea && pending.packet.levelId != m_localLevelId &&
+            pending.packet.worldEpoch == m_localWorldEpoch;
     };
-    if (std::all_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), waitingForCargo) || !IsGameReady())
+    if (std::all_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), waitingForArea) || !IsGameReady())
         return;
 
-    for (const auto& packet : std::exchange(m_pendingStoryEvents, {}))
+    for (const auto& pending : std::exchange(m_pendingStoryEvents, {}))
     {
-        if (waitingForCargo(packet))
-            m_pendingStoryEvents.push_back(packet);
+        if (waitingForArea(pending))
+            m_pendingStoryEvents.push_back(pending);
         else
-            HandleStoryEvent(packet);
+            HandleStoryEvent(pending.packet);
     }
 }
 
@@ -68655,13 +68655,18 @@ void ModMain::HandleStoryEvent(
     }
 
     const bool otherArea = packet.levelId != m_localLevelId;
-    const bool cargoArrivalCatchup = otherArea && IsCargoArrivalCatchup(packet);
-    if (otherArea && journalUpdate && !cargoArrivalCatchup && !m_pendingStoryEvents.empty())
+    const auto sameAreaAndWorld = [&packet](const auto& pending)
     {
-        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
-            [&packet](const auto& pending) { return SupersedesCargoArrivalCatchup(packet, pending); }), m_pendingStoryEvents.end());
-    }
-    if (journalUpdate && !loading && otherArea && !cargoArrivalCatchup)
+        return pending.packet.levelId == packet.levelId && pending.packet.worldEpoch == packet.worldEpoch;
+    };
+    const bool cargoArrivalSeed = IsCargoArrivalCatchup(packet);
+    // Once an area has catch-up work, keep its subsequent native journal writes in order.
+    const bool keepUntilArea = journalUpdate && (cargoArrivalSeed ||
+        std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
+        {
+            return pending.keepUntilArea && sameAreaAndWorld(pending);
+        }));
+    if (journalUpdate && !loading && otherArea && !keepUntilArea)
     {
         // Ignore locally without preventing the host from relaying to a
         // third player in the area that authored the update.
@@ -68670,20 +68675,23 @@ void ModMain::HandleStoryEvent(
     }
 
     if ((travelSafeStory && loading) ||
-        (journalUpdate && !IsGameReady()) || cargoArrivalCatchup)
+        (journalUpdate && !IsGameReady()) || (otherArea && keepUntilArea))
     {
-        // A peer still outside Cargo needs the greeting's journal result, not the greeting itself.
-        if (cargoArrivalCatchup)
+        if (keepUntilArea)
         {
-            const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&packet](const auto& pending)
+            const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
             {
-                return pending.worldEpoch == packet.worldEpoch && pending.levelId == packet.levelId &&
-                    pending.eventKind == packet.eventKind && pending.targetId == packet.targetId;
+                return sameAreaAndWorld(pending) &&
+                    ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
+                     (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
             });
             if (prior != m_pendingStoryEvents.end())
                 return;
+            m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+                [&packet](const auto& pending) { return SupersedesCargoArrivalCatchup(packet, pending.packet); }),
+                m_pendingStoryEvents.end());
         }
-        m_pendingStoryEvents.push_back(packet);
+        m_pendingStoryEvents.push_back({packet, keepUntilArea});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
