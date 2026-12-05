@@ -385,11 +385,12 @@ int main()
     departing.m_pendingArkTransitionLocationId = kLifeSupportLocation;
     assert(!departing.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kCargoBayEliminateTyphonTask, 2, 0, "normal defense"));
     const auto firstDeparture = departing.sent.size();
+    // The authored exit changes the journal text before failing the task.
+    assert(departing.QueueLocalStoryEventForHook(kStoryEventObjectiveDescription, kCargoBayEarlyExitDescription, 1, 0, "Life Support departure"));
     assert(departing.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kCargoBayEliminateTyphonTask, failed, 0, "Life Support departure"));
     assert(departing.QueueLocalStoryEventForHook(kStoryEventObjectiveCompleted, kCargoBayShippingObjective, completed, 0, "Life Support departure"));
-    assert(departing.QueueLocalStoryEventForHook(kStoryEventObjectiveDescription, kCargoBayEarlyExitDescription, 1, 0, "Life Support departure"));
     const std::vector<StoryEventPacket> departureEvents(departing.sent.begin() + firstDeparture, departing.sent.end());
-    const auto& departure = departureEvents.front();
+    const auto& departure = departureEvents[1];
     for (const auto& packet : departureEvents)
     {
         assert(IsCargoBayEarlyExitStoryEvent(packet));
@@ -416,7 +417,8 @@ int main()
     for (const auto& event : departureEvents)
         staying.HandleStoryEvent(event);
     staying.HandleStoryEvent(departure);
-    assert(cargoGraph.activations.size() == 1 && staying.nativeApply.empty());
+    assert(cargoGraph.activations.size() == 1 && staying.nativeApply.size() == 1);
+    assert(staying.nativeApply.front().targetId == kCargoBayEarlyExitDescription);
     const auto& address = cargoGraph.activations.front();
     assert(address.nodeId == 24 && address.portId == 4 && !address.output);
     assert(!staying.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kCargoBayEliminateTyphonTask, failed, 0, "native replay echo"));
@@ -474,12 +476,27 @@ int main()
     entities.proxy.graph = nullptr;
     fallback.HandleStoryEvent(departure);
     assert(fallback.nativeApply.size() == 1 && cargoGraph.activations.size() == 1);
-    ModMain defenseWon;
-    defenseWon.m_localLevelName = kCargoBayLevel;
-    defenseWon.objectives.taskState = EArkObjectiveTaskState::COMPLETED;
     entities.proxy.graph = &cargoGraph;
-    defenseWon.HandleStoryEvent(departure);
-    assert(cargoGraph.activations.size() == 1);
+    for (const bool duringTravel : {false, true})
+    {
+        ModMain defenseWon;
+        defenseWon.m_localLevelName = duringTravel ? "exterior" : kCargoBayLevel;
+        defenseWon.m_localLevelId = duringTravel ? exterior : departure.levelId;
+        defenseWon.m_arkLevelTransitionLoadActive = duringTravel;
+        if (!duringTravel)
+            defenseWon.objectives.taskState = EArkObjectiveTaskState::COMPLETED;
+        for (const auto& event : departureEvents)
+            defenseWon.HandleStoryEvent(event);
+        if (duringTravel)
+        {
+            assert(defenseWon.nativeApply.empty() && defenseWon.m_pendingStoryEvents.size() == 3);
+            defenseWon.objectives.taskState = EArkObjectiveTaskState::COMPLETED;
+            defenseWon.m_arkLevelTransitionLoadActive = false;
+            defenseWon.FlushPendingStoryEvents();
+        }
+        assert(defenseWon.nativeApply.size() == 1 && defenseWon.nativeApply.front().targetId == kCargoBayShippingObjective);
+        assert(defenseWon.m_pendingStoryEvents.empty() && cargoGraph.activations.size() == 1);
+    }
 
     ModMain rewind;
     rewind.m_localLevelName = kCargoBayLevel;

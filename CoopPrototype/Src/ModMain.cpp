@@ -68836,19 +68836,27 @@ void ModMain::HandleStoryEvent(
 
     m_applyingRemoteStoryEvent = true;
     const bool inCargoBay = cargoBayEarlyExit && IsKnownSameLevel(m_localLevelName, kCargoBayLevel);
-    if (inCargoBay && packet.eventKind == CoopProtocol::kStoryEventTaskFailed && m_cargoBayExitReplayEpoch != packet.worldEpoch)
+    const bool cargoBayTaskFailure = cargoBayEarlyExit && packet.eventKind == CoopProtocol::kStoryEventTaskFailed;
+    bool cargoBayDefenseAlreadyWon = false;
+    if (cargoBayTaskFailure || (cargoBayEarlyExit && packet.eventKind == CoopProtocol::kStoryEventObjectiveDescription))
     {
         int taskState = -1;
         if (auto* component = GetStoryObjectiveComponent();
-            component && TryReadStoryTaskState(component, kCargoBayEliminateTyphonTask, taskState,
-                "Cargo Bay native exit task", nullptr) &&
-            taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE) && QueueNativeCargoBayEarlyExit())
-            m_cargoBayExitReplayEpoch = packet.worldEpoch;
+            component && TryReadStoryTaskState(component, kCargoBayEliminateTyphonTask, taskState, "Cargo Bay native exit task", nullptr))
+        {
+            // The description can arrive before the failure. Neither may undo a win in this world.
+            cargoBayDefenseAlreadyWon = taskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED);
+            if (inCargoBay && cargoBayTaskFailure && m_cargoBayExitReplayEpoch != packet.worldEpoch &&
+                taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE) && QueueNativeCargoBayEarlyExit())
+                m_cargoBayExitReplayEpoch = packet.worldEpoch;
+        }
     }
 
     const bool nativeCargoBayExit = inCargoBay && m_cargoBayExitReplayEpoch == packet.worldEpoch;
-    const bool applied = nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
-    if (nativeCargoBayExit)
+    const bool applied = cargoBayDefenseAlreadyWon || nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
+    if (cargoBayDefenseAlreadyWon)
+        detail = "already_completed_cargo_bay_defense";
+    else if (nativeCargoBayExit)
         detail = "native_cargo_bay_early_exit_queued";
     m_applyingRemoteStoryEvent = false;
 
