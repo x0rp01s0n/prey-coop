@@ -2057,6 +2057,7 @@ private:
     void HandleObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet);
     void SendObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet, uint32_t address = 0, uint16_t port = 0);
     void ApplyObjectiveTimer(uint64_t taskId);
+    bool IsTrackedTimedObjective(const ArkObjectiveComponent& component, uint16_t eventKind, uint64_t id) const;
     bool IsLocalStoryUtilityComponent(const ArkUtilityComponent* component) const;
     bool IsLocalStoryReadableComponent(const void* component, uint16_t eventKind) const;
     bool IsLocalStoryRosterComponent(const ArkRosterComponent* component) const;

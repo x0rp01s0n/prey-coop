@@ -3443,19 +3443,6 @@ int CoralScanBit(uint64_t markerGuid)
     return 0;
 }
 
-bool IsSharedTimedTask(uint16_t eventKind, uint16_t flags)
-{
-    return (flags & CoopProtocol::kStoryEventFlagSharedTimerTask) != 0 &&
-        eventKind >= CoopProtocol::kStoryEventTaskActivated && eventKind <= CoopProtocol::kStoryEventTaskDeactivated;
-}
-
-bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint16_t flags)
-{
-    return IsSharedAccessGrant(eventKind, targetId, count) ||
-        IsSharedTimedTask(eventKind, flags) ||
-        (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId));
-}
-
 bool IsStoryJournalUpdate(uint16_t kind)
 {
     switch (kind)
@@ -3473,6 +3460,18 @@ bool IsStoryJournalUpdate(uint16_t kind)
     default:
         return false;
     }
+}
+
+bool IsSharedTimedJournal(uint16_t eventKind, uint16_t flags)
+{
+    return (flags & CoopProtocol::kStoryEventFlagSharedTimerJournal) != 0 && IsStoryJournalUpdate(eventKind);
+}
+
+bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint16_t flags)
+{
+    return IsSharedAccessGrant(eventKind, targetId, count) ||
+        IsSharedTimedJournal(eventKind, flags) ||
+        (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId));
 }
 
 constexpr uint64_t HashNormalizedLevelName(std::string_view levelName)
@@ -61203,6 +61202,31 @@ void ModMain::OnLocalStoryFabricationPlanGranted(
     QueueLocalStoryEventForHook(CoopProtocol::kStoryEventGrantFabricationPlan, id, std::max(1, count), flags, reason);
 }
 
+bool ModMain::IsTrackedTimedObjective(
+    const ArkObjectiveComponent& component, uint16_t eventKind, uint64_t id) const
+{
+    if (m_objectiveTimers.empty())
+        return false;
+
+    // The native graph can set its description before the timed task completes.
+    for (const auto& objective : component.GetObjectives())
+    {
+        const auto* data = objective.m_pData;
+        if (!data)
+            continue;
+
+        const auto matchesId = [id](const auto& entry) { return static_cast<uint64_t>(entry.m_id) == id; };
+        const bool matches = eventKind == CoopProtocol::kStoryEventObjectiveDescription
+            ? std::any_of(data->m_descriptions.begin(), data->m_descriptions.end(), matchesId)
+            : matchesId(*data);
+        if (matches)
+            return std::any_of(data->m_tasks.begin(), data->m_tasks.end(), [this](const auto& task) {
+                return m_objectiveTimers.find(static_cast<uint64_t>(task.m_id)) != m_objectiveTimers.end();
+            });
+    }
+    return false;
+}
+
 void ModMain::OnLocalStoryObjectiveStateChanged(
     ArkObjectiveComponent* component,
     uint64_t id,
@@ -61238,7 +61262,9 @@ void ModMain::OnLocalStoryObjectiveStateChanged(
         return;
     }
 
-    const uint16_t flags = showOnHud ? CoopProtocol::kStoryEventFlagShowHud : 0;
+    uint16_t flags = showOnHud ? CoopProtocol::kStoryEventFlagShowHud : 0;
+    if (IsTrackedTimedObjective(*component, eventKind, id))
+        flags |= CoopProtocol::kStoryEventFlagSharedTimerJournal;
     QueueLocalStoryEventForHook(eventKind, id, state, flags, reason);
 }
 
@@ -61277,7 +61303,7 @@ void ModMain::OnLocalStoryTaskStateChanged(
     const uint16_t flags = m_objectiveTimers.find(id) != m_objectiveTimers.end() ||
         (eventKind == CoopProtocol::kStoryEventTaskActivated &&
             component->GetTaskTimeRemaining(static_cast<int64_t>(id)) > 0.0f)
-        ? CoopProtocol::kStoryEventFlagSharedTimerTask : 0;
+        ? CoopProtocol::kStoryEventFlagSharedTimerJournal : 0;
     QueueLocalStoryEventForHook(eventKind, id, state, flags, reason);
 }
 
@@ -61290,7 +61316,9 @@ void ModMain::OnLocalStoryObjectiveDescriptionChanged(
     if (!changed || !IsLocalStoryObjectiveComponent(component))
         return;
 
-    QueueLocalStoryEventForHook(CoopProtocol::kStoryEventObjectiveDescription, id, 1, 0, reason);
+    constexpr auto kind = CoopProtocol::kStoryEventObjectiveDescription;
+    const uint16_t flags = IsTrackedTimedObjective(*component, kind, id) ? CoopProtocol::kStoryEventFlagSharedTimerJournal : 0;
+    QueueLocalStoryEventForHook(kind, id, 1, flags, reason);
 }
 
 void ModMain::OnLocalStoryConversationStatusChanged(
@@ -69068,7 +69096,7 @@ void ModMain::HandleStoryEvent(
     ++m_receivedStoryEventPackets;
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
-    const bool sharedTimedTask = IsSharedTimedTask(packet.eventKind, packet.flags);
+    const bool sharedTimedJournal = IsSharedTimedJournal(packet.eventKind, packet.flags);
     const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
     const bool journalUpdate = !crossAreaStory && packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
     const bool travelSafeStory = crossAreaStory || journalUpdate;
@@ -69132,7 +69160,7 @@ void ModMain::HandleStoryEvent(
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
-            sharedTimedTask ? "drop_timed_task_during_save_load" :
+            sharedTimedJournal ? "drop_timed_journal_during_save_load" :
             journalUpdate ? "drop_journal_update_during_save_load" : "drop_coral_quest_scan_during_save_load";
         return;
     }
@@ -69158,7 +69186,7 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    if (((sharedAccessGrant || sharedTimedTask || journalUpdate) && loading) ||
+    if (((sharedAccessGrant || sharedTimedJournal || journalUpdate) && loading) ||
         (journalUpdate && !IsGameReady()) || (otherArea && keepUntilArea))
     {
         if (keepUntilArea)
@@ -69177,7 +69205,7 @@ void ModMain::HandleStoryEvent(
         }
         m_pendingStoryEvents.push_back({packet, keepUntilArea});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
-            sharedTimedTask ? "deferred_timed_task_during_area_load" :
+            sharedTimedJournal ? "deferred_timed_journal_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
             LogCoop(m_lastStoryEvent);
