@@ -7520,6 +7520,12 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
         AppendEnemySyncTrace("pose", m_lastEnemyLocomotionEvent);
 }
 
+static bool ShouldFinishMirroredEnemyDeath(
+    bool stillAlive, bool hasScheduledDeath, uint64_t damageSource, uint64_t localAccount)
+{
+    return stillAlive && !hasScheduledDeath && damageSource != localAccount;
+}
+
 bool ModMain::ApplyEnemyDeathCommitToLocal(
     uint64_t enemyNetId,
     uint64_t archetypeId,
@@ -7690,11 +7696,34 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
         }
         if (!nativeSignalAlreadyApplied)
         {
-            nativeHitAttempted = TryApplyVanillaEnemyDeathHit(*npc, *entity, *deathPresentation);
+            const EntityId entityId = entity->GetId();
+            const auto presentation = *deathPresentation;
+            const bool nativeKill = (presentation.flags & CoopProtocol::kEnemyDeathPresentationFlagNativeKill) != 0;
+            nativeHitAttempted = nativeKill
+                ? (!alreadyDead && !npc->m_bHasTimeToDeath && ReplayNativeScriptedEnemyKill(entityId))
+                : TryApplyVanillaEnemyDeathHit(*npc, *entity, presentation);
+            if (gEnv->pEntitySystem->GetEntity(entityId) != entity || EntityUtils::GetArkNpc(entity) != npc)
+                return false;
+            state = FindEnemyAuthorityByNetId(enemyNetId);
             if (nativeHitAttempted && state)
             {
                 state->remoteDeathPresentationSignalAppliedSequence =
-                    deathPresentation->sequence;
+                    presentation.sequence;
+                const auto binding = m_enemyNetIdsByEntity.find(entityId);
+                float health = 0.0f, maxHealth = 0.0f;
+                const bool stillAlive = ReadEntityHealth(entityId, health, maxHealth) && health > 0.0f && !npc->IsDead();
+                // The exact hit may be nonlethal on the mirror. Let the native
+                // actor finish the owner's death without issuing another hit.
+                if (!nativeKill && state->entityId == entityId && state->stableEnemyId == presentation.stableEnemyId &&
+                    binding != m_enemyNetIdsByEntity.end() && binding->second == enemyNetId &&
+                    ShouldFinishMirroredEnemyDeath(stillAlive, npc->m_bHasTimeToDeath,
+                        presentation.damageSourceAccountToken, GetLocalAccountToken()))
+                {
+                    ReplayNativeScriptedEnemyKill(entityId);
+                    if (gEnv->pEntitySystem->GetEntity(entityId) != entity || EntityUtils::GetArkNpc(entity) != npc)
+                        return false;
+                    state = FindEnemyAuthorityByNetId(enemyNetId);
+                }
             }
         }
 

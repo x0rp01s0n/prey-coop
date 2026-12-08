@@ -219,6 +219,7 @@ public:
     bool ShouldSuppressArkNpcHit(EntityId entityId, const HitInfo& hitInfo) const;
     void SanitizeArkNpcHitForOriginal(EntityId entityId, HitInfo& hitInfo) const;
     void OnArkNpcHitPost(EntityId entityId, const HitInfo& hitInfo, uint64_t damagePackageId = 0);
+    void OnNativeEnemyCombatDeath(EntityId entityId);
     void OnNativeWrenchFinisherPost(
         const ArkWrenchComponent& wrench,
         ArkNpc& npc,
@@ -2900,6 +2901,7 @@ private:
         const ArkWrenchComponent& wrench,
         unsigned weaponId,
         const char* reason);
+    bool ReplayNativeScriptedEnemyKill(EntityId entityId);
     bool TryApplyVanillaEnemyDeathHit(
         ArkNpc& npc,
         IEntity& entity,

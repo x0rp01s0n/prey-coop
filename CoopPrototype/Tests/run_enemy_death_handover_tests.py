@@ -15,6 +15,10 @@ def main():
         replication.index("bool ModMain::HasCommittedEnemyDeath("):
         replication.index("IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(")
     ]
+    mirror_fallback = replication[
+        replication.index("static bool ShouldFinishMirroredEnemyDeath("):
+        replication.index("bool ModMain::ApplyEnemyDeathCommitToLocal(")
+    ]
     dispatch_start = replication.index("void ModMain::HandleRemoteEnemyAuthorityStateOnAreaAuthority(")
     arbitration_start = replication.index("    const bool claim =", dispatch_start)
     dispatch = replication[dispatch_start:arbitration_start] + "    ++arbitrations;\n}\n"
@@ -95,9 +99,16 @@ struct ModMain
     bool SuppressLivingEnemyStateAfterDeath(const CoopProtocol::TestMimicStatePacket&);
     void HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol::TestMimicStatePacket&, bool);
 };
-""" + helpers + dispatch + r"""
+""" + helpers + dispatch + mirror_fallback + r"""
 int main()
 {
+    // A confirmed peer kill may leave positive HP on its mirror. An already
+    // dead, delayed, or locally credited native death must finish on its own.
+    assert(ShouldFinishMirroredEnemyDeath(true, false, owner, host));
+    assert(!ShouldFinishMirroredEnemyDeath(false, false, owner, host));
+    assert(!ShouldFinishMirroredEnemyDeath(true, true, owner, host));
+    assert(!ShouldFinishMirroredEnemyDeath(true, false, host, host));
+
     CoopProtocol::TestMimicStatePacket packet{};
     packet.enemyNetId = net;
     packet.entityGuid = stable;
