@@ -3505,16 +3505,24 @@ private:
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
     struct ObjectiveTimerState
     {
-        CoopProtocol::ObjectiveTimerPacket snapshot;
+        CoopProtocol::ObjectiveTimerPacket snapshot{};
         uint32_t appliedGeneration = 0;
         uint32_t appliedLevelEpoch = 0;
         bool pendingApply = false;
+        bool pendingLocalStart = false;
+        bool pendingLocalStop = false;
+        bool pendingLocalElapsed = false;
+        bool pendingLocalUpdated = false;
+        uint32_t pendingStartBaseGeneration = 0;
+        float pendingLocalRemaining = 0.0f;
+        bool pendingLocalShowOnHud = false;
     };
     std::unordered_map<uint64_t, ObjectiveTimerState> m_objectiveTimers;
     uint32_t m_objectiveTimerGeneration = 0;
     float m_objectiveTimerSampleSeconds = 0.0f;
     bool m_seededNativeObjectiveTimers = false;
     bool m_applyingObjectiveTimer = false;
+    bool m_replayingObjectiveTimerExpiry = false;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;

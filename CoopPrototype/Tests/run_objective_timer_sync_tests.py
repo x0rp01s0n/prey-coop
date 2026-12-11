@@ -40,16 +40,55 @@ constexpr uint64_t kRescue = 4349723564883707540ULL;
 struct ArkPlayer { static bool GetInstancePtr() { return true; } };
 struct ArkFlowNodeTaskState {};
 namespace CoopRuntimeLog { void Write(const std::string&) {} }
+namespace CoopRuntimeGuards
+{
+template <typename T, typename Func>
+bool TryGuardedCall(const char*, Func&& func, T& outValue, std::string* = nullptr)
+{
+    outValue = func();
+    return true;
+}
+template <typename Func>
+bool TryGuardedVoidCall(const char*, Func&& func, std::string* = nullptr)
+{
+    func();
+    return true;
+}
+}
 
 struct TimerTask
 {
     struct Data { int64_t m_id = kRescue; } data;
+    const Data* m_pData = &data;
     EArkObjectiveTaskState state = EArkObjectiveTaskState::INACTIVE;
     float remaining = 0;
     bool m_bShowTimerOnHud = false;
     std::vector<ArkFlowNodeTaskState*> m_stateFlowNodes;
 
-    const Data& GetData() const { return data; }
+    TimerTask() = default;
+    TimerTask(const TimerTask& other)
+        : data(other.data),
+          m_pData(other.m_pData ? &data : nullptr),
+          state(other.state),
+          remaining(other.remaining),
+          m_bShowTimerOnHud(other.m_bShowTimerOnHud),
+          m_stateFlowNodes(other.m_stateFlowNodes)
+    {}
+    TimerTask& operator=(const TimerTask& other)
+    {
+        if (this != &other)
+        {
+            data = other.data;
+            m_pData = other.m_pData ? &data : nullptr;
+            state = other.state;
+            remaining = other.remaining;
+            m_bShowTimerOnHud = other.m_bShowTimerOnHud;
+            m_stateFlowNodes = other.m_stateFlowNodes;
+        }
+        return *this;
+    }
+
+    const Data& GetData() const { return *m_pData; }
     float GetTimeRemaining() const { return remaining; }
     EArkObjectiveTaskState GetState() const { return state; }
 };
@@ -61,7 +100,11 @@ struct ArkObjectiveComponent
     ModMain* mod;
     std::vector<Objective> objectives = {Objective{}};
     int activations = 0;
-    TimerTask& Rescue() { return objectives.front().m_tasks.front(); }
+    bool syncElapsedOnZero = false;
+    bool syncElapsedOnNudge = false;
+    int syncElapsedAllowed = 0;
+    int syncElapsedBlocked = 0;
+    TimerTask& Rescue() { return objectives.front().m_tasks.back(); }
     const auto& GetObjectives() const { return objectives; }
     const TimerTask* FindTask(int64_t id) { return id == Rescue().data.m_id ? &Rescue() : nullptr; }
     void SetTaskTimeRemaining(int64_t id, float remaining, bool showOnHud);
@@ -91,6 +134,7 @@ struct ModMain
     ArkFlowNodeTaskState listener;
     bool m_applyingRemoteStoryEvent = false;
     bool m_applyingObjectiveTimer = false;
+    bool m_replayingObjectiveTimerExpiry = false;
     bool m_saveLoadGuardActive = false;
     bool m_pendingPostLoadResync = false;
     bool m_arkLevelTransitionLoadActive = false;
@@ -117,7 +161,9 @@ struct ModMain
     {
         assert(kind == static_cast<uint16_t>(CoopProtocol::PacketType::ObjectiveTimer));
         assert(size == sizeof(ObjectiveTimerPacket) && source == account);
-        sent.push_back(*static_cast<const ObjectiveTimerPacket*>(input));
+        const auto& wire = *static_cast<const ObjectiveTimerPacket*>(input);
+        assert(wire.reserved == 0);
+        sent.push_back(wire);
         return true;
     }
     void Receive(const ObjectiveTimerPacket& packet, uint64_t source)
@@ -141,6 +187,13 @@ void ArkObjectiveComponent::SetTaskTimeRemaining(int64_t id, float remaining, bo
     assert(id == Rescue().data.m_id);
     Rescue().remaining = remaining;
     Rescue().m_bShowTimerOnHud = showOnHud;
+    if ((syncElapsedOnZero && remaining <= 0.0f) || (syncElapsedOnNudge && remaining > 0.0f && remaining <= 0.002f))
+    {
+        if (mod->OnNativeObjectiveTimerElapsed(&mod->listener))
+            ++syncElapsedAllowed;
+        else
+            ++syncElapsedBlocked;
+    }
     mod->OnNativeObjectiveTimerSet(this, static_cast<uint64_t>(id), remaining, showOnHud);
 }
 """ + implementation + r"""
@@ -305,6 +358,238 @@ void TestZeroWaitsForNativeListener()
     assert(client.sent.size() == 3 && client.sent.back().phase == ObjectiveTimerPhase::Elapsed);
 }
 
+void TestSaveLoadGuardDoesNotBurnSeedFlag()
+{
+    ModMain host{CoopNetworkMode::Host, kHost, kLobby};
+    host.m_remotePeers.emplace(kClient, ModMain::Peer{kClient, kExterior});
+    host.native.Rescue().state = EArkObjectiveTaskState::ACTIVE;
+    host.native.Rescue().remaining = 180.0f;
+    host.native.Rescue().m_bShowTimerOnHud = true;
+    host.m_saveLoadGuardActive = true;
+    host.TickObjectiveTimers(0);
+    assert(!host.m_seededNativeObjectiveTimers);
+    assert(host.m_objectiveTimers.empty());
+    assert(host.sent.empty());
+
+    host.m_saveLoadGuardActive = false;
+    host.TickObjectiveTimers(0);
+    assert(host.m_seededNativeObjectiveTimers);
+    assert(host.m_objectiveTimers.size() == 1);
+    assert(host.m_objectiveTimers.at(kRescue).snapshot.remaining == 180.0f);
+    assert(!host.sent.empty() && host.sent.back().remaining == 180.0f);
+}
+
+void TestClientPendingStart1RttWindow()
+{
+    // Case A: stop during 1-RTT before Host grant arrives must not resurrect.
+    {
+        ModMain host{CoopNetworkMode::Host, kHost, kLobby};
+        ModMain client{CoopNetworkMode::Client, kClient, kExterior};
+        host.m_remotePeers.emplace(kClient, ModMain::Peer{kClient, kExterior});
+        client.m_remotePeers.emplace(kHost, ModMain::Peer{kHost, kLobby});
+
+        client.native.SetTaskTimeRemaining(kRescue, 420.0f, true);
+        client.native.ActivateTask(kRescue);
+        assert(client.m_objectiveTimers.find(kRescue) != client.m_objectiveTimers.end());
+        assert(client.m_objectiveTimers.at(kRescue).pendingLocalStart);
+        assert(client.sent.size() == 1 && client.sent.back().start == 1);
+
+        client.native.SetTaskTimeRemaining(kRescue, 0.0f, false);
+        assert(client.native.Rescue().remaining == 0.0f);
+        assert(client.m_objectiveTimers.at(kRescue).pendingLocalStop);
+        assert(!client.OnNativeObjectiveTimerElapsed(&client.listener));
+
+        host.Receive(client.sent[0], kClient);
+        assert(host.sent.size() == 1);
+        const auto grant = host.sent.back();
+        assert(grant.phase == ObjectiveTimerPhase::Running && grant.remaining == 420.0f);
+
+        client.Receive(grant, kHost);
+        assert(client.native.Rescue().remaining == 0.0f);
+        assert(!client.m_objectiveTimers.at(kRescue).pendingLocalStart);
+        assert(client.sent.size() == 2);
+        assert(client.sent.back().phase == ObjectiveTimerPhase::Stopped);
+        assert(client.sent.back().generation == grant.generation);
+
+        host.Receive(client.sent.back(), kClient);
+        assert(host.m_objectiveTimers.at(kRescue).snapshot.phase == ObjectiveTimerPhase::Stopped);
+        assert(host.native.Rescue().remaining == 0.0f);
+    }
+
+    // Case B: expiry during 1-RTT before Host grant arrives must fire locally and notify Host on grant.
+    {
+        ModMain host{CoopNetworkMode::Host, kHost, kLobby};
+        ModMain client{CoopNetworkMode::Client, kClient, kExterior};
+        host.m_remotePeers.emplace(kClient, ModMain::Peer{kClient, kExterior});
+        client.m_remotePeers.emplace(kHost, ModMain::Peer{kHost, kLobby});
+
+        client.native.SetTaskTimeRemaining(kRescue, 0.25f, true);
+        client.native.ActivateTask(kRescue);
+        assert(client.m_objectiveTimers.at(kRescue).pendingLocalStart);
+
+        client.native.Rescue().remaining = 0.0f;
+        assert(client.OnNativeObjectiveTimerElapsed(&client.listener));
+        assert(client.m_objectiveTimers.at(kRescue).pendingLocalElapsed);
+
+        host.Receive(client.sent[0], kClient);
+        const auto grant = host.sent.back();
+        client.Receive(grant, kHost);
+        assert(client.native.Rescue().remaining == 0.0f);
+        assert(client.sent.size() == 2);
+        assert(client.sent.back().phase == ObjectiveTimerPhase::Elapsed);
+        assert(client.sent.back().generation == grant.generation);
+
+        host.Receive(client.sent.back(), kClient);
+        assert(host.m_objectiveTimers.at(kRescue).snapshot.phase == ObjectiveTimerPhase::Elapsed);
+        assert(host.native.Rescue().remaining == 0.0f);
+    }
+
+    // Case C: start -> stop -> rearm all within 1-RTT updates remaining cleanly on grant.
+    {
+        ModMain host{CoopNetworkMode::Host, kHost, kLobby};
+        ModMain client{CoopNetworkMode::Client, kClient, kExterior};
+        host.m_remotePeers.emplace(kClient, ModMain::Peer{kClient, kExterior});
+        client.m_remotePeers.emplace(kHost, ModMain::Peer{kHost, kLobby});
+
+        client.native.SetTaskTimeRemaining(kRescue, 420.0f, true);
+        client.native.ActivateTask(kRescue);
+        client.native.SetTaskTimeRemaining(kRescue, 0.0f, false);
+        client.native.SetTaskTimeRemaining(kRescue, 120.0f, true);
+        assert(client.sent.size() == 1);
+
+        host.Receive(client.sent[0], kClient);
+        const auto grant = host.sent.back();
+        client.Receive(grant, kHost);
+        assert(client.native.Rescue().remaining == 120.0f);
+        assert(client.sent.size() == 2);
+        assert(client.sent.back().phase == ObjectiveTimerPhase::Running);
+        assert(client.sent.back().remaining == 120.0f);
+        assert(client.sent.back().generation == grant.generation);
+
+        host.Receive(client.sent.back(), kClient);
+        assert(host.native.Rescue().remaining == 120.0f);
+    }
+}
+
+void TestOwnerLevelTransitionDoesNotRollback()
+{
+    SplitPair pair;
+    auto& host = pair.host;
+    auto& client = pair.client;
+
+    // Owner counts down locally before the next sample and transitions levels.
+    client.native.Rescue().remaining = 398.5f;
+    ++client.m_localLevelEpoch;
+    client.TickObjectiveTimers(0.5f);
+    assert(client.native.Rescue().remaining == 398.5f);
+    assert(client.m_objectiveTimers.at(kRescue).appliedLevelEpoch == client.m_localLevelEpoch);
+
+    // An echo from Host during/after level transition still must not roll owner backwards.
+    client.Receive(host.sent.back(), kHost);
+    assert(client.native.Rescue().remaining == 398.5f);
+
+    // Observers transitioning levels MUST still be reseeded from the snapshot.
+    host.native.Rescue().remaining = 0.0f;
+    ++host.m_localLevelEpoch;
+    host.TickObjectiveTimers(0);
+    assert(host.native.Rescue().remaining == 420.0f);
+}
+
+void TestObserverSyncZeroBlocksSynchronousElapsed()
+{
+    SplitPair pair;
+    auto& host = pair.host;
+    auto& client = pair.client;
+
+    host.native.syncElapsedOnZero = true;
+    assert(client.OnNativeObjectiveTimerElapsed(&client.listener));
+    host.Receive(client.sent.back(), kClient);
+    assert(host.native.Rescue().remaining == 0.0f);
+    assert(host.native.syncElapsedBlocked == 1 && host.native.syncElapsedAllowed == 0);
+    assert(!host.m_applyingObjectiveTimer && !host.m_replayingObjectiveTimerExpiry);
+
+    // Owner deferred expiry nudge sets m_replayingObjectiveTimerExpiry and allows synchronous elapsed.
+    SplitPair nudgePair;
+    auto& owner = nudgePair.client;
+    owner.native.Rescue().remaining = 0.0f;
+    owner.native.syncElapsedOnNudge = true;
+    owner.TickObjectiveTimers(0);
+    assert(owner.native.syncElapsedAllowed == 1 && owner.native.syncElapsedBlocked == 0);
+    assert(!owner.m_applyingObjectiveTimer && !owner.m_replayingObjectiveTimerExpiry);
+    assert(owner.sent.back().phase == ObjectiveTimerPhase::Elapsed);
+}
+
+void TestCrossAreaZeroHandoffWhenPeerEntersOrigin()
+{
+    SplitPair pair;
+    auto& host = pair.host;
+    host.native.Rescue().m_stateFlowNodes.clear();
+
+    // Starter disconnects while Host is in Lobby (no one in Exterior).
+    host.m_remotePeers.erase(kClient);
+    host.TickObjectiveTimers(0);
+    const auto hostOwned = host.m_objectiveTimers.at(kRescue).snapshot;
+    assert(hostOwned.owner == kHost && hostOwned.originLevel == kExterior);
+
+    // Timer hits 0:00 on Host while Host remains in Lobby with no listeners.
+    host.native.Rescue().remaining = 0.0f;
+    host.TickObjectiveTimers(2.0f);
+    assert(host.m_objectiveTimers.at(kRescue).snapshot.owner == kHost);
+    assert(host.m_objectiveTimers.at(kRescue).snapshot.remaining == 0.0f);
+    assert(host.m_objectiveTimers.at(kRescue).snapshot.phase == ObjectiveTimerPhase::Running);
+
+    // Ready Client B arrives in Exterior while Host stays in Lobby -> Host hands off!
+    constexpr uint64_t kClientB = 303;
+    ModMain clientB{CoopNetworkMode::Client, kClientB, kExterior};
+    clientB.m_remotePeers.emplace(kHost, ModMain::Peer{kHost, kLobby});
+    host.m_remotePeers.emplace(kClientB, ModMain::Peer{kClientB, kExterior});
+    host.TickObjectiveTimers(0.1f);
+
+    const auto handoff = host.m_objectiveTimers.at(kRescue).snapshot;
+    assert(handoff.owner == kClientB && handoff.generation != hostOwned.generation);
+    assert(handoff.remaining == 0.0f && handoff.phase == ObjectiveTimerPhase::Running);
+
+    clientB.Receive(handoff, kHost);
+    clientB.TickObjectiveTimers(0);
+    assert(clientB.native.Rescue().remaining > 0.0f);
+    clientB.native.Rescue().remaining = 0.0f;
+    assert(clientB.OnNativeObjectiveTimerElapsed(&clientB.listener));
+    assert(clientB.sent.back().phase == ObjectiveTimerPhase::Elapsed);
+}
+
+void TestMonotonicGenerationAndNullTaskDataGuard()
+{
+    SplitPair pair;
+    auto& host = pair.host;
+    auto& client = pair.client;
+    const auto oldGenPacket = host.sent.back();
+    assert(oldGenPacket.generation == 1);
+
+    auto newerGenPacket = oldGenPacket;
+    newerGenPacket.generation = 2;
+    newerGenPacket.owner = kHost;
+    newerGenPacket.remaining = 150.0f;
+    client.Receive(newerGenPacket, kHost);
+    assert(client.m_objectiveTimers.at(kRescue).snapshot.generation == 2);
+    assert(client.native.Rescue().remaining == 150.0f);
+
+    // Stale older generation packet from Host must be rejected.
+    client.Receive(oldGenPacket, kHost);
+    assert(client.m_objectiveTimers.at(kRescue).snapshot.generation == 2);
+    assert(client.m_objectiveTimers.at(kRescue).snapshot.owner == kHost);
+    assert(client.native.Rescue().remaining == 150.0f);
+
+    // Null task.m_pData must never crash OnNativeObjectiveTimerElapsed (COMDAT hook safety).
+    TimerTask nullDataTask;
+    nullDataTask.m_pData = nullptr;
+    nullDataTask.m_stateFlowNodes.push_back(&client.listener);
+    client.native.objectives.front().m_tasks.insert(
+        client.native.objectives.front().m_tasks.begin(), nullDataTask);
+    int workstationPopup = 0;
+    assert(client.OnNativeObjectiveTimerElapsed(&workstationPopup));
+    assert(!client.OnNativeObjectiveTimerElapsed(&client.listener));
+}
+
 int main()
 {
     TestSplitNativeStartAndObserver();
@@ -312,6 +597,12 @@ int main()
     TestHandoffAndTimeline();
     TestAreaLeaseAndLoadBoundary();
     TestZeroWaitsForNativeListener();
+    TestSaveLoadGuardDoesNotBurnSeedFlag();
+    TestClientPendingStart1RttWindow();
+    TestOwnerLevelTransitionDoesNotRollback();
+    TestObserverSyncZeroBlocksSynchronousElapsed();
+    TestCrossAreaZeroHandoffWhenPeerEntersOrigin();
+    TestMonotonicGenerationAndNullTaskDataGuard();
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-objective-timer-") as directory:

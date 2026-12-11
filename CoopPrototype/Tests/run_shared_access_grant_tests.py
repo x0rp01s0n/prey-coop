@@ -960,6 +960,25 @@ int main()
         assert(restoring.m_pendingStoryEvents.empty() && restoring.nativeApply.empty());
         assert(restoring.m_droppedStoryEventPackets == 3);
     }
+
+    // Initial ObjectiveAssigned + ObjectiveDescription while a provisional timer entry is tracked.
+    {
+        ModMain starter;
+        ModMain observer;
+        starter.m_localLevelId = exterior;
+        observer.m_localLevelId = labs;
+        starter.objective.objectives = {{&unrelatedObjective}, {&timedObjective}};
+        starter.m_objectiveTimers.emplace(52, true);
+        starter.OnLocalStoryObjectiveStateChanged(&starter.objective, 51,
+            static_cast<int>(EArkObjectiveState::ASSIGNED), true, true, "native assign");
+        starter.OnLocalStoryObjectiveDescriptionChanged(&starter.objective, 53, true, "native initial description");
+        assert(starter.sent.size() == 2);
+        assert((starter.sent[0].flags & kStoryEventFlagSharedTimerJournal) != 0);
+        assert((starter.sent[1].flags & kStoryEventFlagSharedTimerJournal) != 0);
+        for (const auto& packet : starter.sent)
+            observer.HandleStoryEvent(packet);
+        assert(observer.nativeApply.size() == 2);
+    }
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:

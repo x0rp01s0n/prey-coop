@@ -8,7 +8,7 @@
 namespace CoopProtocol
 {
 constexpr uint32_t kPacketMagic = 0x504F4F43; // "COOP" on little endian
-constexpr uint16_t kProtocolVersion = 271;
+constexpr uint16_t kProtocolVersion = 272;
 constexpr uint32_t kModBuild = 20260725;
 constexpr size_t kUsernameSize = 32;
 constexpr size_t kPasswordSize = 32;
@@ -556,6 +556,7 @@ struct ObjectiveTimerPacket
     ObjectiveTimerPhase phase = ObjectiveTimerPhase::Running;
     uint8_t showOnHud = 0;
     uint8_t start = 0;
+    uint8_t reserved = 0;
 };
 
 struct PlayerPosePacket
@@ -1662,6 +1663,9 @@ static_assert(sizeof(EnemyProjectileEventPacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyAbilityFxEventPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyMannequinActionPacket) <= kReliablePayloadSize);
 static_assert(sizeof(StoryEventPacket) <= kReliablePayloadSize);
+static_assert(std::is_standard_layout_v<ObjectiveTimerPacket>);
+static_assert(std::is_trivially_copyable_v<ObjectiveTimerPacket>);
+static_assert(sizeof(ObjectiveTimerPacket) == 52);
 static_assert(sizeof(ObjectiveTimerPacket) <= kReliablePayloadSize);
 static_assert(sizeof(AreaObjectEventPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyRosterPacket) <= kReliablePayloadSize);

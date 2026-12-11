@@ -1,5 +1,6 @@
 #include "ModMain.h"
 #include "CoopObjectiveTimerPolicy.h"
+#include "CoopRuntimeGuards.h"
 #include "CoopRuntimeLog.h"
 #include "CoopSerialSequence.h"
 
@@ -15,8 +16,20 @@ namespace
 {
 using CoopProtocol::ObjectiveTimerPacket;
 using CoopProtocol::ObjectiveTimerPhase;
+using CoopRuntimeGuards::TryGuardedCall;
+using CoopRuntimeGuards::TryGuardedVoidCall;
 constexpr uint16_t kTimerPacket = static_cast<uint16_t>(CoopProtocol::PacketType::ObjectiveTimer);
 constexpr float kTimerSampleInterval = 2.0f;
+
+struct ScopedBoolFlag
+{
+    bool& target;
+    bool previous;
+    ScopedBoolFlag(bool& flag, bool value) : target(flag), previous(std::exchange(flag, value)) {}
+    ~ScopedBoolFlag() { target = previous; }
+    ScopedBoolFlag(const ScopedBoolFlag&) = delete;
+    ScopedBoolFlag& operator=(const ScopedBoolFlag&) = delete;
+};
 }
 
 void ModMain::ResetObjectiveTimers()
@@ -25,6 +38,7 @@ void ModMain::ResetObjectiveTimers()
     m_objectiveTimerGeneration = 0;
     m_objectiveTimerSampleSeconds = 0.0f;
     m_seededNativeObjectiveTimers = false;
+    m_replayingObjectiveTimerExpiry = false;
 }
 
 void ModMain::SendObjectiveTimer(const ObjectiveTimerPacket& packet, uint32_t address, uint16_t port)
@@ -37,12 +51,15 @@ void ModMain::SendObjectiveTimer(const ObjectiveTimerPacket& packet, uint32_t ad
         address = host->second.address;
         port = host->second.port;
     }
-    QueueReliablePayloadToEndpoint(kTimerPacket, &packet, sizeof(packet), address, port,
+    ObjectiveTimerPacket wire = packet;
+    wire.reserved = 0;
+    QueueReliablePayloadToEndpoint(kTimerPacket, &wire, sizeof(wire), address, port,
         GetLocalAccountToken(), "objective timer send failed");
 }
 
 void ModMain::PublishObjectiveTimer(ObjectiveTimerPacket packet)
 {
+    packet.reserved = 0;
     auto& timer = m_objectiveTimers[packet.taskId];
     if (timer.snapshot.generation != packet.generation)
         CoopRuntimeLog::Write("objective timer owner task=" + std::to_string(packet.taskId) +
@@ -72,29 +89,82 @@ void ModMain::HandleObjectiveTimer(const ObjectiveTimerPacket& packet)
     if (m_networkMode == CoopNetworkMode::Host)
     {
         auto found = m_objectiveTimers.find(packet.taskId);
-        const auto* current = found == m_objectiveTimers.end() ? nullptr : &found->second.snapshot;
+        const auto* current = (found != m_objectiveTimers.end() && found->second.snapshot.generation != 0)
+            ? &found->second.snapshot
+            : nullptr;
         if (!CoopObjectiveTimerPolicy::CanAcceptProposal(current, packet, m_activePacketSourceAccountToken))
             return;
+        ObjectiveTimerPacket next = packet;
+        next.reserved = 0;
         if (packet.start)
         {
-            auto next = packet;
             next.start = 0;
             next.generation = CoopSerialSequence::Advance(m_objectiveTimerGeneration);
-            PublishObjectiveTimer(next);
         }
-        else
-            PublishObjectiveTimer(packet);
+        PublishObjectiveTimer(next);
     }
     else if (m_networkMode == CoopNetworkMode::Client && packet.generation != 0 && !packet.start &&
         m_activePacketSourceAccountToken != 0 && m_activePacketSourceAccountToken == GetSessionHostAccountToken())
     {
         auto& timer = m_objectiveTimers[packet.taskId];
-        if (timer.snapshot.generation == packet.generation && timer.snapshot.phase != ObjectiveTimerPhase::Running &&
-            packet.phase == ObjectiveTimerPhase::Running)
+        if (timer.snapshot.generation != 0 &&
+            packet.generation != timer.snapshot.generation &&
+            !CoopSerialSequence::IsAfter(packet.generation, timer.snapshot.generation))
             return;
+        if (timer.snapshot.generation == packet.generation && timer.snapshot.phase != ObjectiveTimerPhase::Running)
+            return;
+
+        if (timer.pendingLocalStart && CoopSerialSequence::IsAfter(packet.generation, timer.pendingStartBaseGeneration))
+        {
+            const bool pendingStop = timer.pendingLocalStop;
+            const bool pendingElapsed = timer.pendingLocalElapsed;
+            const bool pendingUpdated = timer.pendingLocalUpdated;
+            const float pendingRemaining = timer.pendingLocalRemaining;
+            const bool pendingShowOnHud = timer.pendingLocalShowOnHud;
+            timer.pendingLocalStart = false;
+            timer.pendingLocalStop = false;
+            timer.pendingLocalElapsed = false;
+            timer.pendingLocalUpdated = false;
+
+            if (packet.owner == GetLocalAccountToken() && packet.phase == ObjectiveTimerPhase::Running)
+            {
+                if (pendingStop || pendingElapsed)
+                {
+                    ObjectiveTimerPacket terminal = packet;
+                    terminal.remaining = 0.0f;
+                    terminal.phase = pendingElapsed ? ObjectiveTimerPhase::Elapsed : ObjectiveTimerPhase::Stopped;
+                    terminal.showOnHud = 0;
+                    terminal.start = 0;
+                    terminal.reserved = 0;
+                    timer.snapshot = terminal;
+                    timer.appliedGeneration = packet.generation;
+                    timer.appliedLevelEpoch = m_localLevelEpoch;
+                    timer.pendingApply = false;
+                    SendObjectiveTimer(terminal);
+                    return;
+                }
+                if (pendingUpdated)
+                {
+                    ObjectiveTimerPacket updated = packet;
+                    updated.remaining = pendingRemaining;
+                    updated.showOnHud = pendingShowOnHud ? 1 : 0;
+                    updated.start = 0;
+                    updated.reserved = 0;
+                    timer.snapshot = updated;
+                    timer.appliedGeneration = packet.generation;
+                    timer.appliedLevelEpoch = m_localLevelEpoch;
+                    timer.pendingApply = false;
+                    SendObjectiveTimer(updated);
+                    return;
+                }
+            }
+        }
         timer.snapshot = packet;
+        timer.snapshot.reserved = 0;
         timer.pendingApply = true;
     }
+    else
+        return;
     ApplyObjectiveTimer(packet.taskId);
 }
 
@@ -107,16 +177,39 @@ void ModMain::OnNativeObjectiveTimerSet(ArkObjectiveComponent* component, uint64
 
     const uint64_t account = GetLocalAccountToken();
     auto found = m_objectiveTimers.find(taskId);
-    const auto* current = found == m_objectiveTimers.end() ? nullptr : &found->second.snapshot;
+    const auto* current = (found != m_objectiveTimers.end() && found->second.snapshot.generation != 0)
+        ? &found->second.snapshot
+        : nullptr;
     if (current && current->phase == ObjectiveTimerPhase::Running && current->owner != account)
     {
         found->second.pendingApply = true;
         return;
     }
+    if (m_networkMode == CoopNetworkMode::Client && found != m_objectiveTimers.end() && found->second.pendingLocalStart)
+    {
+        auto& timer = found->second;
+        if (remaining <= 0.0f)
+        {
+            timer.pendingLocalStop = true;
+            timer.pendingLocalElapsed = false;
+            timer.pendingLocalRemaining = 0.0f;
+            timer.pendingLocalShowOnHud = false;
+            timer.pendingLocalUpdated = true;
+        }
+        else
+        {
+            timer.pendingLocalStop = false;
+            timer.pendingLocalElapsed = false;
+            timer.pendingLocalRemaining = remaining;
+            timer.pendingLocalShowOnHud = showOnHud;
+            timer.pendingLocalUpdated = true;
+        }
+        return;
+    }
     if (remaining <= 0.0f && (!current || current->phase != ObjectiveTimerPhase::Running))
         return;
 
-    ObjectiveTimerPacket packet;
+    ObjectiveTimerPacket packet{};
     packet.taskId = taskId;
     packet.owner = account;
     packet.originLevel = current && current->phase == ObjectiveTimerPhase::Running ? current->originLevel : m_localLevelId;
@@ -124,8 +217,9 @@ void ModMain::OnNativeObjectiveTimerSet(ArkObjectiveComponent* component, uint64
     packet.generation = current ? current->generation : 0;
     packet.remaining = std::max(remaining, 0.0f);
     packet.phase = remaining > 0.0f ? ObjectiveTimerPhase::Running : ObjectiveTimerPhase::Stopped;
-    packet.showOnHud = showOnHud;
-    packet.start = remaining > 0.0f && (!current || current->phase != ObjectiveTimerPhase::Running);
+    packet.showOnHud = showOnHud ? 1 : 0;
+    packet.start = (remaining > 0.0f && (!current || current->phase != ObjectiveTimerPhase::Running)) ? 1 : 0;
+    packet.reserved = 0;
     if (m_networkMode == CoopNetworkMode::Host)
     {
         if (packet.start)
@@ -138,14 +232,25 @@ void ModMain::OnNativeObjectiveTimerSet(ArkObjectiveComponent* component, uint64
     else if (m_hasRemoteEndpoint)
     {
         SendObjectiveTimer(packet);
-        if (packet.phase == ObjectiveTimerPhase::Stopped)
+        if (packet.start)
+        {
+            auto& timer = m_objectiveTimers[taskId];
+            timer.pendingLocalStart = true;
+            timer.pendingLocalStop = false;
+            timer.pendingLocalElapsed = false;
+            timer.pendingLocalUpdated = false;
+            timer.pendingStartBaseGeneration = packet.generation;
+            timer.pendingLocalRemaining = packet.remaining;
+            timer.pendingLocalShowOnHud = packet.showOnHud != 0;
+        }
+        else if (packet.phase == ObjectiveTimerPhase::Stopped)
             found->second.snapshot = packet;
     }
 }
 
 bool ModMain::OnNativeObjectiveTimerElapsed(const void* node)
 {
-    if (m_networkMode == CoopNetworkMode::Off || m_applyingObjectiveTimer)
+    if (m_networkMode == CoopNetworkMode::Off || !node)
         return true;
 
     auto* component = GetStoryObjectiveComponent();
@@ -153,36 +258,57 @@ bool ModMain::OnNativeObjectiveTimerElapsed(const void* node)
         return true;
     // The game also uses this function address for a workstation popup callback.
     uint64_t taskId = 0;
-    for (const auto& objective : component->GetObjectives())
-    {
-        for (const auto& task : objective.m_tasks)
+    TryGuardedCall(
+        "objective timer elapsed task lookup",
+        [component, node]() -> uint64_t
         {
-            if (std::find(task.m_stateFlowNodes.begin(), task.m_stateFlowNodes.end(), node) != task.m_stateFlowNodes.end())
+            for (const auto& objective : component->GetObjectives())
             {
-                taskId = static_cast<uint64_t>(task.GetData().m_id);
-                break;
+                for (const auto& task : objective.m_tasks)
+                {
+                    if (!task.m_pData)
+                        continue;
+                    if (std::find(task.m_stateFlowNodes.begin(), task.m_stateFlowNodes.end(), node) !=
+                        task.m_stateFlowNodes.end())
+                        return static_cast<uint64_t>(task.m_pData->m_id);
+                }
             }
-        }
-        if (taskId)
-            break;
-    }
+            return 0;
+        },
+        taskId);
     if (!taskId)
         return true;
+    if (m_applyingObjectiveTimer && !m_replayingObjectiveTimerExpiry)
+        return false;
 
     const auto found = m_objectiveTimers.find(taskId);
     if (found == m_objectiveTimers.end())
         return m_networkMode == CoopNetworkMode::Host;
 
+    if (m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive)
+        return false;
+
     auto& timer = found->second;
-    if (timer.snapshot.owner != GetLocalAccountToken() || timer.snapshot.phase == ObjectiveTimerPhase::Stopped ||
-        m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive)
+    if (timer.pendingLocalStart)
+    {
+        if (timer.pendingLocalStop)
+            return false;
+        timer.pendingLocalElapsed = true;
+        CoopRuntimeLog::Write("objective timer pending native elapsed task=" + std::to_string(taskId) +
+            " owner=" + std::to_string(GetLocalAccountToken()));
+        return true;
+    }
+
+    if (timer.snapshot.owner != GetLocalAccountToken() || timer.snapshot.phase == ObjectiveTimerPhase::Stopped)
         return false;
 
     if (timer.snapshot.phase == ObjectiveTimerPhase::Running)
     {
-        auto packet = timer.snapshot;
+        ObjectiveTimerPacket packet = timer.snapshot;
         packet.remaining = 0.0f;
         packet.phase = ObjectiveTimerPhase::Elapsed;
+        packet.start = 0;
+        packet.reserved = 0;
         if (m_networkMode == CoopNetworkMode::Host)
             PublishObjectiveTimer(packet);
         else
@@ -205,10 +331,19 @@ void ModMain::ApplyObjectiveTimer(uint64_t taskId)
         return;
 
     auto& timer = found->second;
-    const auto packet = timer.snapshot;
-    const bool reseed = timer.appliedGeneration != packet.generation || timer.appliedLevelEpoch != m_localLevelEpoch;
-    if (!timer.pendingApply && !reseed)
+    if (timer.pendingLocalStart || timer.snapshot.generation == 0)
         return;
+
+    const auto packet = timer.snapshot;
+    const bool ownsTimer = packet.owner == GetLocalAccountToken();
+    const bool reseed = timer.appliedGeneration != packet.generation ||
+        (!ownsTimer && timer.appliedLevelEpoch != m_localLevelEpoch);
+    if (!timer.pendingApply && !reseed)
+    {
+        if (ownsTimer)
+            timer.appliedLevelEpoch = m_localLevelEpoch;
+        return;
+    }
 
     auto* component = GetStoryObjectiveComponent();
     const int64_t id = static_cast<int64_t>(taskId);
@@ -217,23 +352,22 @@ void ModMain::ApplyObjectiveTimer(uint64_t taskId)
         return;
 
     const auto state = task->GetState();
-    const bool ownsTimer = packet.owner == GetLocalAccountToken();
-    const bool wasApplying = std::exchange(m_applyingObjectiveTimer, true);
-    const bool wasApplyingStory = std::exchange(m_applyingRemoteStoryEvent, true);
-    if (packet.phase == ObjectiveTimerPhase::Running)
     {
-        if ((!ownsTimer || reseed) &&
-            (state == EArkObjectiveTaskState::ACTIVE || state == EArkObjectiveTaskState::INACTIVE))
-            component->SetTaskTimeRemaining(id, packet.remaining, packet.showOnHud != 0);
-        if (state == EArkObjectiveTaskState::INACTIVE)
-            component->ActivateTask(id);
+        ScopedBoolFlag applyingTimer(m_applyingObjectiveTimer, true);
+        ScopedBoolFlag applyingStory(m_applyingRemoteStoryEvent, true);
+        if (packet.phase == ObjectiveTimerPhase::Running)
+        {
+            if ((!ownsTimer || reseed) &&
+                (state == EArkObjectiveTaskState::ACTIVE || state == EArkObjectiveTaskState::INACTIVE))
+                component->SetTaskTimeRemaining(id, packet.remaining, packet.showOnHud != 0);
+            if (state == EArkObjectiveTaskState::INACTIVE)
+                component->ActivateTask(id);
+        }
+        else if (!ownsTimer)
+            // Only the owner runs the authored elapsed graph. Observers present its
+            // countdown and receive the normal story commits from that graph.
+            component->SetTaskTimeRemaining(id, 0.0f, false);
     }
-    else if (!ownsTimer)
-        // Only the owner runs the authored elapsed graph. Observers present its
-        // countdown and receive the normal story commits from that graph.
-        component->SetTaskTimeRemaining(id, 0.0f, false);
-    m_applyingRemoteStoryEvent = wasApplyingStory;
-    m_applyingObjectiveTimer = wasApplying;
 
     timer.appliedGeneration = packet.generation;
     timer.appliedLevelEpoch = m_localLevelEpoch;
@@ -243,8 +377,8 @@ void ModMain::ApplyObjectiveTimer(uint64_t taskId)
 void ModMain::TickObjectiveTimers(float frameTime)
 {
     const bool seed = m_networkMode == CoopNetworkMode::Host && !m_seededNativeObjectiveTimers;
-    if (m_networkMode == CoopNetworkMode::Off || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive ||
-        (!seed && m_objectiveTimers.empty()) || !ArkPlayer::GetInstancePtr())
+    if (m_networkMode == CoopNetworkMode::Off || m_saveLoadGuardActive || m_pendingPostLoadResync ||
+        m_arkLevelTransitionLoadActive || (!seed && m_objectiveTimers.empty()) || !ArkPlayer::GetInstancePtr())
         return;
     auto* component = GetStoryObjectiveComponent();
     if (!component)
@@ -256,7 +390,9 @@ void ModMain::TickObjectiveTimers(float frameTime)
         for (const auto& objective : component->GetObjectives())
             for (const auto& task : objective.m_tasks)
             {
-                const auto id = static_cast<uint64_t>(task.GetData().m_id);
+                if (!task.m_pData)
+                    continue;
+                const auto id = static_cast<uint64_t>(task.m_pData->m_id);
                 if (task.GetState() == EArkObjectiveTaskState::ACTIVE && task.GetTimeRemaining() > 0.0f &&
                     m_objectiveTimers.find(id) == m_objectiveTimers.end())
                     OnNativeObjectiveTimerSet(component, id, task.GetTimeRemaining(), task.m_bShowTimerOnHud);
@@ -270,9 +406,26 @@ void ModMain::TickObjectiveTimers(float frameTime)
     if (sample)
         m_objectiveTimerSampleSeconds = kTimerSampleInterval;
 
+    const auto findReadyOriginPeer = [&](uint64_t originLevel) -> uint64_t
+    {
+        if (originLevel == 0)
+            return 0;
+        for (const auto& remote : m_remotePeers)
+        {
+            const auto& peer = remote.second;
+            if (peer.worldEpoch == m_localWorldEpoch && peer.levelId == originLevel &&
+                peer.areaLeaseActive && peer.areaLeasePeerReady)
+                return peer.accountToken;
+        }
+        return 0;
+    };
+
     const uint64_t localAccount = GetLocalAccountToken();
     for (auto& entry : m_objectiveTimers)
     {
+        if (entry.second.pendingLocalStart || entry.second.snapshot.generation == 0)
+            continue;
+
         auto packet = entry.second.snapshot;
         if (m_networkMode == CoopNetworkMode::Host && packet.phase == ObjectiveTimerPhase::Running &&
             packet.owner != localAccount && m_remotePeers.find(packet.owner) == m_remotePeers.end())
@@ -281,18 +434,30 @@ void ModMain::TickObjectiveTimers(float frameTime)
             // the ready lease holder of that timer's original area.
             packet.owner = localAccount;
             if (m_localLevelId != packet.originLevel)
-                for (const auto& remote : m_remotePeers)
-                {
-                    const auto& peer = remote.second;
-                    if (peer.worldEpoch == m_localWorldEpoch && peer.levelId == packet.originLevel &&
-                        peer.areaLeaseActive && peer.areaLeasePeerReady)
-                    {
-                        packet.owner = peer.accountToken;
-                        break;
-                    }
-                }
+            {
+                if (const uint64_t readyPeer = findReadyOriginPeer(packet.originLevel))
+                    packet.owner = readyPeer;
+            }
+            packet.reserved = 0;
             packet.generation = CoopSerialSequence::Advance(m_objectiveTimerGeneration);
             PublishObjectiveTimer(packet);
+        }
+        else if (m_networkMode == CoopNetworkMode::Host && packet.phase == ObjectiveTimerPhase::Running &&
+            packet.owner == localAccount && packet.originLevel != 0 && m_localLevelId != packet.originLevel)
+        {
+            const auto* task = component->FindTask(static_cast<int64_t>(entry.first));
+            if (task && task->GetState() == EArkObjectiveTaskState::ACTIVE &&
+                task->GetTimeRemaining() <= 0.0f && task->m_stateFlowNodes.empty())
+            {
+                if (const uint64_t readyPeer = findReadyOriginPeer(packet.originLevel))
+                {
+                    packet.owner = readyPeer;
+                    packet.remaining = 0.0f;
+                    packet.reserved = 0;
+                    packet.generation = CoopSerialSequence::Advance(m_objectiveTimerGeneration);
+                    PublishObjectiveTimer(packet);
+                }
+            }
         }
         ApplyObjectiveTimer(entry.first);
         if (!sample || packet.owner != localAccount || packet.phase != ObjectiveTimerPhase::Running)
@@ -303,6 +468,7 @@ void ModMain::TickObjectiveTimers(float frameTime)
             continue;
         const auto state = task->GetState();
         packet.remaining = state == EArkObjectiveTaskState::ACTIVE ? task->GetTimeRemaining() : 0.0f;
+        packet.reserved = 0;
         if (state != EArkObjectiveTaskState::ACTIVE)
         {
             packet.remaining = 0.0f;
@@ -312,9 +478,16 @@ void ModMain::TickObjectiveTimers(float frameTime)
         {
             // A timer can reach zero while its graph isn't loaded. Let the
             // now-present native callback fire instead of inventing an outcome.
-            m_applyingObjectiveTimer = true;
-            component->SetTaskTimeRemaining(static_cast<int64_t>(entry.first), 0.001f, packet.showOnHud != 0);
-            m_applyingObjectiveTimer = false;
+            ScopedBoolFlag applyingTimer(m_applyingObjectiveTimer, true);
+            ScopedBoolFlag replayingExpiry(m_replayingObjectiveTimerExpiry, true);
+            const int64_t id = static_cast<int64_t>(entry.first);
+            const bool showOnHud = packet.showOnHud != 0;
+            TryGuardedVoidCall(
+                "objective timer deferred expiry nudge",
+                [component, id, showOnHud]()
+                {
+                    component->SetTaskTimeRemaining(id, 0.001f, showOnHud);
+                });
             continue;
         }
         else if (packet.remaining <= 0.0f && entry.second.snapshot.remaining <= 0.0f)

@@ -17,12 +17,12 @@ constexpr uint64_t kSecondTask = 302;
 ObjectiveTimerPacket Timer(uint64_t task, uint64_t owner, uint32_t generation,
     ObjectiveTimerPhase phase, bool start = false)
 {
-    ObjectiveTimerPacket packet;
+    ObjectiveTimerPacket packet{};
     packet.taskId = task;
     packet.owner = owner;
     packet.generation = generation;
     packet.phase = phase;
-    packet.start = start;
+    packet.start = start ? 1 : 0;
     packet.remaining = phase == ObjectiveTimerPhase::Running ? 30.0f : 0.0f;
     return packet;
 }

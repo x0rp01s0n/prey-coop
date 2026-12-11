@@ -70811,7 +70811,7 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::ObjectiveTimer:
     {
-        CoopProtocol::ObjectiveTimerPacket packet;
+        CoopProtocol::ObjectiveTimerPacket packet{};
         if (CopyReliablePayload(payload, payloadSize, packet))
             HandleObjectiveTimer(packet);
         return;
@@ -73270,7 +73270,8 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
         packetWorldEpoch == m_localWorldEpoch)
     {
         for (const auto& entry : m_objectiveTimers)
-            SendObjectiveTimer(entry.second.snapshot, fromAddress, fromPort);
+            if (entry.second.snapshot.generation != 0)
+                SendObjectiveTimer(entry.second.snapshot, fromAddress, fromPort);
     }
 
     if (packet.accountToken == m_primaryRemotePeerToken &&
