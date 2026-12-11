@@ -11,6 +11,10 @@ import tempfile
 def main():
     root = Path(__file__).resolve().parents[1]
     source = (root / "Src" / "CoopEnemyReplication.cpp").read_text()
+    mod_source = (root / "Src" / "ModMain.cpp").read_text()
+    roster_flags_fn = mod_source[mod_source.index("uint32_t ModMain::BuildEnemyRosterFlags("):
+                                 mod_source.index("\nModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(")]
+    roster_flags_body = roster_flags_fn[roster_flags_fn.index("{"):]
     live_matching = source[source.index("    auto isLiveEnemyOfArchetype ="):
                            source.index("    auto removeRuntimeDuplicate =")]
     candidate_selection = source[source.index("    EntityId bestEntityId = INVALID_ENTITYID;",
@@ -20,6 +24,7 @@ def main():
     fixture = r"""
 #include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -32,13 +37,27 @@ def main():
 using EntityId = unsigned;
 constexpr EntityId INVALID_ENTITYID = 0;
 constexpr float kEnemyLocomotionBindDistanceMeters = 5.0f;
+constexpr uint64_t kLiveExamSpawnerGuid = 0x418C1753456051E0ULL;
 enum class CoopNetworkMode { Host, Client };
+
+template<class F, class T>
+bool TryGuardedCall(const char*, F call, T& result, std::string*)
+{
+    result = call();
+    return true;
+}
 
 struct Vec
 {
     float x;
     Vec operator-(Vec rhs) const { return {x - rhs.x}; }
     float GetLengthSquared() const { return x * x; }
+};
+
+struct IEntityClass
+{
+    const char* name;
+    const char* GetName() const { return name; }
 };
 
 struct IEntityArchetype
@@ -59,12 +78,16 @@ struct IEntity
     bool dead = false;
     bool garbage = false;
     bool exact = false;
+    bool loadedFromLevel = false;
+    mutable IEntityClass entityClass{"ArkNpc"};
     EntityId GetId() const { return id; }
     const char* GetName() const { return name; }
     const IEntityArchetype* GetArchetype() const { return type; }
+    IEntityClass* GetClass() const { return &entityClass; }
     Vec GetWorldPos() const { return pos; }
     uint64_t GetGuid() const { return guid; }
     bool IsGarbage() const { return garbage; }
+    bool IsLoadedFromLevelFile() const { return loadedFromLevel; }
 };
 
 namespace EntityUtils
@@ -115,6 +138,7 @@ struct Fixture
     std::map<EntityId, uint64_t> m_enemyNetIdsByEntity;
     std::map<EntityId, uint64_t> m_enemyStableSpawnIdsByEntity;
     CoopNetworkMode m_networkMode = CoopNetworkMode::Client;
+    bool clientAreaAuthority = false;
     uint64_t m_localLevelId = 40;
     int m_enemyLocomotionBinds = 0;
     uint64_t sourceGuid = 70;
@@ -122,6 +146,10 @@ struct Fixture
     const uint64_t archetypeId = 9;
     const Vec position{0};
     bool rosterOnly = true;
+
+    bool IsClientAreaAuthorityActive() const { return clientAreaAuthority; }
+    uint32_t BuildEnemyRosterFlags(IEntity& entity) const
+""" + roster_flags_body + r"""
 
     IEntity* find(std::initializer_list<IEntity*> actors)
     {
@@ -145,6 +173,8 @@ struct Fixture
 int main()
 {
     const IEntityArchetype named{9, "ArkRobots.Operator\\Named.KASPAR"};
+    const IEntityArchetype storyHuman{9, "ArkHumans.Humans.SarahElazar"};
+    const IEntityArchetype storyOperator{9, "ArkRobots.Operator.StoryOperator"};
     const IEntityArchetype unnamed{9, "ArkRobots.Operator.OperatorHome"};
     const IEntityArchetype otherType{8, "ArkRobots.Operator\\Named.Other"};
     IEntity native{1, "Operator147", &named};
@@ -162,6 +192,13 @@ int main()
     assert(ready.find({&native, &replica, &other, &proxy}) == &native);
     assert(ready.find({&native, &exact}) == &exact);
     assert(ready.find({&replica}) == nullptr);
+
+    // Story-critical actors without "\Named." still bind via BuildEnemyRosterFlags.
+    native.type = &storyHuman;
+    assert(ready.find({&native}) == &native);
+    native.type = &storyOperator;
+    assert(ready.find({&native}) == &native);
+    native.type = &named;
 
     second.dead = true;
     assert(ready.find({&native, &second}) == &native);
@@ -193,15 +230,22 @@ int main()
     wrongIdentity.m_enemyStableSpawnIdsByEntity[native.id] = 71;
     assert(wrongIdentity.find({&native}) == nullptr);
     wrongIdentity.m_enemyStableSpawnIdsByEntity.clear();
+    // Both area-authority roles (Host and Client Area Authority) do not run observer-only unique roster binding.
     wrongIdentity.m_networkMode = CoopNetworkMode::Host;
     assert(wrongIdentity.find({&native}) == nullptr);
+    wrongIdentity.m_networkMode = CoopNetworkMode::Client;
+    wrongIdentity.clientAreaAuthority = true;
+    assert(wrongIdentity.find({&native}) == nullptr);
+    wrongIdentity.clientAreaAuthority = false;
+    assert(wrongIdentity.find({&native}) == &native);
 
     Fixture proximity;
     native.type = &unnamed;
     assert(proximity.find({&native}) == nullptr);
-    native.type = &named;
+    native.type = &storyHuman;
     native.pos = {10.0f};
-    assert(proximity.find({&native}) == nullptr);
+    // A proven unique native story-critical actor binds even when >5m from its spawn on NativeRoster.
+    assert(proximity.find({&native}) == &native);
     proximity.rosterOnly = false;
     assert(proximity.find({&native}) == &native);
 }

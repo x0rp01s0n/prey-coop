@@ -67,8 +67,18 @@ struct ModMain
     std::string m_localInventoryDirtySaveKey;
     uint64_t m_localInventoryDirtyHostAccountToken = 0;
 
+    bool failBridgeCleanup = false;
+    unsigned bridgeCleanupCalls = 0;
     uint64_t GetSessionHostAccountToken() const { return host; }
-    void CleanupClientCoopLevelStateBridge(const char*) { assert(false); }
+    void CleanupClientCoopLevelStateBridge(const char*)
+    {
+        ++bridgeCleanupCalls;
+        if (failBridgeCleanup)
+            return;
+        m_clientCoopArkTempBridgeActive = false;
+        m_clientCoopArkTempBridgeNeedsCleanup = false;
+        m_clientCoopArkTempBridgePath.clear();
+    }
     void ResetAreaJournalTransferState(const char*) {}
     void ResetStoryEventState(const char*) {}
     void ResetAreaObjectEventState(const char*, bool) { m_areaObjectJournal.Reset(); }
@@ -215,6 +225,84 @@ int main(int argc, char** argv)
     mod.ActivateClientCoopSaveSlot(save, 7, "different host, same save key");
     assert(active() != rollback && !fs::exists(active() / "exterior.level"));
     assert(Get(legacy) == "unrelated older session");
+
+    // Repeated save key (quick0 -> autosave0 -> quick0 already existing on disk)
+    // must replace the stale target directory cleanly instead of detaching.
+    mod.host = 31;
+    mod.m_currentHostTimelineId = 32;
+    mod.SetCurrentHostSaveStateKey("quick0", false);
+    save = Import(true);
+    mod.ActivateClientCoopSaveSlot(save, 9, "initial quick0");
+    const auto quick0Dir = active();
+    Put(quick0Dir / "labs.level", "live v1");
+    mod.SetCurrentHostSaveStateKey("autosave0", true);
+    const auto autosave0Dir = active();
+    assert(autosave0Dir != quick0Dir && !fs::exists(quick0Dir));
+    assert(Get(autosave0Dir / "labs.level") == "live v1");
+    Put(quick0Dir / "stale.level", "stale quick0 from reconnect");
+    Put(quick0Dir / "labs.level", "stale labs");
+    Put(autosave0Dir / "labs.level", "live v2");
+    mod.SetCurrentHostSaveStateKey("quick0", true);
+    assert(active() == quick0Dir);
+    assert(!fs::exists(autosave0Dir));
+    assert(Get(quick0Dir / "labs.level") == "live v2");
+    assert(!fs::exists(quick0Dir / "stale.level"));
+
+    // Do not remove an existing target directory if the active source directory is missing.
+    fs::remove_all(quick0Dir);
+    Put(autosave0Dir / "preserved.level", "should remain when source missing");
+    mod.SetCurrentHostSaveStateKey("autosave0", true);
+    assert(active() == quick0Dir);
+    assert(Get(autosave0Dir / "preserved.level") == "should remain when source missing");
+
+    // Scratch fallback directory must be promoted to the scoped cache when identity arrives.
+    mod.host = 0;
+    mod.m_currentHostTimelineId = 0;
+    mod.m_currentHostSaveStateKey.clear();
+    mod.ActivateClientCoopSaveSlot(save, 10, "direct import before identity");
+    assert(active() == scratch);
+    Put(scratch / "cargo.level", "live cargo from scratch");
+    const auto promotedTarget = BuildCoopClientLevelStateDirectory(41, "quick0", 42);
+    Put(promotedTarget / "stale.level", "stale promoted target");
+    mod.host = 41;
+    mod.m_currentHostTimelineId = 42;
+    mod.SetCurrentHostSaveStateKey("quick0", true);
+    assert(active() == promotedTarget);
+    assert(!fs::exists(scratch));
+    assert(Get(promotedTarget / "cargo.level") == "live cargo from scratch");
+    assert(!fs::exists(promotedTarget / "stale.level"));
+
+    // Promotion must also work when saveKey was already set before timelineId arrived.
+    mod.m_currentHostTimelineId = 0;
+    mod.ActivateClientCoopSaveSlot(save, 11, "direct import before timeline");
+    assert(active() == scratch);
+    Put(scratch / "crew.level", "live crew from scratch");
+    mod.m_currentHostTimelineId = 43;
+    mod.SetCurrentHostSaveStateKey("quick0", true);
+    const auto promotedSameKey = BuildCoopClientLevelStateDirectory(41, "quick0", 43);
+    assert(active() == promotedSameKey);
+    assert(!fs::exists(scratch));
+    assert(Get(promotedSameKey / "crew.level") == "live crew from scratch");
+
+    // ActivateClientCoopSaveSlot must preserve bridge cleanup state when cleanup fails,
+    // and clear it when cleanup succeeds.
+    const std::string dirtyBridge = (testRoot / "Campaign0" / "temp").string();
+    mod.m_clientCoopArkTempBridgeActive = true;
+    mod.m_clientCoopArkTempBridgeNeedsCleanup = true;
+    mod.m_clientCoopArkTempBridgePath = dirtyBridge;
+    mod.failBridgeCleanup = true;
+    mod.ActivateClientCoopSaveSlot(save, 12, "import with deferred bridge cleanup");
+    assert(mod.bridgeCleanupCalls == 1);
+    assert(mod.m_clientCoopArkTempBridgeActive);
+    assert(mod.m_clientCoopArkTempBridgeNeedsCleanup);
+    assert(mod.m_clientCoopArkTempBridgePath == dirtyBridge);
+
+    mod.failBridgeCleanup = false;
+    mod.ActivateClientCoopSaveSlot(save, 13, "import after bridge cleanup succeeds");
+    assert(mod.bridgeCleanupCalls == 2);
+    assert(!mod.m_clientCoopArkTempBridgeActive);
+    assert(!mod.m_clientCoopArkTempBridgeNeedsCleanup);
+    assert(mod.m_clientCoopArkTempBridgePath.empty());
     assert(mod.m_clientLevelStateBridgeFailures == 0);
 }
 """

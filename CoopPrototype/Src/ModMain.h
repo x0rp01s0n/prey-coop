@@ -314,6 +314,10 @@ public:
         uint64_t ownerKey,
         const void* ability,
         const char* reason);
+    void RecordSkippedArkNpcAbilityOwnerUnregister(
+        const void* manager,
+        const void* npc,
+        const char* reason);
     bool IsPostLoadNativeQuarantineActive() const;
     bool ShouldBypassArkNpcAbilityPerformHook() const;
     bool IsRuntimeTransitionCleanupPrepared() const { return m_runtimeTransitionCleanupPrepared; }
@@ -2038,6 +2042,19 @@ private:
     bool IsLocalPlayerInsideMainLiftShaft() const;
     void TickMainLiftOutageEvent(float frameTime);
     void TickMainLiftPassengerCarry(float frameTime);
+    bool TryGetLobbyMainLiftWorldPosition(Vec3& outPosition) const;
+    bool IsRemoteMainLiftPresentationSettledAtPosition(
+        const Vec3& liftPosition,
+        bool hasLiftPosition) const;
+    bool IsRemoteMainLiftPresentationSettled() const;
+    void ClearRemoteMainLiftPresentation(
+        const char* eventReason,
+        bool clearPendingTransit = false);
+    void TickRemoteMainLiftPresentationState(
+        const Vec3& liftPosition,
+        bool hasLastPosition,
+        bool liftMoving,
+        float frameTime);
     void TickKnownKioskActionRecovery(float frameTime);
     bool ApplyAreaObjectWorkstationView(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail);
     bool ApplyAreaObjectWorkstationUtilityPressed(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail);
@@ -3384,6 +3401,8 @@ private:
     Vec3 m_remoteMainLiftVelocity = Vec3(ZERO);
     float m_remoteMainLiftLastPacketTime = -1000.0f;
     float m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+    float m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+    float m_remoteMainLiftPresentationStalledSeconds = 0.0f;
     uint32_t m_remoteMainLiftPresentationFrames = 0;
     std::string m_lastRemoteMainLiftPresentationEvent = "-";
     bool m_pendingRemoteMainLiftTransit = false;
