@@ -15189,6 +15189,23 @@ static void PhysicsActionImpulseFlow_ProcessEvent_Hook(
     s_hookPhysicsActionImpulseFlow.InvokeOrig(node, event, info);
 }
 
+struct ScopedThreadLocalDepthGuard
+{
+    explicit ScopedThreadLocalDepthGuard(unsigned& depth)
+        : m_depth(depth)
+    {
+        ++m_depth;
+    }
+
+    ~ScopedThreadLocalDepthGuard()
+    {
+        if (m_depth > 0)
+            --m_depth;
+    }
+
+    unsigned& m_depth;
+};
+
 static void NpcKillFlow_ProcessEvent_Hook(
     IFlowNode* node, IFlowNode::EFlowEvent event, IFlowNode::SActivationInfo* info)
 {
@@ -15197,9 +15214,8 @@ static void NpcKillFlow_ProcessEvent_Hook(
         s_hookNpcKillFlow.InvokeOrig(node, event, info);
         return;
     }
-    ++s_npcKillFlowDepth;
+    ScopedThreadLocalDepthGuard depthGuard(s_npcKillFlowDepth);
     s_hookNpcKillFlow.InvokeOrig(node, event, info);
-    --s_npcKillFlowDepth;
 }
 
 static void ArkNpc_OnKill_LifecycleTrace_Hook(ArkNpc* npc, bool postSerializeKill)
@@ -15241,9 +15257,10 @@ static void ArkWrenchComponent_KillNpc_CoopDeath_Hook(
     ArkNpc& npc,
     unsigned weaponId)
 {
-    ++s_npcWrenchFinisherDepth;
-    s_hookArkWrenchComponentKillNpc.InvokeOrig(wrench, npc, weaponId);
-    --s_npcWrenchFinisherDepth;
+    {
+        ScopedThreadLocalDepthGuard depthGuard(s_npcWrenchFinisherDepth);
+        s_hookArkWrenchComponentKillNpc.InvokeOrig(wrench, npc, weaponId);
+    }
     if (gMod && wrench)
         gMod->OnNativeWrenchFinisherPost(*wrench, npc, weaponId);
 }
@@ -26167,7 +26184,8 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
                     !m_applyingRemoteCorpsePhantomResult &&
                     roster != m_enemyRosterByNetId.end() &&
                     roster->second.areaId == m_localLevelId &&
-                    (roster->second.flags & CoopProtocol::kEnemyRosterFlagDynamicSpawn) != 0)
+                    (roster->second.flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0 &&
+                    (roster->second.flags & CoopProtocol::kEnemyRosterFlagEthericDoppelganger) == 0)
                 {
                     authorityState.pendingNativeRemovalId = removedEntityId;
                 }
@@ -73564,7 +73582,7 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
     }
 
     if ((packet.flags & CoopProtocol::kEnemyRosterFlagRemoved) != 0)
-        DiscardRemoteEnemyBinding(packet.enemyNetId, "enemy roster removed", dynamicSpawn && !ethericDoppelganger);
+        DiscardRemoteEnemyBinding(packet.enemyNetId, "enemy roster removed", !ethericDoppelganger);
     else if ((packet.flags & CoopProtocol::kEnemyRosterFlagAlive) == 0)
         ApplyEnemyDeathCommitToLocal(
             packet.enemyNetId,
@@ -90792,8 +90810,22 @@ void ModMain::DrawNpcDebugLine(const char* label, EntityId entityId, uint64_t ne
 
 bool ModMain::QueueLocalEnemyNativeKillPresentation(EnemyAuthorityState& state, IEntity& entity, const char* reason)
 {
-    if (!m_hasRemoteEndpoint || state.netId == 0 || state.stableEnemyId == 0 || state.archetypeId == 0)
+    if (m_networkMode == CoopNetworkMode::Off ||
+        !IsEnemyReplicationGameplayReady() ||
+        m_socket == kInvalidNetworkSocket ||
+        !m_hasRemoteEndpoint ||
+        state.netId == 0 || state.stableEnemyId == 0 || state.archetypeId == 0)
+    {
         return false;
+    }
+
+    uint32_t address = m_remoteAddress;
+    uint16_t port = m_remotePort;
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !ResolveSessionHostEndpoint(address, port))
+    {
+        return false;
+    }
 
     CoopProtocol::EnemyDeathPresentationPacket packet = {};
     packet.sequence = CoopSerialSequence::Advance(m_enemyDeathPresentationSequence);
@@ -90817,7 +90849,7 @@ bool ModMain::QueueLocalEnemyNativeKillPresentation(EnemyAuthorityState& state, 
     packet.entityQy = rotation.v.y;
     packet.entityQz = rotation.v.z;
 
-    if (!SendEnemyDeathPresentationTo(packet, m_remoteAddress, m_remotePort, "native kill presentation send failed"))
+    if (!SendEnemyDeathPresentationTo(packet, address, port, "native kill presentation send failed"))
         return false;
 
     state.localDeathPresentationEpochSent = state.authorityEpoch;

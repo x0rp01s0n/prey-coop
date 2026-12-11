@@ -149,6 +149,7 @@ struct Fixture
     const uint64_t archetypeId = 9;
     const Vec position{0};
     bool rosterOnly = true;
+    bool allowCommittedDeathBind = false;
 
     IEntity* find(std::initializer_list<IEntity*> actors)
     {
@@ -277,6 +278,36 @@ int main()
     scripted.m_enemyNetIdsByEntity.clear();
     original.scriptListener = false;
     assert(scripted.find({&nearby, &original}) == &nearby);
+
+    // Unbound scripted actor receiving kEnemyRosterFlagScriptedKill (Alive == 0)
+    // must still bind the exact original native actor via allowCommittedDeathBind
+    // without spawning a replica, even when moved > 5m from spawnPosition.
+    Fixture unboundScriptedKill;
+    unboundScriptedKill.rosterOnly = true;
+    unboundScriptedKill.allowCommittedDeathBind = true;
+    auto& killedRoster = unboundScriptedKill.m_enemyRosterByNetId.at(20);
+    killedRoster.flags = CoopProtocol::kEnemyRosterFlagDynamicSpawn |
+        CoopProtocol::kEnemyRosterFlagScriptedKill;
+    original.scriptListener = true;
+    original.pos = {15.0f};
+    assert(unboundScriptedKill.find({&nearby, &original}) == &original);
+    unboundScriptedKill.allowCommittedDeathBind = false;
+    assert(unboundScriptedKill.find({&nearby, &original}) == nullptr);
+
+    // Unbound guidless named story actor receiving kEnemyRosterFlagScriptedKill
+    // must also bind the exact unique native actor via allowCommittedDeathBind.
+    Fixture unboundStoryKill;
+    unboundStoryKill.rosterOnly = true;
+    unboundStoryKill.allowCommittedDeathBind = true;
+    auto& storyKilledRoster = unboundStoryKill.m_enemyRosterByNetId.at(20);
+    storyKilledRoster.flags = CoopProtocol::kEnemyRosterFlagStoryCritical |
+        CoopProtocol::kEnemyRosterFlagLevelAuthored |
+        CoopProtocol::kEnemyRosterFlagScriptedKill;
+    native.type = &named;
+    native.pos = {15.0f};
+    assert(unboundStoryKill.find({&native}) == &native);
+    unboundStoryKill.allowCommittedDeathBind = false;
+    assert(unboundStoryKill.find({&native}) == nullptr);
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-enemy-roster-binding-") as directory:

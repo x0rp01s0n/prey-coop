@@ -1267,6 +1267,9 @@ private:
         Quat rotation = Quat::CreateIdentity();
         CoopProtocol::TestMimicStatePacket statePacket = {};
         bool hasStatePacket = false;
+        uint32_t scriptedKillReplayAttempts = 0;
+        float scriptedKillRetryCooldownSeconds = 0.0f;
+        bool scriptedKillReplayExhausted = false;
     };
 
     struct OperatorLaserBinding
@@ -2472,6 +2475,7 @@ private:
     bool ShouldSuppressNetworkOriginatedCystoidExplode(EntityId entityId, const Vec3& position, const char* reason);
     bool ShouldSuppressLocalCystoidExplodeForNetworkNest(const Vec3& position, const char* reason);
     bool ShouldSuppressRemoteCystoidChildState(uint64_t archetypeId, const Vec3& position, const char* reason);
+    EntityId FindUnboundNativeEnemyForRemoval(uint64_t enemyNetId) const;
     void DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason, bool nativeRemoval = false);
     void TickNetworkOriginatedCystoidNestTriggerZones(float frameTime);
     void TickDebugCorpsePhantom(float frameTime);
