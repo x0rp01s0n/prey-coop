@@ -410,10 +410,20 @@ bool IsFiniteVec3(const Vec3& value)
 
 bool IsFiniteQuat(const Quat& value)
 {
-    return std::isfinite(value.w) &&
-        std::isfinite(value.v.x) &&
-        std::isfinite(value.v.y) &&
-        std::isfinite(value.v.z);
+    if (!std::isfinite(value.w) ||
+        !std::isfinite(value.v.x) ||
+        !std::isfinite(value.v.y) ||
+        !std::isfinite(value.v.z))
+    {
+        return false;
+    }
+
+    const float lenSq =
+        value.w * value.w +
+        value.v.x * value.v.x +
+        value.v.y * value.v.y +
+        value.v.z * value.v.z;
+    return std::isfinite(lenSq) && lenSq > 1e-6f;
 }
 
 bool IsReasonableScale(const Vec3& value)
@@ -738,10 +748,12 @@ bool SetEntityPhysicsEnabledGuarded(IEntity& entity, bool enabled, std::string& 
 
 bool RotationChangedEnough(const Quat& a, const Quat& b, float epsilon)
 {
-    return std::fabs(a.w - b.w) >= epsilon ||
-        std::fabs(a.v.x - b.v.x) >= epsilon ||
-        std::fabs(a.v.y - b.v.y) >= epsilon ||
-        std::fabs(a.v.z - b.v.z) >= epsilon;
+    const float dot = a.w * b.w + a.v.x * b.v.x + a.v.y * b.v.y + a.v.z * b.v.z;
+    const float sign = dot < 0.0f ? -1.0f : 1.0f;
+    return std::fabs(a.w - sign * b.w) >= epsilon ||
+        std::fabs(a.v.x - sign * b.v.x) >= epsilon ||
+        std::fabs(a.v.y - sign * b.v.y) >= epsilon ||
+        std::fabs(a.v.z - sign * b.v.z) >= epsilon;
 }
 }
 
@@ -800,25 +812,104 @@ void ModMain::BindScriptedCorpse(IEntity& spawner, const SEntityEvent& event)
         return;
     }
 
-    const IEntityClass* entityClass = spawner.GetClass();
-    if (!entityClass || std::string_view(entityClass->GetName()) != "ArkNpcSpawner" ||
-        std::string_view(reinterpret_cast<const char*>(event.nParam[0])) != "SpawnedEntityId")
+    const IEntityClass* entityClass = nullptr;
+    if (!TryGuardedCall(
+            "scripted corpse spawner GetClass",
+            [&spawner]() { return spawner.GetClass(); },
+            entityClass,
+            nullptr) ||
+        !entityClass)
     {
         return;
     }
 
-    const uint64_t sourceGuid = spawner.GetGuid();
+    const char* className = nullptr;
+    if (!TryGuardedCall(
+            "scripted corpse spawner class GetName",
+            [entityClass]() { return entityClass->GetName(); },
+            className,
+            nullptr) ||
+        !className ||
+        std::string_view(className) != "ArkNpcSpawner")
+    {
+        return;
+    }
+
+    bool isSpawnedEntityOutput = false;
+    if (!TryGuardedCall(
+            "scripted corpse script event output name",
+            [&event]()
+            {
+                const char* outputName = reinterpret_cast<const char*>(event.nParam[0]);
+                return outputName && std::string_view(outputName) == "SpawnedEntityId";
+            },
+            isSpawnedEntityOutput,
+            nullptr) ||
+        !isSpawnedEntityOutput)
+    {
+        return;
+    }
+
+    uint64_t sourceGuid = 0;
+    if (!TryGuardedCall(
+            "scripted corpse spawner GetGuid",
+            [&spawner]() -> uint64_t { return spawner.GetGuid(); },
+            sourceGuid,
+            nullptr) ||
+        sourceGuid == 0)
+    {
+        return;
+    }
+
     // The native script event points to the spawner's temporary output value.
-    const EntityId id = *reinterpret_cast<const EntityId*>(event.nParam[2]);
-    IEntity* corpse = sourceGuid && id != INVALID_ENTITYID ? gEnv->pEntitySystem->GetEntity(id) : nullptr;
-    if (!corpse || m_scriptedCorpseKeys.find(id) != m_scriptedCorpseKeys.end())
+    EntityId id = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "scripted corpse spawned entity id",
+            [&event]() { return *reinterpret_cast<const EntityId*>(event.nParam[2]); },
+            id,
+            nullptr) ||
+        id == INVALID_ENTITYID ||
+        m_scriptedCorpseKeys.find(id) != m_scriptedCorpseKeys.end())
+    {
         return;
+    }
 
-    ArkNpc* npc = EntityUtils::GetArkNpc(corpse);
-    if (!npc || !npc->IsDead())
+    IEntity* corpse = nullptr;
+    if (!TryGuardedCall(
+            "scripted corpse GetEntity",
+            [id]() { return gEnv->pEntitySystem->GetEntity(id); },
+            corpse,
+            nullptr) ||
+        !corpse)
+    {
         return;
+    }
 
-    const uint64_t nativeGuid = corpse->GetGuid();
+    bool isDeadNpc = false;
+    if (!TryGuardedCall(
+            "scripted corpse ArkNpc::IsDead",
+            [corpse]()
+            {
+                ArkNpc* npc = EntityUtils::GetArkNpc(corpse);
+                return npc && npc->IsDead();
+            },
+            isDeadNpc,
+            nullptr) ||
+        !isDeadNpc)
+    {
+        return;
+    }
+
+    uint64_t nativeGuid = 0;
+    if (!TryGuardedCall(
+            "scripted corpse GetGuid",
+            [corpse]() -> uint64_t { return corpse->GetGuid(); },
+            nativeGuid,
+            nullptr))
+    {
+        return;
+    }
+
     const uint64_t key = nativeGuid ? nativeGuid : BuildStableCorpseLivePropGuid(sourceGuid);
     const auto [it, inserted] = m_scriptedCorpseRoots.try_emplace(key);
     // Never retarget a GUID-less spawner's key to a different life in the same world.
@@ -843,11 +934,29 @@ void ModMain::NoteScriptedCorpseImpulse(IEntity& entity)
 {
     if (m_scriptedCorpseKeys.empty())
         return;
-    const EntityId entityId = entity.GetId();
+    EntityId entityId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "scripted corpse impulse GetId",
+            [&entity]() { return entity.GetId(); },
+            entityId,
+            nullptr) ||
+        entityId == INVALID_ENTITYID)
+    {
+        return;
+    }
     const auto it = m_scriptedCorpseKeys.find(entityId);
     if (it == m_scriptedCorpseKeys.end() ||
-        m_enemyNetIdsByEntity.find(entityId) != m_enemyNetIdsByEntity.end() ||
-        entity.GetParent())
+        m_enemyNetIdsByEntity.find(entityId) != m_enemyNetIdsByEntity.end())
+    {
+        return;
+    }
+    IEntity* parent = nullptr;
+    if (!TryGuardedCall(
+            "scripted corpse impulse GetParent",
+            [&entity]() { return entity.GetParent(); },
+            parent,
+            nullptr) ||
+        parent)
     {
         return;
     }
@@ -889,27 +998,60 @@ void ModMain::TickScriptedCorpseRoots(float now)
             root.receiving = false;
         if (areaAuthority ? !root.armed : !root.receiving)
             continue;
-        IEntity* corpse = gEnv->pEntitySystem->GetEntity(root.entityId);
-        if (!corpse || corpse->GetParent() || IsLocalPlayerCarryingEntity(root.entityId) ||
+        IEntity* corpse = nullptr;
+        if (!TryGuardedCall(
+                "scripted corpse root GetEntity",
+                [&root]() { return gEnv->pEntitySystem->GetEntity(root.entityId); },
+                corpse,
+                nullptr))
+        {
+            continue;
+        }
+        IEntity* parent = nullptr;
+        if (corpse && !TryGuardedCall(
+                "scripted corpse root GetParent",
+                [corpse]() { return corpse->GetParent(); },
+                parent,
+                nullptr))
+        {
+            continue;
+        }
+        if (!corpse || parent || IsLocalPlayerCarryingEntity(root.entityId) ||
             m_liveProps.find(key) != m_liveProps.end())
         {
             root.armed = root.receiving = false;
             continue;
         }
 
-        IPhysicalEntity* physics = corpse->GetPhysics();
+        IPhysicalEntity* physics = nullptr;
         pe_status_pos nativeRoot;
-        if (!physics || physics->GetType() != PE_ARTICULATED ||
-            physics->GetStatus(&nativeRoot) <= 0 ||
-            !IsFiniteVec3(nativeRoot.pos) || !IsFiniteQuat(nativeRoot.q))
+        bool validPhysicsRoot = false;
+        bool awake = false;
+        if (!TryGuardedCall(
+                "scripted corpse root physics status",
+                [corpse, &physics, &nativeRoot, &awake]()
+                {
+                    physics = corpse->GetPhysics();
+                    if (!physics || physics->GetType() != PE_ARTICULATED ||
+                        physics->GetStatus(&nativeRoot) <= 0)
+                    {
+                        return false;
+                    }
+                    pe_status_awake awakeStatus;
+                    awake = physics->GetStatus(&awakeStatus) > 0;
+                    return true;
+                },
+                validPhysicsRoot,
+                nullptr) ||
+            !validPhysicsRoot ||
+            !IsFiniteVec3(nativeRoot.pos) ||
+            !IsFiniteQuat(nativeRoot.q))
         {
             continue;
         }
 
         const bool moved = (nativeRoot.pos - root.position).GetLengthSquared() >= samePositionSq ||
             RotationChangedEnough(nativeRoot.q, root.rotation, sameRotation);
-        pe_status_awake awakeStatus;
-        const bool awake = physics->GetStatus(&awakeStatus) > 0;
         if (areaAuthority)
         {
             if (root.published && !moved && awake)

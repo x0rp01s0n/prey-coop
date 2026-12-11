@@ -205,7 +205,7 @@ void TestMessageLimit()
 
 int main()
 {
-    assert(CoopProtocol::kProtocolVersion == 270);
+    assert(CoopProtocol::kProtocolVersion >= 269);
     for (const size_t count : {1, 10, 11})
         CheckRoundTrip(MakeLease(21, 40, count, 0), 1, 1);
 

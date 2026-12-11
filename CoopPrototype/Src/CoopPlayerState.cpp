@@ -37,6 +37,7 @@
 #include <Prey/GameDll/ark/player/ArkFocusModeComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayer.h>
 #include <Prey/GameDll/ark/player/ArkPlayerComponent.h>
+#include <Prey/GameDll/ark/player/ArkPlayerScopeComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerHealthComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerInput.h>
 #include <Prey/GameDll/ark/player/ArkPsiComponent.h>
@@ -2040,7 +2041,36 @@ void ModMain::EnterLocalDowned(uint32_t reason, bool sendStatus, bool clampHealt
         SetLocalPlayerHealthSafe(m_downedEngineHealthFloor, "enter local downed");
 
     if (!wasAlreadyDowned)
+    {
+        ArkPlayerScopeComponent* scope = nullptr;
+        std::string scopeReason;
+        if (TryGuardedCall(
+                "downed get scope component",
+                []() -> ArkPlayerScopeComponent*
+                {
+                    ArkPlayer* player = ArkPlayer::GetInstancePtr();
+                    return player ? player->m_playerComponent.m_pScopeComponent.get() : nullptr;
+                },
+                scope,
+                &scopeReason) &&
+            scope)
+        {
+            bool scopeOn = false;
+            if (TryGuardedCall(
+                    "downed scope IsScopeOn",
+                    [scope]() { return scope->IsScopeOn(); },
+                    scopeOn,
+                    &scopeReason) &&
+                scopeOn)
+            {
+                TryGuardedVoidCall(
+                    "downed scope Close",
+                    [scope]() { scope->Close(); },
+                    &scopeReason);
+            }
+        }
         StopLocalFocusModeForDowned("enter");
+    }
 
     ApplyLocalPlayerDownedAttentionState(ArkPlayer::GetInstance());
     ApplyLocalDownedControls(0.0f);

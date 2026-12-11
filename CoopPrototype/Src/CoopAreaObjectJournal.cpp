@@ -93,6 +93,14 @@ bool ReadString(std::string_view line, std::string_view key, std::string& value)
     }
     return false;
 }
+bool IsSupersededByLiveEntry(
+    const CoopProtocol::AreaObjectEventPacket& live,
+    const CoopProtocol::AreaObjectEventPacket& incoming)
+{
+    return live.worldEpoch == incoming.worldEpoch &&
+        live.hostSaveKeyHash == incoming.hostSaveKeyHash &&
+        live.postVersion > incoming.postVersion;
+}
 } // namespace
 
 uint64_t CoopAreaObjectJournal::BuildKey(
@@ -148,7 +156,7 @@ bool CoopAreaObjectJournal::Record(const std::string& levelName, const CoopProto
         packet.eventKind,
         packet.count);
     auto it = m_entries.find(key);
-    if (it != m_entries.end() && it->second.packet.postVersion > packet.postVersion)
+    if (it != m_entries.end() && IsSupersededByLiveEntry(it->second.packet, packet))
         return true;
 
     m_entries[key] = Entry{ levelName, packet };
@@ -283,17 +291,11 @@ bool CoopAreaObjectJournal::ReplayLevelJsonl(
 
         // A live update can arrive while a snapshot waits to be applied.
         const auto latest = m_entries.find(BuildKey(packet.levelId, packet.targetGuid, packet.eventKind, packet.count));
-        if (latest != m_entries.end())
+        if (latest != m_entries.end() && IsSupersededByLiveEntry(latest->second.packet, packet))
         {
-            const auto& live = latest->second.packet;
-            if (packet.sourcePeerHash != 0 && live.sourcePeerHash == packet.sourcePeerHash &&
-                live.worldEpoch == packet.worldEpoch && live.hostSaveKeyHash == packet.hostSaveKeyHash &&
-                live.postVersion > packet.postVersion)
-            {
-                ++stats.duplicates;
-                stats.last = "superseded_by_live_update";
-                continue;
-            }
+            ++stats.duplicates;
+            stats.last = "superseded_by_live_update";
+            continue;
         }
 
         std::string detail;
@@ -305,7 +307,11 @@ bool CoopAreaObjectJournal::ReplayLevelJsonl(
         }
         ++stats.applied;
         stats.last = detail.empty() ? "applied" : detail;
-        Record(rowLevel, packet);
+        if (detail.rfind("ignored_local_operator_dispenser_state_", 0) != 0 &&
+            detail.rfind("kept_local_operator_dispenser_spawn_guid_", 0) != 0)
+        {
+            Record(rowLevel, packet);
+        }
     }
     return input.eof() && stats.rejected == 0;
 }

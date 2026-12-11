@@ -318,6 +318,10 @@ public:
         uint64_t ownerKey,
         const void* ability,
         const char* reason);
+    void RecordSkippedArkNpcAbilityOwnerUnregister(
+        const void* manager,
+        const void* npc,
+        const char* reason);
     bool IsPostLoadNativeQuarantineActive() const;
     bool ShouldBypassArkNpcAbilityPerformHook() const;
     bool IsRuntimeTransitionCleanupPrepared() const { return m_runtimeTransitionCleanupPrepared; }
@@ -325,6 +329,7 @@ public:
     bool ShouldBypassNpcDesireHooksBeforeSession() const;
     bool ShouldTraceNativeEntityLifecycle(EntityId entityId) const;
     void RecordNativeEntityLifecycleTrace(const char* stage, EntityId entityId, ArkNpc* npc, const char* detail);
+    void NoteNativeEnemyKill(EntityId entityId, bool scripted);
     uint64_t BeginNativeEntityRemoveTrace(EntityId entityId, bool forceRemoveNow);
     void EndNativeEntityRemoveTrace(uint64_t previousState);
     void RecordRecyclerGrenadeTrace(const char* stage, EntityId projectileEntityId, EntityId targetEntityId, uint32_t flags, const char* detail);
@@ -444,6 +449,9 @@ public:
     void OnNativeNpcPersistentStatusChanged(ArkNpc* npc, uint32_t statusFlag, bool enabled, const char* stage);
     void OnNativeNpcHackCompleted(ArkNpc* npc, bool wasHacked);
     bool DeferNativeNpcHack(ArkNpc* npc);
+    void OnNativeNpcConsciousnessChanged(EntityId entityId, ArkNpc* npc, bool wasUnconscious);
+    bool DeferNativeNpcStun(EntityId entityId, ArkNpc* npc, EntityId instigatorId, float duration);
+    void OnNativeNpcStunChanged(EntityId entityId, ArkNpc* npc, EntityId instigatorId, float duration, bool starting);
     void RecordPsiFxSniper(std::string event);
     bool MarkLocalGooResultSource(EntityId projectileEntityId, const char* reason);
     bool TryCorrectRemoteGooFinalTransform(CArkProjectileGoo* goo, EntityId projectileEntityId, const char* reason, bool logTrace = true);
@@ -990,6 +998,8 @@ private:
         // Set only by the native removal callback and consumed by an
         // immediate same-position Mimic body replacement.
         float mimicReplacementOrphanUntilSeconds = -1000.0f;
+        bool nativeScriptedKillPending = false;
+        EntityId pendingNativeRemovalId = INVALID_ENTITYID;
         float remoteSpeed = 0.0f;
         float localNativeMoveSpeed = 0.0f;
         float localNativeMovementSeconds = 0.0f;
@@ -1171,6 +1181,9 @@ private:
         uint64_t authorityOwnerAccountToken = 0;
         uint32_t authorityEpoch = 1;
         uint32_t remoteAuthorityLastSequence = 0;
+        uint64_t previousAuthorityOwnerAccountToken = 0;
+        uint32_t previousAuthorityEpoch = 0;
+        uint32_t previousAuthorityLastSequence = 0;
         std::unordered_map<uint64_t, AttentionCandidateState> attentionCandidates;
         bool remoteTransformNeedsAuthoritySnap = false;
         bool localNativeMannequinResolved = false;
@@ -1266,6 +1279,9 @@ private:
         Quat rotation = Quat::CreateIdentity();
         CoopProtocol::TestMimicStatePacket statePacket = {};
         bool hasStatePacket = false;
+        uint32_t scriptedKillReplayAttempts = 0;
+        float scriptedKillRetryCooldownSeconds = 0.0f;
+        bool scriptedKillReplayExhausted = false;
     };
 
     struct OperatorLaserBinding
@@ -1697,7 +1713,16 @@ public:
     void ObserveLocalDialogueActivity(uint64_t dialogueId, uint64_t lineId, const char* reason);
     void OnLocalDialogueCompleted(uint64_t dialogueId, bool complete, const char* reason);
     void OnLocalStoryConditionStateChanged(ArkGameStateConditionManager* manager, uint16_t eventKind, uint64_t id, int count, bool changed, const char* reason);
+    bool CanPlayNativeCookIntro(uint16_t nodeId = 0) const;
+    void RecordLocalCookIntroNodePlayed(uint16_t nodeId);
+    bool IsCookIntroDialogue(uint64_t ruleId) const;
     void OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason);
+    void SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer);
+    void ResetCoralQuestScans(ArkObjectiveComponent* component);
+    bool RecordCoralQuestScan(uint64_t markerGuid, bool remote);
+    void SerializeGatheringEchoesSamples(ArkObjectiveComponent* component, TSerialize serializer);
+    void ResetGatheringEchoesSamples(ArkObjectiveComponent* component);
+    bool RecordGatheringEchoesSample(uint64_t sampleId, bool remote);
     bool OnLocalMainLiftOutageRemoteEvent(uint64_t id, const char* name);
     void OnLocalStoryUtilityStateChanged(ArkUtilityComponent* component, uint16_t eventKind, uint64_t id, bool value, bool changed, const char* reason);
     void OnLocalStoryReadableCollected(void* component, uint16_t eventKind, uint64_t id, bool changed, const char* reason);
@@ -1879,6 +1904,8 @@ private:
     bool BuildTestMimicSpawnPacket(CoopProtocol::TestMimicSpawnPacket& packet, const Vec3& position, const Quat& rotation, uint32_t flags);
     bool BuildTestMimicStatePacket(CoopProtocol::TestMimicStatePacket& packet);
     bool BuildEnemyStatePacket(EnemyAuthorityState& state, CoopProtocol::TestMimicStatePacket& packet);
+    bool HasCommittedEnemyDeath(uint64_t netId, uint64_t stableEnemyId, uint64_t archetypeId) const;
+    bool SuppressLivingEnemyStateAfterDeath(const CoopProtocol::TestMimicStatePacket& packet);
     bool BuildEnemyDamageRequestPacket(
         CoopProtocol::EnemyDamageRequestPacket& packet,
         const HitInfo& hitInfo,
@@ -2003,7 +2030,7 @@ private:
     void HandleRemotePlayerDamage(const CoopProtocol::RemotePlayerDamagePacket& packet);
     void HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet);
     void HandleTestMimicSpawn(const CoopProtocol::TestMimicSpawnPacket& packet);
-    void HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet);
+    void HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet, bool reliable);
     void HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet);
     void HandleCorpsePhantomRequest(const CoopProtocol::CorpsePhantomRequestPacket& packet);
     void HandleSharedDrop(const CoopProtocol::SharedDropPacket& packet);
@@ -2013,6 +2040,14 @@ private:
     void HandleTimeDilation(const CoopProtocol::TimeDilationPacket& packet);
     void HandleEnemyDamageRequest(const CoopProtocol::EnemyDamageRequestPacket& packet);
     void HandleEnemyInteraction(const CoopProtocol::EnemyInteractionPacket& packet);
+    void HandleNpcConsciousness(const CoopProtocol::NpcConsciousnessPacket& packet);
+    uint64_t GetNpcConsciousnessIdentity(IEntity& entity, const ArkNpc& npc, uint64_t archetypeId) const;
+    IEntity* ResolveNpcConsciousnessTarget(const CoopProtocol::NpcConsciousnessPacket& packet);
+    uint64_t GetNpcConsciousnessAuthority(IEntity& entity) const;
+    bool ApplyNativeNpcConsciousness(IEntity& entity, bool unconscious, bool suppressStoryEvents = true);
+    bool ApplyNativeNpcStun(IEntity& entity, const CoopProtocol::NpcConsciousnessPacket& packet);
+    IEntity* BuildNpcConsciousnessPacket(EntityId entityId, ArkNpc* npc, CoopProtocol::NpcConsciousnessPacket& packet);
+    bool SendNpcConsciousness(const CoopProtocol::NpcConsciousnessPacket& packet);
     bool SendEnemyInteractionTo(const CoopProtocol::EnemyInteractionPacket& packet, uint64_t targetAccountToken);
     void TickPendingEnemyInteractions();
     bool ApplyNativeEnemyHack(EnemyAuthorityState& state, bool applyIfMissing = true);
@@ -2043,6 +2078,19 @@ private:
     bool IsLocalPlayerInsideMainLiftShaft() const;
     void TickMainLiftOutageEvent(float frameTime);
     void TickMainLiftPassengerCarry(float frameTime);
+    bool TryGetLobbyMainLiftWorldPosition(Vec3& outPosition) const;
+    bool IsRemoteMainLiftPresentationSettledAtPosition(
+        const Vec3& liftPosition,
+        bool hasLiftPosition) const;
+    bool IsRemoteMainLiftPresentationSettled() const;
+    void ClearRemoteMainLiftPresentation(
+        const char* eventReason,
+        bool clearPendingTransit = false);
+    void TickRemoteMainLiftPresentationState(
+        const Vec3& liftPosition,
+        bool hasLastPosition,
+        bool liftMoving,
+        float frameTime);
     void TickKnownKioskActionRecovery(float frameTime);
     bool ApplyAreaObjectWorkstationView(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail);
     bool ApplyAreaObjectWorkstationUtilityPressed(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail);
@@ -2050,6 +2098,7 @@ private:
     bool IsLocalStoryKeyCodeComponent(const ArkKeyCodeComponent* component) const;
     bool IsLocalStoryFabricationPlanComponent(const ArkFabricationPlanComponent* component) const;
     bool IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* component) const;
+    void ApplyPendingCoralQuestScans();
     bool IsLocalStoryUtilityComponent(const ArkUtilityComponent* component) const;
     bool IsLocalStoryReadableComponent(const void* component, uint16_t eventKind) const;
     bool IsLocalStoryRosterComponent(const ArkRosterComponent* component) const;
@@ -2171,6 +2220,7 @@ private:
         const Quat* rotation,
         const CoopProtocol::TestMimicStatePacket* deathPacket,
         const char* reason);
+    bool ReplayNativeScriptedEnemyKill(EntityId entityId);
     void TickPendingEnemyDeathCommits(float frameTime);
     bool BuildDialogueLeasePacket(
         CoopProtocol::DialogueLease& packet,
@@ -2468,7 +2518,8 @@ private:
     bool ShouldSuppressNetworkOriginatedCystoidExplode(EntityId entityId, const Vec3& position, const char* reason);
     bool ShouldSuppressLocalCystoidExplodeForNetworkNest(const Vec3& position, const char* reason);
     bool ShouldSuppressRemoteCystoidChildState(uint64_t archetypeId, const Vec3& position, const char* reason);
-    void DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason);
+    EntityId FindUnboundNativeEnemyForRemoval(uint64_t enemyNetId) const;
+    void DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason, bool nativeRemoval = false);
     void TickNetworkOriginatedCystoidNestTriggerZones(float frameTime);
     void TickDebugCorpsePhantom(float frameTime);
     void TickPendingDebugEnemyAbility(float frameTime);
@@ -2771,6 +2822,7 @@ private:
     EnemyAuthorityState* FindEnemyAuthorityByNetId(uint64_t netId);
     EnemyAuthorityState& EnsureEnemyAuthorityState(IEntity& entity);
     uint64_t ResolveEnemyStableId(IEntity& entity, uint64_t archetypeId, uint64_t nativeGuid) const;
+    bool HasNativeEnemyScriptListener(EntityId entityId) const;
     uint32_t BuildEnemyRosterFlags(IEntity& entity) const;
     bool EnsureEnemyRosterAnnounced(EnemyAuthorityState& state, const char* failurePrefix);
     bool ValidateEnemyPoseRoster(const CoopProtocol::TestMimicStatePacket& packet, EnemyRosterRecord*& outRecord);
@@ -2793,7 +2845,8 @@ private:
         const Vec3& position,
         const Quat& rotation,
         uint64_t sourceGuid,
-        EnemyBindMode mode);
+        EnemyBindMode mode,
+        bool allowCommittedDeathBind = false);
     IEntity* SpawnDebugEnemyAt(uint64_t archetypeId, const Vec3& position, const Quat& rotation, const char* name);
     void SyncRemoteEnemyMovementDesire(
         IEntity& entity,
@@ -2860,7 +2913,7 @@ private:
     void TickRemoteEnemySmoothing(float frameTime, float realFrameTime);
     bool IsLocalPlayerAuthorityBlockedByModalState() const;
     bool SendClientEnemyAuthorityStateNow(EnemyAuthorityState& state, uint32_t sourceFlags, const char* failurePrefix);
-    void HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol::TestMimicStatePacket& packet);
+    void HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol::TestMimicStatePacket& packet, bool reliable);
     bool UpdateEnemyAttentionCandidate(
         EnemyAuthorityState& state,
         uint64_t accountToken,
@@ -2886,6 +2939,7 @@ private:
     void ApplyMimicStateToPuppet(const CoopProtocol::TestMimicStatePacket& packet);
     void ApplyEnemyStateToPuppet(const CoopProtocol::TestMimicStatePacket& packet);
     bool ApplyEnemyDamageRequestToHost(const CoopProtocol::EnemyDamageRequestPacket& packet);
+    bool QueueLocalEnemyNativeKillPresentation(EnemyAuthorityState& state, IEntity& entity, const char* reason);
     bool QueueLocalEnemyDeathPresentation(
         EnemyAuthorityState& state,
         IEntity& entity,
@@ -3262,6 +3316,9 @@ private:
     std::string m_lastStoryEvent = "-";
     std::unordered_set<uint64_t> m_appliedStoryEventIds;
     std::unordered_map<uint64_t, uint32_t> m_storyRemoteEventCounts;
+    bool m_mirroringCookIntro = false;
+    bool m_cookIntroStartedByRemote = false;
+    std::unordered_set<uint16_t> m_cookIntroLocalNodesFired;
     bool m_applyingRemoteStoryEvent = false;
     bool m_applyingRemoteCorpsePhantomResult = false;
     bool m_debugCorpsePhantomPending = false;
@@ -3389,6 +3446,8 @@ private:
     Vec3 m_remoteMainLiftVelocity = Vec3(ZERO);
     float m_remoteMainLiftLastPacketTime = -1000.0f;
     float m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+    float m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+    float m_remoteMainLiftPresentationStalledSeconds = 0.0f;
     uint32_t m_remoteMainLiftPresentationFrames = 0;
     std::string m_lastRemoteMainLiftPresentationEvent = "-";
     bool m_pendingRemoteMainLiftTransit = false;
@@ -3492,9 +3551,16 @@ private:
     struct PendingStoryEvent
     {
         CoopProtocol::StoryEventPacket packet;
-        bool keepUntilArea;
+        bool keepUntilArea = false;
+        uint16_t retryCount = 0;
     };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
+    uint16_t m_activePendingStoryRetryCount = 0;
+    int m_coralQuestScans = 0;
+    int m_pendingCoralQuestScans = 0;
+    uint32_t m_pendingCoralQuestScansEpoch = 0;
+    int m_gatheringEchoesSamples = 0;
+    uint32_t m_cargoBayExitReplayEpoch = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
     std::string m_lastDialogueLeaseEvent = "-";
@@ -3520,6 +3586,7 @@ private:
     bool m_applyingRemoteEnemyProjectileEvent = false;
     bool m_applyingRemoteEnemyAbilityFxEvent = false;
     bool m_applyingRemoteEnemyDeathCommit = false;
+    EntityId m_remoteNpcConsciousnessEntity = INVALID_ENTITYID;
     uint32_t m_remoteCystoidNestTriggerDepth = 0;
     std::vector<NetworkOriginatedCystoidNestZone> m_networkOriginatedCystoidNestZones;
     std::vector<NetworkOriginatedCystoidEntity> m_networkOriginatedCystoidEntities;
@@ -3528,6 +3595,7 @@ private:
     bool m_applyingRemoteEnemyGlooState = false;
     bool m_applyingRemoteEnemyPersistentStatus = false;
     uint32_t m_enemyInteractionSequence = 0;
+    uint32_t m_npcConsciousnessSequence = 0;
     uint32_t m_remoteProxyTransformWriteDepth = 0;
     uint32_t m_remoteEnemyTransformWriteDepth = 0;
     std::unordered_set<EntityId> m_remoteGooResultEntityIds;
