@@ -25171,8 +25171,9 @@ void ModMain::BindDialogueRuntimeId(
     uint64_t runtimeId,
     uint64_t storyId)
 {
+    // Later rules in the same conversation must release its original lease.
     if (runtimeId != 0 && storyId != 0)
-        m_dialogueStoryIdByRuntimeId[runtimeId] = storyId;
+        m_dialogueStoryIdByRuntimeId.try_emplace(runtimeId, storyId);
 }
 
 uint64_t ModMain::ResolveDialogueStoryId(
@@ -25299,7 +25300,8 @@ ArkSpeakerBase_TriggerRule_CoopHook(
     bool isLiveAudio,
     int priority)
 {
-    bool remoteContinuation = false;
+    const bool replayingRemoteAtEntry = gMod && gMod->IsReplayingRemoteDialogue();
+    uint64_t previousRemoteRuntimeId = 0;
 
     if (gMod && speaker)
     {
@@ -25330,14 +25332,10 @@ ArkSpeakerBase_TriggerRule_CoopHook(
                 nullptr);
         }
 
-        remoteContinuation =
-            gMod->IsReplayingRemoteDialogue() ||
-            gMod->IsRemoteDialogueRuntimeId(
-                currentRuntimeId);
+        if (gMod->IsRemoteDialogueRuntimeId(currentRuntimeId))
+            previousRemoteRuntimeId = currentRuntimeId;
 
-        if (currentConversation &&
-            gMod->IsRemoteDialogueRuntimeId(
-                currentRuntimeId) &&
+        if (previousRemoteRuntimeId != 0 &&
             gMod->ShouldSuppressRemoteDialogueRetrigger(
                 ruleId))
         {
@@ -25391,7 +25389,9 @@ ArkSpeakerBase_TriggerRule_CoopHook(
 
     if (conversation &&
         gMod &&
-        !remoteContinuation &&
+        !replayingRemoteAtEntry &&
+        resultRuntimeId != 0 &&
+        (previousRemoteRuntimeId == 0 || resultRuntimeId != previousRemoteRuntimeId) &&
         !gMod->IsCookIntroDialogue(ruleId) &&
         !gMod->IsReplayingRemoteDialogue() &&
         !gMod->IsRemoteDialogueRuntimeId(
@@ -25598,12 +25598,6 @@ static bool ArkSpeakerBase_PlayResponse_Hook(
     {
         return result;
     }
-
-    if (gMod && storyConversationId != 0)
-    {
-        gMod->m_lastActiveStoryConversationId = storyConversationId;
-    }
-
     if (runtimeConversationId != 0 && storyConversationId != 0)
     {
         gMod->BindDialogueRuntimeId(
@@ -25611,8 +25605,18 @@ static bool ArkSpeakerBase_PlayResponse_Hook(
             storyConversationId);
     }
 
+    const uint64_t leaseStoryId =
+        runtimeConversationId != 0
+            ? gMod->ResolveDialogueStoryId(runtimeConversationId)
+            : storyConversationId;
+
+    if (gMod && leaseStoryId != 0)
+    {
+        gMod->m_lastActiveStoryConversationId = leaseStoryId;
+    }
+
     gMod->ObserveLocalDialogueActivity(
-        storyConversationId,
+        leaseStoryId,
         responseId,
         "ArkSpeakerBase::PlayResponse");
 

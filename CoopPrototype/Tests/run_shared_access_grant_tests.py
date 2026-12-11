@@ -559,10 +559,19 @@ struct ModMain
     {
         observedDialogueTriggers.push_back(ruleId);
     }
-    uint64_t ResolveDialogueStoryId(uint64_t runtimeId) const { return runtimeId; }
+    std::unordered_map<uint64_t, uint64_t> m_dialogueStoryIdByRuntimeId;
+    uint64_t ResolveDialogueStoryId(uint64_t runtimeId) const
+    {
+        const auto it = m_dialogueStoryIdByRuntimeId.find(runtimeId);
+        return it != m_dialogueStoryIdByRuntimeId.end() ? it->second : runtimeId;
+    }
     void OnLocalDialogueCompleted(uint64_t, bool, const char*) {}
-    void ForgetDialogueRuntimeId(uint64_t) {}
-    void BindDialogueRuntimeId(uint64_t, uint64_t) {}
+    void ForgetDialogueRuntimeId(uint64_t runtimeId) { m_dialogueStoryIdByRuntimeId.erase(runtimeId); }
+    void BindDialogueRuntimeId(uint64_t runtimeId, uint64_t storyId)
+    {
+        if (runtimeId != 0 && storyId != 0)
+            m_dialogueStoryIdByRuntimeId.emplace(runtimeId, storyId);
+    }
     void ObserveLocalDialogueActivity(uint64_t dialogueId, uint64_t, const char*)
     {
         observedDialogueActivities.push_back(dialogueId);
