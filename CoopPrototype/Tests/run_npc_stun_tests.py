@@ -25,12 +25,14 @@ void Shoot(Fixture& owner, Fixture& shooter, uint64_t shooterAccount)
     owner.Activate();
     owner.mod.HandleNpcConsciousness(shooter.mod.sent[0]);
     assert(owner.npc.IsStunned() && owner.npc.nativeStarts == 1 && owner.npc.lastInstigator == 24);
+    assert(!owner.mod.lastStunStoryEventSuppressed);
     assert(owner.mod.sent.size() == 1 && owner.mod.sent[0].command == Command::StartStun);
     assert(owner.mod.sent[0].instigatorAccountToken == shooterAccount);
 
     shooter.Activate();
     shooter.mod.HandleNpcConsciousness(owner.mod.sent[0]);
     assert(shooter.npc.IsStunned() && shooter.npc.nativeStarts == 1);
+    assert(shooter.mod.lastStunStoryEventSuppressed);
     assert(shooter.npc.lastInstigator == shooter.playerEntity.GetId());
     assert(shooter.mod.sent.size() == 1); // Replay cannot request a second stun.
 }
@@ -118,6 +120,100 @@ int main()
     assert(offline.npc.IsStunned() && offline.mod.sent.empty());
     offline.npc.StopStun();
     assert(!offline.npc.IsStunned() && offline.mod.sent.empty());
+
+    // Non-player / environmental stun (instigatorId == 0 or junction/EMP entity) on non-owner:
+    // defer locally and forward ReportStun with instigatorAccountToken == 0 to authority.
+    Fixture envOwner;
+    Fixture envObserver;
+    envObserver.BeClient();
+    Bind(envOwner, host);
+    Bind(envObserver, host);
+    envOwner.mod.m_activePacketSourceAccountToken = client;
+    envOwner.mod.m_remotePeers[client].proxyEntityId = 24;
+
+    envObserver.Activate();
+    envObserver.npc.StartStun(0, 5.0f);
+    assert(!envObserver.npc.IsStunned() && envObserver.npc.nativeStarts == 0);
+    assert(envObserver.mod.sent.size() == 1 && envObserver.mod.sent[0].command == Command::ReportStun);
+    assert(envObserver.mod.sent[0].instigatorAccountToken == 0);
+    assert(envObserver.mod.sent[0].sequence == 1);
+
+    envOwner.Activate();
+    envOwner.mod.HandleNpcConsciousness(envObserver.mod.sent[0]);
+    assert(envOwner.npc.IsStunned() && envOwner.npc.nativeStarts == 1 && envOwner.npc.lastInstigator == 0);
+    assert(!envOwner.mod.lastStunStoryEventSuppressed);
+    assert(envOwner.mod.sent.size() == 1 && envOwner.mod.sent[0].command == Command::StartStun);
+    assert(envOwner.mod.sent[0].instigatorAccountToken == 0);
+
+    envObserver.Activate();
+    envObserver.mod.HandleNpcConsciousness(envOwner.mod.sent[0]);
+    assert(envObserver.npc.IsStunned() && envObserver.npc.nativeStarts == 1 && envObserver.npc.lastInstigator == 0);
+    assert(envObserver.mod.lastStunStoryEventSuppressed);
+    assert(envObserver.mod.sent.size() == 1);
+
+    // Non-player entity instigator (e.g. electrical junction/turret entityId 999) on stun-immune enemy:
+    // observer defers locally, authority rejects because canStun == false, observer stays unstunned.
+    Fixture immuneOwner;
+    Fixture immuneObserver;
+    immuneObserver.BeClient();
+    Bind(immuneOwner, host);
+    Bind(immuneObserver, host);
+    immuneOwner.npc.canStun = false;
+    immuneOwner.mod.m_activePacketSourceAccountToken = client;
+
+    immuneObserver.Activate();
+    immuneObserver.npc.StartStun(999, 4.0f);
+    assert(!immuneObserver.npc.IsStunned() && immuneObserver.npc.nativeStarts == 0);
+    assert(immuneObserver.mod.sent.size() == 1 && immuneObserver.mod.sent[0].command == Command::ReportStun);
+    assert(immuneObserver.mod.sent[0].instigatorAccountToken == 0);
+
+    immuneOwner.Activate();
+    immuneOwner.mod.HandleNpcConsciousness(immuneObserver.mod.sent[0]);
+    assert(!immuneOwner.npc.IsStunned() && immuneOwner.npc.nativeStarts == 1 && immuneOwner.mod.sent.empty());
+
+    // Forged instigatorAccountToken on ReportStun is clamped to 0 by authority.
+    auto forged = immuneObserver.mod.sent[0];
+    forged.instigatorAccountToken = otherPeer;
+    Fixture clampOwner;
+    Bind(clampOwner, host);
+    clampOwner.mod.m_activePacketSourceAccountToken = client;
+    clampOwner.mod.m_remotePeers[otherPeer].proxyEntityId = 99;
+    clampOwner.Activate();
+    clampOwner.mod.HandleNpcConsciousness(forged);
+    assert(clampOwner.npc.IsStunned() && clampOwner.npc.lastInstigator == 0);
+    assert(clampOwner.mod.sent.size() == 1 && clampOwner.mod.sent[0].instigatorAccountToken == 0);
+
+    // Non-positive and non-finite stun durations must be rejected everywhere.
+    Fixture badDurOwner;
+    Fixture badDurObserver;
+    badDurObserver.BeClient();
+    Bind(badDurOwner, host);
+    Bind(badDurObserver, host);
+    badDurObserver.Activate();
+    assert(!badDurObserver.mod.DeferNativeNpcStun(badDurObserver.actor.id, &badDurObserver.npc, badDurObserver.playerEntity.GetId(), 0.0f));
+    assert(!badDurObserver.mod.DeferNativeNpcStun(badDurObserver.actor.id, &badDurObserver.npc, badDurObserver.playerEntity.GetId(), -3.0f));
+    assert(!badDurObserver.mod.DeferNativeNpcStun(badDurObserver.actor.id, &badDurObserver.npc, badDurObserver.playerEntity.GetId(), std::nanf("")));
+    assert(badDurObserver.mod.sent.empty());
+
+    badDurOwner.Activate();
+    badDurOwner.npc.StartStun(badDurOwner.playerEntity.GetId(), 0.0f);
+    badDurOwner.npc.StartStun(badDurOwner.playerEntity.GetId(), -2.0f);
+    badDurOwner.npc.StartStun(badDurOwner.playerEntity.GetId(), std::nanf(""));
+    assert(!badDurOwner.npc.IsStunned() && badDurOwner.mod.sent.empty());
+
+    auto badPacket = Event(Command::ReportStun);
+    badPacket.stunDuration = 0.0f;
+    badDurOwner.mod.HandleNpcConsciousness(badPacket);
+    badPacket.stunDuration = -1.0f;
+    badDurOwner.mod.HandleNpcConsciousness(badPacket);
+    badPacket.stunDuration = std::nanf("");
+    badDurOwner.mod.HandleNpcConsciousness(badPacket);
+    badPacket.command = Command::StartStun;
+    badPacket.stunDuration = 0.0f;
+    badDurObserver.Activate();
+    badDurObserver.mod.HandleNpcConsciousness(badPacket);
+    assert(!badDurOwner.npc.IsStunned() && !badDurObserver.npc.IsStunned());
+    assert(badDurOwner.mod.sent.empty() && badDurObserver.mod.sent.empty());
 }
 """, "stun")
     print("NPC stun: owner and non-owner hits, refresh, recovery, old owner, and cleared state checks passed")

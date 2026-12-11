@@ -33032,12 +33032,12 @@ void ModMain::InitHooks()
     s_hookPhysicsActionImpulseFlow.SetHookFunc(&PhysicsActionImpulseFlow_ProcessEvent_Hook);
 
     s_hookArkNpcOnKill.SetHookFunc(&ArkNpc_OnKill_LifecycleTrace_Hook);
+    s_hookArkNpcMakeUnconscious.SetHookFunc(&ArkNpc_MakeUnconscious_LifecycleTrace_Hook);
+    s_hookArkNpcMakeConscious.SetHookFunc(&ArkNpc_MakeConscious_LifecycleTrace_Hook);
+    s_hookArkNpcStartStun.SetHookFunc(&ArkNpc_StartStun_ProxyGuard_Hook);
+    s_hookArkNpcStopStun.SetHookFunc(&ArkNpc_StopStun_Hook);
     if (!EnvFlagEnabled("COOP_DISABLE_PROXY_NPC_STATE_GUARD"))
     {
-        s_hookArkNpcMakeUnconscious.SetHookFunc(&ArkNpc_MakeUnconscious_LifecycleTrace_Hook);
-        s_hookArkNpcMakeConscious.SetHookFunc(&ArkNpc_MakeConscious_LifecycleTrace_Hook);
-        s_hookArkNpcStartStun.SetHookFunc(&ArkNpc_StartStun_ProxyGuard_Hook);
-        s_hookArkNpcStopStun.SetHookFunc(&ArkNpc_StopStun_Hook);
         s_hookArkNpcRagdoll.SetHookFunc(&ArkNpc_Ragdoll_CoopAuthority_Hook);
         s_hookArkNpcPushIndefiniteRagdoll.SetHookFunc(&ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook);
         s_hookArkNpcStartGlooEffects.SetHookFunc(&ArkNpc_StartGlooEffects_Hook);
@@ -33055,11 +33055,6 @@ void ModMain::InitHooks()
 
     if (!EnvFlagEnabled("COOP_DISABLE_NATIVE_ENTITY_LIFECYCLE_TRACE_HOOKS"))
     {
-        if (EnvFlagEnabled("COOP_DISABLE_PROXY_NPC_STATE_GUARD"))
-        {
-            s_hookArkNpcMakeUnconscious.SetHookFunc(&ArkNpc_MakeUnconscious_LifecycleTrace_Hook);
-            s_hookArkNpcMakeConscious.SetHookFunc(&ArkNpc_MakeConscious_LifecycleTrace_Hook);
-        }
         s_hookArkNpcStartInstantDeath.SetHookFunc(&ArkNpc_StartInstantDeath_LifecycleTrace_Hook);
         s_hookArkNpcStartEnergizedDeath.SetHookFunc(&ArkNpc_StartEnergizedDeath_LifecycleTrace_Hook);
         s_hookArkNpcOnRecycled.SetHookFunc(&ArkNpc_OnRecycled_LifecycleTrace_Hook);
@@ -70308,7 +70303,7 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::NpcConsciousness:
     {
-        CoopProtocol::NpcConsciousnessPacket packet;
+        CoopProtocol::NpcConsciousnessPacket packet{};
         if (CopyReliablePayload(payload, payloadSize, packet) && IsEnemyReplicationGameplayReady())
             HandleNpcConsciousness(packet);
         return;

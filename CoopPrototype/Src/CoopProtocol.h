@@ -8,7 +8,7 @@
 namespace CoopProtocol
 {
 constexpr uint32_t kPacketMagic = 0x504F4F43; // "COOP" on little endian
-constexpr uint16_t kProtocolVersion = 270;
+constexpr uint16_t kProtocolVersion = 271;
 constexpr uint32_t kModBuild = 20260725;
 constexpr size_t kUsernameSize = 32;
 constexpr size_t kPasswordSize = 32;
@@ -848,7 +848,10 @@ struct NpcConsciousnessPacket
     uint64_t levelId = 0;
     uint64_t stableEnemyId = 0;
     uint64_t archetypeId = 0;
+    uint64_t entityGuid = 0;
+    uint64_t characterId = 0;
     NpcConsciousnessCommand command = NpcConsciousnessCommand::SetUnconscious;
+    uint16_t reserved = 0;
     float stunDuration = 0.0f;
     uint64_t instigatorAccountToken = 0;
 };
@@ -1655,6 +1658,7 @@ static_assert(sizeof(TestMimicSpawnPacket) <= kMaxPacketSize);
 static_assert(sizeof(TestMimicStatePacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyStateWirePacket) == 150);
 static_assert(sizeof(EnemyInteractionPacket) <= kReliablePayloadSize);
+static_assert(sizeof(NpcConsciousnessPacket) == 72);
 static_assert(sizeof(NpcConsciousnessPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyStateWirePacket) < sizeof(TestMimicStatePacket));
 static_assert(sizeof(EnemyDamageRequestPacket) <= kMaxPacketSize);

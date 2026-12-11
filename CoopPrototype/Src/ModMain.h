@@ -2026,7 +2026,7 @@ private:
     uint64_t GetNpcConsciousnessIdentity(IEntity& entity, const ArkNpc& npc, uint64_t archetypeId) const;
     IEntity* ResolveNpcConsciousnessTarget(const CoopProtocol::NpcConsciousnessPacket& packet);
     uint64_t GetNpcConsciousnessAuthority(IEntity& entity) const;
-    bool ApplyNativeNpcConsciousness(IEntity& entity, bool unconscious);
+    bool ApplyNativeNpcConsciousness(IEntity& entity, bool unconscious, bool suppressStoryEvents = true);
     bool ApplyNativeNpcStun(IEntity& entity, const CoopProtocol::NpcConsciousnessPacket& packet);
     IEntity* BuildNpcConsciousnessPacket(EntityId entityId, ArkNpc* npc, CoopProtocol::NpcConsciousnessPacket& packet);
     bool SendNpcConsciousness(const CoopProtocol::NpcConsciousnessPacket& packet);
@@ -3551,6 +3551,7 @@ private:
     bool m_applyingRemoteEnemyGlooState = false;
     bool m_applyingRemoteEnemyPersistentStatus = false;
     uint32_t m_enemyInteractionSequence = 0;
+    uint32_t m_npcConsciousnessSequence = 0;
     uint32_t m_remoteProxyTransformWriteDepth = 0;
     uint32_t m_remoteEnemyTransformWriteDepth = 0;
     std::unordered_set<EntityId> m_remoteGooResultEntityIds;
