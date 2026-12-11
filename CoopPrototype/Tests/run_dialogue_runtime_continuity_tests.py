@@ -103,6 +103,7 @@ struct ModMain
     void ForgetDialogueRuntimeId(uint64_t runtimeId);
     void ObserveLocalDialogueActivity(uint64_t dialogueId, uint64_t lineId, const char* reason);
     bool IsReplayingRemoteDialogue() const { return replaying; }
+    bool IsCookIntroDialogue(uint64_t) const { return false; }
     uint64_t GetLocalAccountToken() const { return localAccountToken; }
     bool ShouldSuppressRemoteDialogueRetrigger(uint64_t rule) const { return rule == duplicateRule; }
     void RememberDialogueSpeakerForHook(ArkSpeakerBase*, const char*) {}
