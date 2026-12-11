@@ -430,10 +430,15 @@ constexpr uint64_t kCargoBayTransitionsGraph = 0x4A897E55FC21B6ECULL;
 constexpr char kPowerPlantLevel[] = "campaign/engineering/powersource";
 constexpr char kLifeSupportLevel[] = "campaign/engineering/lifesupport";
 constexpr char kArboretumLevel[] = "campaign/executive/arboretum";
+constexpr char kCrewQuartersLevel[] = "campaign/executive/crewfacilities";
 constexpr char kHardwareLabsLevel[] = "campaign/research/prototype";
 constexpr char kPsychotronicsLevel[] = "campaign/research/psychotronics";
 constexpr char kShuttleBayLevel[] = "campaign/research/shuttlebay";
 constexpr char kExteriorLevel[] = "campaign/station/exterior";
+constexpr uint64_t kCookRequestObjective = 844024417275569870ULL;
+constexpr uint64_t kFindRegulatorTask = 844024417276246077ULL;
+constexpr uint64_t kInstallRegulatorTask = 844024417276408230ULL;
+constexpr uint64_t kRepairRegulatorTask = 12889009725028455841ULL;
 constexpr int kDeepStorageLockdownToken = 362247578;
 constexpr int kReactorRebootedToken = 1105212212;
 constexpr int kPowerPlantRebootedToken = 1781841433;
@@ -3648,6 +3653,53 @@ bool IsReactorCompletionStoryEvent(const CoopProtocol::StoryEventPacket& packet)
     return IsReactorCompletionStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
 }
 
+bool IsCookRegulatorStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId == HashNormalizedLevelName(kArboretumLevel))
+    {
+        // Share the two journal changes from the greenhouse pickup, not the physical regulator.
+        return (eventKind == CoopProtocol::kStoryEventTaskCompleted && targetId == kFindRegulatorTask &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED)) ||
+            (eventKind == CoopProtocol::kStoryEventTaskActivated && targetId == kInstallRegulatorTask &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE));
+    }
+
+    if (levelId == HashNormalizedLevelName(kCrewQuartersLevel))
+    {
+        // Share Crew Quarters regulator install/repair progress and Cook quest completion/failure
+        // so peers in other areas do not stay stuck on obsolete regulator tasks.
+        switch (eventKind)
+        {
+        case CoopProtocol::kStoryEventTaskCompleted:
+            return (targetId == kInstallRegulatorTask || targetId == kRepairRegulatorTask) &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED);
+        case CoopProtocol::kStoryEventTaskDeactivated:
+            return (targetId == kFindRegulatorTask || targetId == kRepairRegulatorTask) &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::INACTIVE);
+        case CoopProtocol::kStoryEventTaskFailed:
+            return (targetId == kFindRegulatorTask ||
+                    targetId == kInstallRegulatorTask ||
+                    targetId == kRepairRegulatorTask) &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::FAILED);
+        case CoopProtocol::kStoryEventObjectiveCompleted:
+            return targetId == kCookRequestObjective &&
+                count == static_cast<int32_t>(EArkObjectiveState::COMPLETED);
+        case CoopProtocol::kStoryEventObjectiveFailed:
+            return targetId == kCookRequestObjective &&
+                count == static_cast<int32_t>(EArkObjectiveState::FAILED);
+        default:
+            return false;
+        }
+    }
+
+    return false;
+}
+
+bool IsCookRegulatorStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsCookRegulatorStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
+}
+
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
 {
     if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
@@ -3657,6 +3709,7 @@ bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_
     std::memcpy(&packet, payload, sizeof(packet));
     return IsSharedAccessGrant(packet) ||
         IsReactorCompletionStoryEvent(packet) ||
+        IsCookRegulatorStoryEvent(packet) ||
         (packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId));
 }
 
@@ -61604,12 +61657,14 @@ bool ModMain::QueueLocalStoryEventForHook(
         m_pendingArkTransitionLocationId == kLifeSupportLocation;
     const bool sharedAccessGrant = IsSharedAccessGrant(eventKind, targetId, count);
     const bool reactorCompletion = IsReactorCompletionStoryEvent(eventKind, targetId, count, m_localLevelId);
-    const bool journalUpdate = !reactorCompletion && IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
+    const bool cookRegulator = IsCookRegulatorStoryEvent(eventKind, targetId, count, m_localLevelId);
+    const bool crossAreaProgress = reactorCompletion || cookRegulator;
+    const bool journalUpdate = !crossAreaProgress && IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     // Restoring an older save is not a new grant. Native area travel keeps the live world.
-    // Reactor reboot completion only happens interactively in Power Plant, never during any load.
+    // Reactor reboot completion and Cook regulator milestones only happen interactively, never during any load.
     if ((sharedAccessGrant && loading && !m_arkLevelTransitionLoadActive) ||
-        (reactorCompletion && loading) ||
+        (crossAreaProgress && loading) ||
         (journalUpdate && loading && !nativeCargoBayExit))
         return false;
 
@@ -61654,7 +61709,7 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
     }
 
-    const bool travelSafeStory = sharedAccessGrant || reactorCompletion ||
+    const bool travelSafeStory = sharedAccessGrant || crossAreaProgress ||
         (journalUpdate && m_localLevelId != 0 && !m_localLevelName.empty() && m_localLevelName != "unknown");
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
@@ -68954,6 +69009,135 @@ size_t ModMain::RefreshLockdownTransitionDoorsAfterReboot()
     return refreshedCount;
 }
 
+bool ShouldSkipCookRegulatorStoryEvent(
+    ArkObjectiveComponent* component,
+    const CoopProtocol::StoryEventPacket& packet,
+    std::string& skipDetail)
+{
+    if (!component)
+        return false;
+
+    int objectiveState = static_cast<int>(EArkObjectiveState::UNASSIGNED);
+    if (!TryReadStoryObjectiveState(
+            component,
+            static_cast<int64_t>(kCookRequestObjective),
+            objectiveState,
+            "Cook regulator objective state",
+            nullptr))
+    {
+        skipDetail = "cook_request_objective_state_unreadable";
+        return true;
+    }
+
+    const bool isObjectiveMutation =
+        packet.eventKind == CoopProtocol::kStoryEventObjectiveCompleted ||
+        packet.eventKind == CoopProtocol::kStoryEventObjectiveFailed;
+
+    if (objectiveState == static_cast<int>(EArkObjectiveState::COMPLETED))
+    {
+        skipDetail = "cook_request_objective_already_completed";
+        return true;
+    }
+
+    if (objectiveState == static_cast<int>(EArkObjectiveState::FAILED))
+    {
+        // Crew Quarters' native death FlowGraph fails The Cook's Request before failing the active task.
+        // Allow failing a still-active task on an already-failed objective without ever resurrecting it.
+        if (packet.eventKind == CoopProtocol::kStoryEventTaskFailed)
+        {
+            int taskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+            if (TryReadStoryTaskState(
+                    component,
+                    static_cast<int64_t>(packet.targetId),
+                    taskState,
+                    "Cook regulator failed-objective task state",
+                    nullptr) &&
+                taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE))
+            {
+                return false;
+            }
+        }
+        skipDetail = "cook_request_objective_already_failed";
+        return true;
+    }
+
+    if (objectiveState != static_cast<int>(EArkObjectiveState::ASSIGNED))
+    {
+        skipDetail = "cook_request_objective_unassigned";
+        return true;
+    }
+
+    if (isObjectiveMutation)
+        return false;
+
+    int targetTaskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+    if (!TryReadStoryTaskState(
+            component,
+            static_cast<int64_t>(packet.targetId),
+            targetTaskState,
+            "Cook regulator target task state",
+            nullptr))
+    {
+        skipDetail = "cook_regulator_task_state_unreadable";
+        return true;
+    }
+
+    if (targetTaskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+        targetTaskState == static_cast<int>(EArkObjectiveTaskState::FAILED))
+    {
+        skipDetail = "cook_regulator_task_already_terminal";
+        return true;
+    }
+
+    if (packet.eventKind == CoopProtocol::kStoryEventTaskFailed &&
+        targetTaskState != static_cast<int>(EArkObjectiveTaskState::ACTIVE))
+    {
+        skipDetail = "cook_regulator_task_not_active_for_fail";
+        return true;
+    }
+
+    const bool isArboretumPickup =
+        packet.levelId == HashNormalizedLevelName(kArboretumLevel) &&
+        ((packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kFindRegulatorTask) ||
+         (packet.eventKind == CoopProtocol::kStoryEventTaskActivated && packet.targetId == kInstallRegulatorTask));
+    if (isArboretumPickup)
+    {
+        int installTaskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+        if (!TryReadStoryTaskState(
+                component,
+                static_cast<int64_t>(kInstallRegulatorTask),
+                installTaskState,
+                "Cook install regulator task state",
+                nullptr))
+        {
+            skipDetail = "cook_regulator_task_state_unreadable";
+            return true;
+        }
+        if (installTaskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+            installTaskState == static_cast<int>(EArkObjectiveTaskState::FAILED))
+        {
+            skipDetail = "cook_install_task_already_terminal";
+            return true;
+        }
+
+        int repairTaskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+        if (TryReadStoryTaskState(
+                component,
+                static_cast<int64_t>(kRepairRegulatorTask),
+                repairTaskState,
+                "Cook repair regulator task state",
+                nullptr) &&
+            (repairTaskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+             repairTaskState == static_cast<int>(EArkObjectiveTaskState::FAILED)))
+        {
+            skipDetail = "cook_repair_task_already_terminal";
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void ModMain::FlushPendingStoryEvents()
 {
     if (m_pendingStoryEvents.empty() || m_saveLoadGuardActive || m_arkLevelTransitionLoadActive ||
@@ -68985,9 +69169,11 @@ void ModMain::HandleStoryEvent(
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
     const bool reactorCompletion = IsReactorCompletionStoryEvent(packet);
-    const bool journalUpdate = !cargoBayEarlyExit && !reactorCompletion && packet.levelId != 0 &&
+    const bool cookRegulator = IsCookRegulatorStoryEvent(packet);
+    const bool crossAreaProgress = reactorCompletion || cookRegulator;
+    const bool journalUpdate = !cargoBayEarlyExit && !crossAreaProgress && packet.levelId != 0 &&
         IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
-    const bool travelSafeStory = sharedAccessGrant || cargoBayEarlyExit || reactorCompletion || journalUpdate;
+    const bool travelSafeStory = sharedAccessGrant || cargoBayEarlyExit || crossAreaProgress || journalUpdate;
     if (!travelSafeStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
@@ -69049,7 +69235,8 @@ void ModMain::HandleStoryEvent(
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
             cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
-            reactorCompletion ? "drop_reactor_completion_during_save_load" : "drop_journal_update_during_save_load";
+            reactorCompletion ? "drop_reactor_completion_during_save_load" :
+            cookRegulator ? "drop_cook_regulator_during_save_load" : "drop_journal_update_during_save_load";
         return;
     }
 
@@ -69075,7 +69262,7 @@ void ModMain::HandleStoryEvent(
     }
 
     const bool defer = (travelSafeStory && loading) ||
-        ((journalUpdate || cargoBayEarlyExit || reactorCompletion) && !IsGameReady()) || (otherArea && keepUntilArea);
+        ((journalUpdate || cargoBayEarlyExit || crossAreaProgress) && !IsGameReady()) || (otherArea && keepUntilArea);
     if (defer && keepUntilArea)
     {
         const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
@@ -69100,6 +69287,7 @@ void ModMain::HandleStoryEvent(
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
             reactorCompletion ? "deferred_reactor_completion_during_area_load" :
+            cookRegulator ? "deferred_cook_regulator_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
             LogCoop(m_lastStoryEvent);
@@ -69160,12 +69348,29 @@ void ModMain::HandleStoryEvent(
         }
     }
 
+    bool cookRegulatorSkipped = false;
+    std::string cookRegulatorSkipDetail;
+    if (cookRegulator)
+    {
+        if (auto* component = GetStoryObjectiveComponent())
+            cookRegulatorSkipped = ShouldSkipCookRegulatorStoryEvent(component, packet, cookRegulatorSkipDetail);
+    }
+
     const bool nativeCargoBayExit = inCargoBay && m_cargoBayExitReplayEpoch == packet.worldEpoch;
-    const bool applied = cargoBayDefenseAlreadyWon || nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
+    const bool applied = cargoBayDefenseAlreadyWon || nativeCargoBayExit || cookRegulatorSkipped ||
+        ApplyStoryEventMutation(packet, detail);
     if (cargoBayDefenseAlreadyWon)
         detail = "already_completed_cargo_bay_defense";
     else if (nativeCargoBayExit)
         detail = "native_cargo_bay_early_exit_queued";
+    else if (cookRegulatorSkipped)
+    {
+        detail = cookRegulatorSkipDetail;
+        LogCoop(
+            "Cook regulator story event skipped: kind=" + std::to_string(packet.eventKind) +
+            " target=" + std::to_string(packet.targetId) +
+            " detail=" + detail);
+    }
     if (applied && reactorCompletion && packet.eventKind == CoopProtocol::kStoryEventGlobalBool &&
         packet.targetId == kDeepStorageLockdownToken && packet.count == 0 && IsGameReady())
     {
