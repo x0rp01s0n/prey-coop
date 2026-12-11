@@ -83,6 +83,7 @@ constexpr uint32_t kEnemyRosterFlagLevelAuthored = 1u << 3;
 constexpr uint32_t kEnemyRosterFlagRemoved = 1u << 4;
 constexpr uint32_t kEnemyRosterFlagRaisedFromCorpse = 1u << 5;
 constexpr uint32_t kEnemyRosterFlagEthericDoppelganger = 1u << 6;
+constexpr uint32_t kEnemyRosterFlagScriptedKill = 1u << 7;
 // CorpsePhantomRequest is the existing reliable child-NPC lifecycle channel.
 // A flagged request carries the Etheric Phantom's temporary Doppelganger
 // instead of the player Create Phantom result. `reserved` is its cast generation.

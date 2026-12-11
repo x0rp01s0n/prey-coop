@@ -43,9 +43,13 @@ def main():
     death_pres_end = modmain.index("\nvoid ModMain::HandleGooResult(", death_pres_start)
     death_pres = modmain[death_pres_start:death_pres_end]
 
-    native_death_start = modmain.index("void ModMain::OnNativeEnemyCombatDeath(")
+    native_death_start = modmain.index("void ModMain::NoteNativeEnemyKill(")
     native_death_end = modmain.index("\nbool ModMain::ReplayNativeScriptedEnemyKill(", native_death_start)
     native_death = modmain[native_death_start:native_death_end]
+
+    native_kill_pres_start = modmain.index("bool ModMain::QueueLocalEnemyNativeKillPresentation(")
+    native_kill_pres_end = modmain.index("\nbool ModMain::QueueLocalEnemyWrenchFinisherPresentation(", native_kill_pres_start)
+    native_kill_pres = modmain[native_kill_pres_start:native_kill_pres_end]
 
     fixture = r"""
 #include "CoopProtocol.h"
@@ -67,6 +71,8 @@ constexpr uint32_t worldEpoch = 5;
 constexpr uint32_t alive = CoopProtocol::kEnemyRosterFlagAlive;
 constexpr uint32_t authored = CoopProtocol::kEnemyRosterFlagLevelAuthored;
 constexpr uint32_t death = CoopProtocol::kTestMimicStateFlagDead;
+constexpr int kInvalidNetworkSocket = -1;
+unsigned s_npcWrenchFinisherDepth = 0;
 
 struct Vec3
 {
@@ -154,9 +160,15 @@ struct ModMain
         bool remoteAuthorityHasAttention = false;
         bool remoteAuthorityBlocked = false;
         uint64_t remoteTargetAccountToken = 0;
+        bool nativeScriptedKillPending = false;
     };
     struct Puppet { EntityId entityId = INVALID_ENTITYID; };
-    struct PendingDeathCommit {};
+    struct PendingEnemyDeathCommit
+    {
+        uint64_t archetypeId = 0;
+        Vec3 position{};
+        Quat rotation = Quat::CreateIdentity();
+    };
     struct PendingEnemyDamageSignal
     {
         bool hasHitInfo = false;
@@ -171,7 +183,7 @@ struct ModMain
     std::unordered_map<uint64_t, EnemyRosterRecord> m_enemyRosterByNetId{{net, EnemyRosterRecord{}}};
     std::unordered_map<uint64_t, CoopProtocol::EnemyDeathPresentationPacket> m_enemyDeathPresentations;
     std::unordered_map<uint64_t, uint32_t> m_enemyDeathPresentationLastSequences;
-    std::unordered_map<uint64_t, PendingDeathCommit> m_pendingEnemyDeathCommits;
+    std::unordered_map<uint64_t, PendingEnemyDeathCommit> m_pendingEnemyDeathCommits;
     std::unordered_map<uint64_t, EnemyAuthorityState> m_enemyAuthorities{{net, {}}};
     std::unordered_map<uint64_t, Puppet> m_enemyPuppets;
     std::unordered_map<EntityId, uint64_t> m_enemyNetIdsByEntity;
@@ -198,8 +210,14 @@ struct ModMain
     CoopProtocol::TestMimicStatePacket lastAppliedPacket{};
     CoopProtocol::TestMimicStatePacket lastRelayedPacket{};
     CoopProtocol::EnemyDeathPresentationPacket lastSentDeathPresentation{};
-    uint32_t m_remoteAddress = 0;
-    uint16_t m_remotePort = 0;
+    uint32_t m_remoteAddress = 0x7F000001u;
+    uint16_t m_remotePort = 27015;
+    int m_socket = 1;
+    uint32_t resolvedHostAddress = 0x0A000001u;
+    uint16_t resolvedHostPort = 27777;
+    uint32_t lastSentDeathPresentationAddress = 0;
+    uint16_t lastSentDeathPresentationPort = 0;
+    unsigned hostEndpointResolutions = 0;
     uint64_t lastRelayExcludedAccount = 0;
     std::string m_localLevelName = "LifeSupport", m_lastEnemyAuthorityEvent;
     std::string m_lastEnemyLocomotionEvent, m_lastEnemyDeathPresentationEvent;
@@ -242,10 +260,19 @@ struct ModMain
         ++exactDeathPresentationsQueued;
         return true;
     }
+    bool ResolveSessionHostEndpoint(uint32_t& address, uint16_t& port)
+    {
+        ++hostEndpointResolutions;
+        address = resolvedHostAddress;
+        port = resolvedHostPort;
+        return true;
+    }
     bool SendEnemyDeathPresentationTo(
-        const CoopProtocol::EnemyDeathPresentationPacket& packet, uint32_t, uint16_t, const char*)
+        const CoopProtocol::EnemyDeathPresentationPacket& packet, uint32_t address, uint16_t port, const char*)
     {
         lastSentDeathPresentation = packet;
+        lastSentDeathPresentationAddress = address;
+        lastSentDeathPresentationPort = port;
         ++nativeKillPresentationsSent;
         return true;
     }
@@ -263,9 +290,10 @@ struct ModMain
         uint64_t, uint64_t, const Vec3*, const Quat*, const CoopProtocol::TestMimicStatePacket*, const char*);
     void HandleRemoteEnemyAuthorityStateOnAreaAuthority(const CoopProtocol::TestMimicStatePacket&, bool);
     void HandleEnemyDeathPresentation(const CoopProtocol::EnemyDeathPresentationPacket&);
-    void OnNativeEnemyCombatDeath(EntityId);
+    void NoteNativeEnemyKill(EntityId, bool);
+    bool QueueLocalEnemyNativeKillPresentation(EnemyAuthorityState&, IEntity&, const char*);
 };
-""" + helpers + bind_gate + mirror_fallback + apply_death_lookup + dispatch + death_pres + native_death + r"""
+""" + helpers + bind_gate + mirror_fallback + apply_death_lookup + dispatch + death_pres + native_death + native_kill_pres + r"""
 int main()
 {
     // 1. Mirrored death fallback: once the hit was attempted (or inapplicable),
@@ -488,7 +516,7 @@ int main()
     assert(mod.m_appliedEnemyDeathPresentationPackets == 1);
     assert(mod.committedDeathBinds == 2);
 
-    // 6. Environmental / hazard / shooterId == 0 death in OnNativeEnemyCombatDeath (Bug 4):
+    // 6. Environmental / hazard / shooterId == 0 death in NoteNativeEnemyKill (Bug 4):
     mod = ModMain{};
     mod.m_networkMode = CoopNetworkMode::Client;
     mod.clientAreaAuthorityActive = false;
@@ -505,8 +533,11 @@ int main()
     hazardNpc.npc.m_lastDamagingHitInfo.shooterId = 0;
     entitySystem.entities.clear();
     entitySystem.entities[200] = &hazardNpc;
-    mod.OnNativeEnemyCombatDeath(200);
+    mod.NoteNativeEnemyKill(200, false);
     assert(mod.nativeKillPresentationsSent == 1 && "environmental/hazard death must publish native kill");
+    assert(mod.hostEndpointResolutions == 1 && "Client QueueLocalEnemyNativeKillPresentation resolves session host endpoint");
+    assert(mod.lastSentDeathPresentationAddress == mod.resolvedHostAddress &&
+        mod.lastSentDeathPresentationPort == mod.resolvedHostPort);
     assert((mod.lastSentDeathPresentation.flags & CoopProtocol::kEnemyDeathPresentationFlagNativeKill) != 0);
     assert(mod.m_enemyAuthorities[net].localDeathPresentationEpochSent == 12);
     assert(mod.clientStateSends == 1 && "non-area-authority client sends reliable dead state");
@@ -515,7 +546,7 @@ int main()
     mod.m_enemyAuthorities[net].localDeathPresentationEpochSent = 0;
     hazardNpc.npc.m_lastDamagingPackageId = 777;
     hazardNpc.npc.m_lastDamagingHitInfo.shooterId = 0;
-    mod.OnNativeEnemyCombatDeath(200);
+    mod.NoteNativeEnemyKill(200, false);
     assert(mod.nativeKillPresentationsSent == 2);
 
     // Matching exact hit with shooterId != 0 uses QueueLocalEnemyDeathPresentation.
@@ -530,7 +561,7 @@ int main()
     sig.hitInfo.shooterId = 99;
     sig.hitInfo.uniqueId = 1234;
     mod.m_pendingEnemyDamageSignals[200] = sig;
-    mod.OnNativeEnemyCombatDeath(200);
+    mod.NoteNativeEnemyKill(200, false);
     assert(mod.exactDeathPresentationsQueued == 1 && mod.nativeKillPresentationsSent == 2);
 }
 """

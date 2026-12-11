@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -4746,7 +4747,156 @@ bool ModMain::ForceNetworkConsumedCystoidNestState(
     return true;
 }
 
-void ModMain::DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason)
+EntityId ModMain::FindUnboundNativeEnemyForRemoval(uint64_t enemyNetId) const
+{
+    if (enemyNetId == 0 || !gEnv || !gEnv->pEntitySystem)
+        return INVALID_ENTITYID;
+
+    const auto rosterIt = m_enemyRosterByNetId.find(enemyNetId);
+    if (rosterIt == m_enemyRosterByNetId.end())
+        return INVALID_ENTITYID;
+
+    const EnemyRosterRecord& roster = rosterIt->second;
+    if (roster.areaId != m_localLevelId ||
+        roster.archetypeId == 0 ||
+        (roster.entityGuid == 0 && roster.stableEnemyId == 0))
+    {
+        return INVALID_ENTITYID;
+    }
+
+    auto isCandidateForRoster = [&](IEntity* entity) -> bool
+    {
+        if (!entity || entity->IsGarbage())
+            return false;
+        const EntityId entityId = entity->GetId();
+        if (entityId == INVALID_ENTITYID ||
+            IsRemoteProxyEntity(entityId) ||
+            IsCoopRuntimeEntityName(entity->GetName()) ||
+            !EntityUtils::GetArkNpc(entity))
+        {
+            return false;
+        }
+        const IEntityArchetype* archetype = entity->GetArchetype();
+        if (!archetype || archetype->GetId() != roster.archetypeId)
+            return false;
+        const auto binding = m_enemyNetIdsByEntity.find(entityId);
+        if (binding != m_enemyNetIdsByEntity.end() && binding->second != enemyNetId)
+            return false;
+        return true;
+    };
+
+    for (const auto& entry : m_enemyNetIdsByEntity)
+    {
+        if (entry.second != enemyNetId)
+            continue;
+        if (IEntity* entity = gEnv->pEntitySystem->GetEntity(entry.first);
+            isCandidateForRoster(entity))
+        {
+            return entry.first;
+        }
+    }
+
+    if (roster.stableEnemyId != 0)
+    {
+        for (const auto& entry : m_enemyStableSpawnIdsByEntity)
+        {
+            if (entry.second != roster.stableEnemyId)
+                continue;
+            if (IEntity* entity = gEnv->pEntitySystem->GetEntity(entry.first);
+                isCandidateForRoster(entity))
+            {
+                return entry.first;
+            }
+        }
+    }
+
+    if (roster.entityGuid != 0)
+    {
+        EntityId guidEntityId = INVALID_ENTITYID;
+        const bool guidOk = TryGuardedCall(
+            "native enemy removal FindEntityByGuid",
+            [guid = roster.entityGuid]() -> EntityId
+            {
+                return gEnv->pEntitySystem->FindEntityByGuid(static_cast<EntityGUID>(guid));
+            },
+            guidEntityId,
+            nullptr);
+        if (guidOk && guidEntityId != INVALID_ENTITYID)
+        {
+            if (IEntity* entity = gEnv->pEntitySystem->GetEntity(guidEntityId);
+                isCandidateForRoster(entity))
+            {
+                return guidEntityId;
+            }
+        }
+        return INVALID_ENTITYID;
+    }
+
+    IEntityIt* iterator = gEnv->pEntitySystem->GetEntityIterator();
+    if (!iterator)
+        return INVALID_ENTITYID;
+
+    const bool storyCritical =
+        (roster.flags & CoopProtocol::kEnemyRosterFlagStoryCritical) != 0;
+    const bool uniqueNamedStory = storyCritical &&
+        std::none_of(m_enemyRosterByNetId.begin(), m_enemyRosterByNetId.end(), [&](const auto& entry)
+        {
+            return entry.first != enemyNetId &&
+                entry.second.areaId == m_localLevelId &&
+                entry.second.archetypeId == roster.archetypeId &&
+                (entry.second.flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0;
+        });
+
+    EntityId exactStableMatch = INVALID_ENTITYID;
+    bool ambiguousStableMatch = false;
+    EntityId uniqueNamedMatch = INVALID_ENTITYID;
+    bool ambiguousNamedMatch = false;
+
+    iterator->MoveFirst();
+    while (!iterator->IsEnd())
+    {
+        IEntity* entity = iterator->Next();
+        if (!isCandidateForRoster(entity))
+            continue;
+
+        const EntityId entityId = entity->GetId();
+        uint64_t localGuid = 0;
+        TryGuardedCall(
+            "native enemy removal GetGuid",
+            [entity]() -> EntityGUID { return entity->GetGuid(); },
+            localGuid,
+            nullptr);
+        if (localGuid != 0)
+            continue;
+
+        if (ResolveEnemyStableId(*entity, roster.archetypeId, localGuid) == roster.stableEnemyId)
+        {
+            ambiguousStableMatch = ambiguousStableMatch || exactStableMatch != INVALID_ENTITYID;
+            exactStableMatch = entityId;
+        }
+
+        if (uniqueNamedStory)
+        {
+            const char* archetypeName = entity->GetArchetype()->GetName();
+            if (archetypeName &&
+                std::string_view(archetypeName).find("\\Named.") != std::string_view::npos &&
+                m_enemyStableSpawnIdsByEntity.count(entityId) == 0)
+            {
+                ambiguousNamedMatch = ambiguousNamedMatch || uniqueNamedMatch != INVALID_ENTITYID;
+                uniqueNamedMatch = entityId;
+            }
+        }
+    }
+    iterator->Release();
+
+    if (exactStableMatch != INVALID_ENTITYID && !ambiguousStableMatch)
+        return exactStableMatch;
+    if (uniqueNamedMatch != INVALID_ENTITYID && !ambiguousNamedMatch)
+        return uniqueNamedMatch;
+    return INVALID_ENTITYID;
+}
+
+void ModMain::DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason, bool nativeRemoval)
 {
     if (enemyNetId == 0)
         return;
@@ -4764,21 +4914,32 @@ void ModMain::DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason)
         const bool runtimeEntity =
             (flags & kCoopRuntimeEntityFlags) == kCoopRuntimeEntityFlags ||
             IsCoopRuntimeEntityName(entity->GetName());
-        if (!runtimeEntity)
+        if (!nativeRemoval && !runtimeEntity)
             return;
 
-        PrepareCoopEntityForRemoval(entityId, false, true, reason ? reason : "discard remote enemy binding");
+        // A native despawn must still run the original listeners.
+        if (!nativeRemoval)
+            PrepareCoopEntityForRemoval(entityId, false, true, reason ? reason : "discard remote enemy binding");
+        else if (m_remoteEnemyPhysicsSnapshots.find(entityId) != m_remoteEnemyPhysicsSnapshots.end())
+        {
+            SetRemoteEnemyMirrorPhysics(*entity, false, "discard native removed enemy binding");
+            if (m_remoteEnemyPhysicsSnapshots.erase(entityId) != 0)
+                ++m_remoteEnemyPhysicsDrops;
+        }
         RemoveCoopEntityGuarded(entityId, false, reason ? reason : "discard remote enemy binding");
     };
 
+    bool removedBoundEntity = false;
     const auto puppetIt = m_enemyPuppets.find(enemyNetId);
     if (puppetIt != m_enemyPuppets.end())
     {
         const EntityId entityId = puppetIt->second.entityId;
         m_enemyNetIdsByEntity.erase(entityId);
         m_enemyStableSpawnIdsByEntity.erase(entityId);
-        removeRuntimeEntity(entityId);
         m_enemyPuppets.erase(puppetIt);
+        if (entityId != INVALID_ENTITYID)
+            removedBoundEntity = true;
+        removeRuntimeEntity(entityId);
     }
 
     const auto authorityIt = m_enemyAuthorities.find(enemyNetId);
@@ -4821,9 +4982,25 @@ void ModMain::DiscardRemoteEnemyBinding(uint64_t enemyNetId, const char* reason)
         m_enemyEthericDoppelgangerGenerationsByEntity.erase(entityId);
         m_enemyEthericDoppelgangerRequestsSentByEntity.erase(entityId);
         ClearRemoteEnemyMovementDesire(enemyNetId, reason ? reason : "discard remote enemy binding");
-        removeRuntimeEntity(entityId);
         m_enemyAuthorities.erase(authorityIt);
+        if (entityId != INVALID_ENTITYID)
+            removedBoundEntity = true;
+        removeRuntimeEntity(entityId);
     }
+
+    if (nativeRemoval && !removedBoundEntity && gEnv && gEnv->pEntitySystem)
+    {
+        const EntityId unboundEntityId = FindUnboundNativeEnemyForRemoval(enemyNetId);
+        if (unboundEntityId != INVALID_ENTITYID)
+        {
+            m_enemyNetIdsByEntity.erase(unboundEntityId);
+            m_enemyStableSpawnIdsByEntity.erase(unboundEntityId);
+            removeRuntimeEntity(unboundEntityId);
+        }
+    }
+
+    if (nativeRemoval)
+        m_pendingEnemyDeathCommits.erase(enemyNetId);
 
     // Keep sequence guards intact: this helper removes only the invalid body
     // binding, not packet dedupe state for already rejected remote child spam.
@@ -5217,7 +5394,9 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         // peers. Treat the remote GUID as a strong exact-match hint first, but
         // fall back to nearest same-archetype binding for spawned Coop test
         // bodies instead of creating an extra replica.
-        return !storyCritical && !allowCommittedDeathBind && entityCanUseLooseRuntimeGuidMatch(entity);
+        return !storyCritical && !allowCommittedDeathBind &&
+            !HasNativeEnemyScriptListener(entity.GetId()) &&
+            entityCanUseLooseRuntimeGuidMatch(entity);
     };
 
     auto isLiveEnemyOfArchetype = [&](IEntity* entity) -> bool
@@ -5367,7 +5546,9 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
             state.localMimicryTargetArchetypeId = 0;
             state.localMimicryReason = EArkNpcMimicryReason::none;
         }
-        const uint64_t bindingIdentity = storyCritical ? state.stableEnemyId : state.entityGuid;
+        const bool preserveNativeActor = HasNativeEnemyScriptListener(entityId);
+        const bool useRosterIdentity = rosterRecord && (storyCritical || preserveNativeActor);
+        const uint64_t bindingIdentity = useRosterIdentity ? state.stableEnemyId : state.entityGuid;
         const bool resetRemoteBindingState =
             !state.remoteLocomotionAuthority ||
             state.entityId != entityId ||
@@ -5457,7 +5638,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
             }
             m_enemyStableSpawnIdsByEntity[entityId] = rosterRecord->stableEnemyId;
         }
-        if (storyCritical)
+        if (useRosterIdentity)
             state.entityGuid = rosterRecord->entityGuid;
         else if (sourceGuid != 0)
             state.entityGuid = sourceGuid;
@@ -5484,7 +5665,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         state.hasLastPosition = true;
         m_enemyNetIdsByEntity[entityId] = enemyNetId;
         // A guidless story actor remains a native save entity even after its first pose.
-        if (!rosterOnly && !nativeWithoutGuid)
+        if (!rosterOnly && !nativeWithoutGuid && !preserveNativeActor)
             MarkCoopRuntimeEntity(entity, true);
 
         m_lastEnemyLocomotionEvent =
@@ -5675,7 +5856,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         !localAreaAuthority && nativeWithoutGuid &&
         rosterRecord->areaId == m_localLevelId && rosterRecord->archetypeId == archetypeId &&
         sourceGuid != 0 && sourceGuid == rosterRecord->stableEnemyId &&
-        (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
+        ((rosterRecord->flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 || allowCommittedDeathBind) &&
         (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0 &&
         std::none_of(m_enemyRosterByNetId.begin(), m_enemyRosterByNetId.end(), [&](const auto& entry)
         {
@@ -5686,6 +5867,14 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         });
     IEntity* uniqueNative = nullptr;
     bool ambiguousNative = false;
+    // The native graph still points at the save's actor, not a closer replica.
+    const bool matchScriptedActor = m_networkMode == CoopNetworkMode::Client && rosterRecord &&
+        rosterRecord->areaId == m_localLevelId && rosterRecord->archetypeId == archetypeId &&
+        sourceGuid != 0 && sourceGuid == rosterRecord->stableEnemyId &&
+        ((rosterRecord->flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 || allowCommittedDeathBind) &&
+        (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0;
+    IEntity* scriptedActor = nullptr;
+    bool ambiguousScriptedActor = false;
 
     iterator->MoveFirst();
     while (!iterator->IsEnd())
@@ -5717,6 +5906,18 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         if (boundAsOtherPuppet)
             continue;
 
+        if (matchScriptedActor && !entity->IsGarbage() &&
+            !IsCoopRuntimeEntityName(entity->GetName()) && HasNativeEnemyScriptListener(entityId) &&
+            ResolveEnemyStableId(*entity, archetypeId, entity->GetGuid()) == sourceGuid)
+        {
+            const auto binding = m_enemyNetIdsByEntity.find(entityId);
+            if (binding == m_enemyNetIdsByEntity.end() || binding->second == enemyNetId)
+            {
+                ambiguousScriptedActor = ambiguousScriptedActor || scriptedActor != nullptr;
+                scriptedActor = entity;
+            }
+        }
+
         const float distanceSq = (entity->GetWorldPos() - position).GetLengthSquared();
         if (distanceSq >= bestDistanceSq)
             continue;
@@ -5725,6 +5926,12 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         bestEntityId = entityId;
     }
     iterator->Release();
+
+    if (scriptedActor && !ambiguousScriptedActor)
+    {
+        ++m_enemyLocomotionBinds;
+        return bindEntity(*scriptedActor, "bound exact native script listener");
+    }
 
     if (bestEntityId == INVALID_ENTITYID && uniqueNamedRoster && uniqueNative && !ambiguousNative)
     {
@@ -7573,6 +7780,14 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
         AppendEnemySyncTrace("pose", m_lastEnemyLocomotionEvent);
 }
 
+static bool NativeEnemyDeathTeardownComplete(const ArkNpc& npc)
+{
+    return !npc.m_aiTreeEnabled.IsUnanimous() &&
+        !npc.m_abilitiesEnabled.IsUnanimous() &&
+        !npc.m_attentiveSubjectEnabled.IsUnanimous() &&
+        !npc.m_attentionObjectEnabled.IsUnanimous();
+}
+
 static bool ShouldFinishMirroredEnemyDeath(
     bool stillAlive, bool hasScheduledDeath, bool hitAttemptedOrInapplicable)
 {
@@ -7651,6 +7866,28 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
         return false;
     }
 
+    const auto rosterIt = m_enemyRosterByNetId.find(enemyNetId);
+    const bool scriptedKill = rosterIt != m_enemyRosterByNetId.end() &&
+        (rosterIt->second.flags & CoopProtocol::kEnemyRosterFlagScriptedKill) != 0;
+    const auto presentationIt = m_enemyDeathPresentations.find(enemyNetId);
+    const auto deathPresentation = !scriptedKill && presentationIt != m_enemyDeathPresentations.end()
+        ? std::optional{presentationIt->second} : std::nullopt;
+    const bool nativeKill = deathPresentation &&
+        (deathPresentation->flags & CoopProtocol::kEnemyDeathPresentationFlagNativeKill) != 0;
+    const EntityId entityId = entity->GetId();
+    ArkNpc* npc = EntityUtils::GetArkNpc(entity);
+    if (nativeKill || scriptedKill)
+    {
+        const uint64_t stableEnemyId = scriptedKill ? rosterIt->second.stableEnemyId : deathPresentation->stableEnemyId;
+        const auto binding = m_enemyNetIdsByEntity.find(entityId);
+        if (!npc || !state || state->entityId != entityId || state->stableEnemyId != stableEnemyId ||
+            state->archetypeId != archetypeId ||
+            binding == m_enemyNetIdsByEntity.end() || binding->second != enemyNetId)
+        {
+            return false;
+        }
+    }
+
     if (position && rotation)
     {
         struct ScopedDeathTransformWrite
@@ -7674,30 +7911,14 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
     ApplyEntityPhysicsVelocity(*entity, Vec3(ZERO));
     ClearRemoteEnemyMovementDesire(enemyNetId, "enemy death commit");
 
-    ArkNpc* npc = EntityUtils::GetArkNpc(entity);
     bool alreadyDead = false;
-    bool nativeDeathFinalized = false;
     if (npc)
-    {
         TryGuardedCall("enemy death commit IsDead", [npc]() { return npc->IsDead(); }, alreadyDead, nullptr);
-        nativeDeathFinalized = alreadyDead &&
-            !npc->m_aiTreeEnabled.IsUnanimous() &&
-            !npc->m_abilitiesEnabled.IsUnanimous() &&
-            !npc->m_attentiveSubjectEnabled.IsUnanimous() &&
-            !npc->m_attentionObjectEnabled.IsUnanimous();
-    }
-
-    const auto presentationIt = m_enemyDeathPresentations.find(enemyNetId);
-    const CoopProtocol::EnemyDeathPresentationPacket* deathPresentation =
-        presentationIt != m_enemyDeathPresentations.end()
-            ? &presentationIt->second
-            : nullptr;
+    bool nativeDeathFinalized = alreadyDead && NativeEnemyDeathTeardownComplete(*npc);
 
     // A zero-health snapshot proves only the authority result. It cannot
-    // manufacture the native corpse lifecycle. Wait for the reliable signal
-    // package that caused the death instead of ever writing HP=0 or calling
-    // OnKill directly on the observer.
-    if (npc && !alreadyDead && !deathPresentation)
+    // manufacture the corpse lifecycle. Wait for a reliable native outcome.
+    if (npc && !alreadyDead && !deathPresentation && !scriptedKill)
     {
         PendingEnemyDeathCommit& pending = m_pendingEnemyDeathCommits[enemyNetId];
         pending.archetypeId = archetypeId;
@@ -7739,8 +7960,32 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
     if (state)
         ClearRemoteEnemyPresentationForLocalAuthority(*state, *entity, "enemy death commit");
 
+    constexpr uint32_t kMaxScriptedKillReplayAttempts = 3;
+    constexpr float kScriptedKillRetryCooldownSeconds = 0.25f;
+
     bool nativeHitAttempted = false;
-    if (npc && !nativeDeathFinalized)
+    bool scriptedKillReplayAttempted = false;
+    if (npc && !nativeDeathFinalized && (scriptedKill || nativeKill))
+    {
+        const auto pendingIt = m_pendingEnemyDeathCommits.find(enemyNetId);
+        const bool scriptedKillRetryBlocked = pendingIt != m_pendingEnemyDeathCommits.end() &&
+            (pendingIt->second.scriptedKillReplayExhausted ||
+                pendingIt->second.scriptedKillRetryCooldownSeconds > 0.0f);
+        if (!alreadyDead && !npc->m_bHasTimeToDeath && !scriptedKillRetryBlocked &&
+            (scriptedKill || state->remoteDeathPresentationSignalAppliedSequence != deathPresentation->sequence))
+        {
+            scriptedKillReplayAttempted = true;
+            const uint32_t signalSequence = nativeKill ? deathPresentation->sequence : 0;
+            const bool replayed = ReplayNativeScriptedEnemyKill(entityId);
+            if (gEnv->pEntitySystem->GetEntity(entityId) != entity || EntityUtils::GetArkNpc(entity) != npc)
+                return false;
+            state = FindEnemyAuthorityByNetId(enemyNetId);
+            if (replayed && nativeKill && state)
+                state->remoteDeathPresentationSignalAppliedSequence = signalSequence;
+        }
+        nativeDeathFinalized = npc->IsDead() && NativeEnemyDeathTeardownComplete(*npc);
+    }
+    else if (npc && !nativeDeathFinalized)
     {
         if (!deathPresentation)
         {
@@ -7764,19 +8009,15 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
             deathPresentation->targetHealthBeforeHit > 0.0f)
         {
             SetEntityHealthFromAuthority(
-                entity->GetId(),
+                entityId,
                 deathPresentation->targetHealthBeforeHit,
                 false,
                 false);
         }
         if (!nativeSignalAlreadyApplied)
         {
-            const EntityId entityId = entity->GetId();
-            const auto presentation = *deathPresentation;
-            const bool nativeKill = (presentation.flags & CoopProtocol::kEnemyDeathPresentationFlagNativeKill) != 0;
-            nativeHitAttempted = nativeKill
-                ? (!alreadyDead && !npc->m_bHasTimeToDeath && ReplayNativeScriptedEnemyKill(entityId))
-                : TryApplyVanillaEnemyDeathHit(*npc, *entity, presentation);
+            const auto& presentation = *deathPresentation;
+            nativeHitAttempted = TryApplyVanillaEnemyDeathHit(*npc, *entity, presentation);
             if (gEnv->pEntitySystem->GetEntity(entityId) != entity || EntityUtils::GetArkNpc(entity) != npc)
                 return false;
             state = FindEnemyAuthorityByNetId(enemyNetId);
@@ -7795,7 +8036,7 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
                 // shooter). Let the native actor finish the owner's death
                 // without issuing another hit, while still respecting scheduled
                 // delayed deaths (such as Q-Beam / DoT).
-                if (!nativeKill && state->entityId == entityId && state->stableEnemyId == presentation.stableEnemyId &&
+                if (state->entityId == entityId && state->stableEnemyId == presentation.stableEnemyId &&
                     binding != m_enemyNetIdsByEntity.end() && binding->second == enemyNetId &&
                     ShouldFinishMirroredEnemyDeath(stillAlive, npc->m_bHasTimeToDeath, true))
                 {
@@ -7815,15 +8056,31 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
 
         bool deadAfter = false;
         TryGuardedCall("enemy death signal IsDead", [npc]() { return npc->IsDead(); }, deadAfter, nullptr);
-        nativeDeathFinalized = deadAfter &&
-            !npc->m_aiTreeEnabled.IsUnanimous() &&
-            !npc->m_abilitiesEnabled.IsUnanimous() &&
-            !npc->m_attentiveSubjectEnabled.IsUnanimous() &&
-            !npc->m_attentionObjectEnabled.IsUnanimous();
+        nativeDeathFinalized = deadAfter && NativeEnemyDeathTeardownComplete(*npc);
     }
 
     if (!nativeDeathFinalized)
     {
+        if ((nativeHitAttempted || nativeKill || scriptedKill) && state)
+        {
+            PendingEnemyDeathCommit& pending = m_pendingEnemyDeathCommits[enemyNetId];
+            pending.archetypeId = archetypeId;
+            pending.position = entity->GetWorldPos();
+            pending.rotation = entity->GetWorldRotation();
+            if (scriptedKillReplayAttempted && npc && !npc->IsDead() && !npc->m_bHasTimeToDeath)
+            {
+                ++pending.scriptedKillReplayAttempts;
+                pending.scriptedKillRetryCooldownSeconds = kScriptedKillRetryCooldownSeconds;
+                if (pending.scriptedKillReplayAttempts >= kMaxScriptedKillReplayAttempts)
+                {
+                    pending.scriptedKillReplayExhausted = true;
+                    AppendEnemySyncTrace(
+                        "death",
+                        "scripted kill replay exhausted net=" + std::to_string(enemyNetId) +
+                            " attempts=" + std::to_string(pending.scriptedKillReplayAttempts));
+                }
+            }
+        }
         const bool waitingForNativeFinalization = state && deathPresentation &&
             state->remoteDeathPresentationSignalAppliedSequence == deathPresentation->sequence;
         m_lastEnemyLocomotionEvent =
@@ -7921,7 +8178,9 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
         " entity=" + std::to_string(entity->GetId()) +
         " alreadyDead=" + std::to_string(alreadyDead ? 1 : 0) +
         " nativeHit=" + std::to_string(nativeHitAttempted ? 1 : 0) +
-        " exactHit=" + std::to_string(deathPresentation ? 1 : 0) +
+        " nativeKill=" + std::to_string(nativeKill ? 1 : 0) +
+        " scriptedKill=" + std::to_string(scriptedKill ? 1 : 0) +
+        " exactHit=" + std::to_string(deathPresentation && !nativeKill ? 1 : 0) +
         " reason=" + (reason && reason[0] ? reason : "-");
     AppendEnemySyncTrace("death", m_lastEnemyLocomotionEvent);
     return true;
@@ -7929,16 +8188,53 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
 
 void ModMain::TickPendingEnemyDeathCommits(float frameTime)
 {
-    (void)frameTime;
     if (m_pendingEnemyDeathCommits.empty())
         return;
 
+    const float dt = (std::isfinite(frameTime) && frameTime > 0.0f)
+        ? std::min(frameTime, 0.25f)
+        : 0.0f;
+
     std::vector<uint64_t> ready;
     ready.reserve(m_pendingEnemyDeathCommits.size());
-    for (const auto& entry : m_pendingEnemyDeathCommits)
+    for (auto& entry : m_pendingEnemyDeathCommits)
     {
-        if (m_enemyDeathPresentations.find(entry.first) != m_enemyDeathPresentations.end())
-            ready.push_back(entry.first);
+        PendingEnemyDeathCommit& pending = entry.second;
+        if (pending.scriptedKillRetryCooldownSeconds > 0.0f)
+        {
+            pending.scriptedKillRetryCooldownSeconds =
+                std::max(0.0f, pending.scriptedKillRetryCooldownSeconds - dt);
+        }
+
+        const auto presentation = m_enemyDeathPresentations.find(entry.first);
+        const auto roster = m_enemyRosterByNetId.find(entry.first);
+        const bool scriptedKill = roster != m_enemyRosterByNetId.end() &&
+            (roster->second.flags & CoopProtocol::kEnemyRosterFlagScriptedKill) != 0;
+        if (presentation == m_enemyDeathPresentations.end() && !scriptedKill)
+            continue;
+
+        const EnemyAuthorityState* state = FindEnemyAuthorityByNetId(entry.first);
+        IEntity* entity = state && gEnv && gEnv->pEntitySystem && state->entityId != INVALID_ENTITYID
+            ? gEnv->pEntitySystem->GetEntity(state->entityId) : nullptr;
+        const ArkNpc* npc = entity ? EntityUtils::GetArkNpc(entity) : nullptr;
+        if (!npc)
+            continue;
+
+        const bool finalized = npc->IsDead() && NativeEnemyDeathTeardownComplete(*npc);
+        const bool replayedSignal = presentation != m_enemyDeathPresentations.end() &&
+            state->remoteDeathPresentationSignalAppliedSequence == presentation->second.sequence;
+        // Let Vanilla finish a scheduled death without resetting the body on every tick.
+        if ((replayedSignal || npc->m_bHasTimeToDeath || npc->IsDead()) && !finalized)
+            continue;
+
+        const bool nativeKill = !scriptedKill && presentation != m_enemyDeathPresentations.end() &&
+            (presentation->second.flags & CoopProtocol::kEnemyDeathPresentationFlagNativeKill) != 0;
+        if (!finalized && (scriptedKill || nativeKill) &&
+            (pending.scriptedKillReplayExhausted || pending.scriptedKillRetryCooldownSeconds > 0.0f))
+        {
+            continue;
+        }
+        ready.push_back(entry.first);
     }
 
     for (uint64_t enemyNetId : ready)
@@ -11420,6 +11716,21 @@ void ModMain::TickLocalEnemyAreaAuthoritySync(float frameTime)
             !gEnv->pEntitySystem->GetEntity(state.entityId);
         const bool timedEthericDoppelganger =
             (state.rosterFlags & CoopProtocol::kEnemyRosterFlagEthericDoppelganger) != 0;
+        if (state.pendingNativeRemovalId != INVALID_ENTITYID && !timedEthericDoppelganger)
+        {
+            if (!entityGone || state.mimicReplacementOrphanUntilSeconds > EnemyAnimationNowSeconds())
+                continue;
+            if ((state.rosterFlags & CoopProtocol::kEnemyRosterFlagRemoved) == 0)
+            {
+                state.rosterFlags &= ~(CoopProtocol::kEnemyRosterFlagAlive | CoopProtocol::kEnemyRosterFlagScriptedKill);
+                state.rosterFlags |= CoopProtocol::kEnemyRosterFlagRemoved;
+                ++state.rosterVersion;
+                state.rosterAnnouncedVersion = 0;
+            }
+            if (EnsureEnemyRosterAnnounced(state, "native enemy removal roster failed"))
+                staleNetIds.push_back(entry.first);
+            continue;
+        }
         if (entityGone && timedEthericDoppelganger)
         {
             if ((state.rosterFlags & CoopProtocol::kEnemyRosterFlagRemoved) == 0)
@@ -11563,6 +11874,22 @@ void ModMain::TickLocalEnemyAreaAuthoritySync(float frameTime)
                 float maxHealth = 0.0f;
                 if (ReadEntityHealth(state.entityId, health, maxHealth) && health <= 0.0f)
                     dead = true;
+            }
+        }
+
+        if (state.nativeScriptedKillPending && (dead || entityGone))
+        {
+            if ((state.rosterFlags & CoopProtocol::kEnemyRosterFlagScriptedKill) == 0)
+            {
+                state.rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
+                state.rosterFlags |= CoopProtocol::kEnemyRosterFlagScriptedKill;
+                ++state.rosterVersion;
+                state.rosterAnnouncedVersion = 0;
+            }
+            if (EnsureEnemyRosterAnnounced(state, "native scripted enemy kill roster failed"))
+            {
+                state.nativeScriptedKillPending = false;
+                state.remoteLocomotionAuthority = false;
             }
         }
 
@@ -11830,6 +12157,11 @@ bool ModMain::SendEnemyStateNow(EnemyAuthorityState& state, const char* failureP
 {
     if (m_networkMode == CoopNetworkMode::Off || m_socket == kInvalidNetworkSocket || !m_hasRemoteEndpoint)
         return false;
+    if (state.pendingNativeRemovalId != INVALID_ENTITYID &&
+        (state.rosterFlags & CoopProtocol::kEnemyRosterFlagEthericDoppelganger) == 0)
+    {
+        return false;
+    }
 
     CoopProtocol::TestMimicStatePacket packet = {};
     if (!BuildEnemyStatePacket(state, packet))
