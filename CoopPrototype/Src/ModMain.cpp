@@ -53626,6 +53626,8 @@ void ModMain::ResetAreaObjectEventState(const char* lastEvent, bool preserveArea
     m_remoteMainLiftVelocity = Vec3(ZERO);
     m_remoteMainLiftLastPacketTime = -1000.0f;
     m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+    m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+    m_remoteMainLiftPresentationStalledSeconds = 0.0f;
     m_remoteMainLiftPresentationFrames = 0;
     m_lastRemoteMainLiftPresentationEvent = lastEvent ? lastEvent : "-";
     m_pendingRemoteMainLiftTransit = false;
@@ -62454,7 +62456,8 @@ void ModMain::OnLocalAreaObjectGenericElevatorKioskButtonPressed(
         return;
     // The output hook already confirmed local input. A previous replay must
     // not swallow this press; only an active replay can echo here.
-    if (m_applyingRemoteAreaObjectEvent)
+    if (m_applyingRemoteAreaObjectEvent &&
+        m_localAreaObjectCommandMutationDepth == 0)
     {
         ++m_reentrantAreaObjectEventSkips;
         m_lastAreaObjectEvent =
@@ -63485,6 +63488,13 @@ void ModMain::TickMainLiftOutageEvent(float frameTime)
         else
         {
             m_pendingMainLiftOutagePresentation = false;
+            if (m_networkMode == CoopNetworkMode::Client &&
+                !IsClientAreaAuthorityActive() &&
+                m_remoteMainLiftPresentationActive)
+            {
+                ClearRemoteMainLiftPresentation(
+                    "cleared remote main lift presentation after failed outage replay");
+            }
             m_lastMainLiftOutageEvent =
                 "failed decentralized main-lift outage presentation reason=" +
                 StatusToken(reason.empty() ? std::string("-") : reason);
@@ -63522,6 +63532,8 @@ void ModMain::TickMainLiftOutageEvent(float frameTime)
     {
         m_remoteMainLiftPresentationActive = true;
         m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+        m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+        m_remoteMainLiftPresentationStalledSeconds = 0.0f;
         m_remoteMainLiftTargetPosition = destinationPosition;
     }
     m_lastMainLiftOutageEvent =
@@ -63531,6 +63543,169 @@ void ModMain::TickMainLiftOutageEvent(float frameTime)
         " source=" + StatusToken(reason) +
         " target=" + FormatVec3Trace(destinationPosition);
     LogCoop(m_lastMainLiftOutageEvent);
+}
+
+bool ModMain::TryGetLobbyMainLiftWorldPosition(Vec3& outPosition) const
+{
+    if (gEnv && gEnv->pEntitySystem)
+    {
+        IEntity* liftEntity = m_mainLiftPassengerEntityId != INVALID_ENTITYID
+            ? gEnv->pEntitySystem->GetEntity(m_mainLiftPassengerEntityId)
+            : nullptr;
+        if (!liftEntity || liftEntity->GetGuid() != kCoopLobbyMainLiftGuid)
+        {
+            const EntityId liftId = gEnv->pEntitySystem->FindEntityByGuid(
+                static_cast<EntityGUID>(kCoopLobbyMainLiftGuid));
+            liftEntity = liftId != INVALID_ENTITYID
+                ? gEnv->pEntitySystem->GetEntity(liftId)
+                : nullptr;
+        }
+        if (liftEntity)
+        {
+            Vec3 position(ZERO);
+            if (TryGuardedCall(
+                    "remote main lift settled GetWorldPos",
+                    [liftEntity]() { return liftEntity->GetWorldPos(); },
+                    position,
+                    nullptr) &&
+                IsFiniteVec3Trace(position))
+            {
+                outPosition = position;
+                return true;
+            }
+        }
+    }
+    if (m_mainLiftHasLastPosition && IsFiniteVec3Trace(m_mainLiftLastPosition))
+    {
+        outPosition = m_mainLiftLastPosition;
+        return true;
+    }
+    return false;
+}
+
+bool ModMain::IsRemoteMainLiftPresentationSettledAtPosition(
+    const Vec3& liftPosition,
+    bool hasLiftPosition) const
+{
+    constexpr float kArrivalToleranceSq = 0.01f;
+    if (!m_remoteMainLiftPresentationActive ||
+        m_pendingRemoteMainLiftTransit ||
+        m_pendingMainLiftOutagePresentation)
+    {
+        return false;
+    }
+    return hasLiftPosition &&
+        (liftPosition - m_remoteMainLiftTargetPosition).GetLengthSquared() <=
+            kArrivalToleranceSq;
+}
+
+bool ModMain::IsRemoteMainLiftPresentationSettled() const
+{
+    Vec3 liftPosition(ZERO);
+    const bool hasLiftPosition = TryGetLobbyMainLiftWorldPosition(liftPosition);
+    return IsRemoteMainLiftPresentationSettledAtPosition(
+        liftPosition,
+        hasLiftPosition);
+}
+
+void ModMain::ClearRemoteMainLiftPresentation(
+    const char* eventReason,
+    bool clearPendingTransit)
+{
+    m_remoteMainLiftPresentationActive = false;
+    m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+    m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+    m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+    m_remoteMainLiftVelocity = Vec3(ZERO);
+    m_remoteMainLiftTargetPosition = Vec3(ZERO);
+    if (clearPendingTransit)
+    {
+        m_pendingRemoteMainLiftTransit = false;
+        m_pendingRemoteMainLiftObserverReplay = false;
+        m_pendingRemoteMainLiftTransitDelayFrames = 0;
+        m_pendingRemoteMainLiftTransitAttempts = 0;
+        m_pendingRemoteMainLiftTransitLink.clear();
+        m_pendingRemoteMainLiftTransitTargetPosition = Vec3(ZERO);
+    }
+    if (eventReason && eventReason[0])
+        m_lastRemoteMainLiftPresentationEvent = eventReason;
+}
+
+void ModMain::TickRemoteMainLiftPresentationState(
+    const Vec3& liftPosition,
+    bool hasLastPosition,
+    bool liftMoving,
+    float frameTime)
+{
+    constexpr float kArrivalToleranceSq = 0.01f;
+    constexpr float kSettleDurationSeconds = 2.0f;
+    constexpr float kStalledTimeoutSeconds = 4.0f;
+    constexpr float kMaxActiveDurationSeconds = 35.0f;
+
+    if (!m_remoteMainLiftPresentationActive)
+        return;
+
+    const float clampedFrameTime = std::max(0.0f, frameTime);
+    ++m_remoteMainLiftPresentationFrames;
+    m_remoteMainLiftPresentationActiveSeconds += clampedFrameTime;
+
+    if (!m_pendingRemoteMainLiftTransit && !m_pendingMainLiftOutagePresentation)
+    {
+        if ((liftPosition - m_remoteMainLiftTargetPosition).GetLengthSquared() <=
+            kArrivalToleranceSq)
+        {
+            // TransitComplete and its kiosk/global-fact callbacks run just
+            // after the mover reaches its exact target. Keep the observer
+            // presentation guard alive through that tail so none of those
+            // duplicate outputs can rewind Area Authority.
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+            m_remoteMainLiftPresentationSettleSeconds += clampedFrameTime;
+            if (m_remoteMainLiftPresentationSettleSeconds >=
+                kSettleDurationSeconds)
+            {
+                const std::string completedEvent =
+                    "completed deferred native transit target=" +
+                    FormatVec3Trace(m_remoteMainLiftTargetPosition);
+                ClearRemoteMainLiftPresentation(completedEvent.c_str());
+                return;
+            }
+        }
+        else
+        {
+            m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            if (hasLastPosition && !liftMoving)
+                m_remoteMainLiftPresentationStalledSeconds += clampedFrameTime;
+            else
+                m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+        }
+    }
+    else
+    {
+        m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+        m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+    }
+
+    if (m_remoteMainLiftPresentationStalledSeconds >= kStalledTimeoutSeconds ||
+        m_remoteMainLiftPresentationActiveSeconds >= kMaxActiveDurationSeconds)
+    {
+        const bool timedOutStalled =
+            m_remoteMainLiftPresentationStalledSeconds >= kStalledTimeoutSeconds;
+        const std::string warningEvent =
+            std::string("warning: cleared ") +
+            (timedOutStalled ? "stalled" : "timed-out") +
+            " remote main lift presentation active=" +
+            std::to_string(m_remoteMainLiftPresentationActiveSeconds) +
+            "s stalled=" +
+            std::to_string(m_remoteMainLiftPresentationStalledSeconds) +
+            "s pending=" +
+            std::to_string(m_pendingRemoteMainLiftTransit ? 1 : 0) +
+            " pos=" + FormatVec3Trace(liftPosition) +
+            " target=" + FormatVec3Trace(m_remoteMainLiftTargetPosition);
+        ClearRemoteMainLiftPresentation(
+            warningEvent.c_str(),
+            /*clearPendingTransit=*/true);
+        LogCoop(warningEvent);
+    }
 }
 
 void ModMain::TickMainLiftPassengerCarry(float frameTime)
@@ -63564,16 +63739,26 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
         m_lastMainLiftPassengerEvent = reason && reason[0] ? reason : "main lift passenger reset";
     };
 
+    const bool wrongLevel =
+        NormalizeLevelName(GetCurrentLevelName()) != "campaign/research/lobby";
     if (m_networkMode == CoopNetworkMode::Off ||
         !IsSessionGameplayReady() ||
         m_saveLoadGuardActive ||
         !gEnv ||
         !gEnv->pEntitySystem ||
         !ArkPlayer::GetInstancePtr() ||
-        NormalizeLevelName(GetCurrentLevelName()) != "campaign/research/lobby")
+        wrongLevel)
     {
         if (m_mainLiftHasLastPosition || m_mainLiftPassengerAttached)
             resetTracking("main lift passenger unavailable");
+        if (m_remoteMainLiftPresentationActive &&
+            (m_networkMode == CoopNetworkMode::Off ||
+                (IsSessionGameplayReady() && !m_saveLoadGuardActive && wrongLevel)))
+        {
+            ClearRemoteMainLiftPresentation(
+                "cleared remote main lift presentation outside lobby",
+                /*clearPendingTransit=*/true);
+        }
         return;
     }
 
@@ -63627,6 +63812,8 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
             m_mainLiftOutageAwaitingContinuation = false;
             m_remoteMainLiftPresentationActive = true;
             m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
             m_remoteMainLiftTargetPosition =
                 m_pendingRemoteMainLiftTransitTargetPosition;
             m_lastRemoteMainLiftPresentationEvent =
@@ -63662,6 +63849,7 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
                 button =
                     pendingLink == "Lobby" ? 1 :
                     pendingLink == "Arboretum" ? 0 :
+                    pendingLink == "Life Support" ? 2 :
                     m_pendingRemoteMainLiftTransitTargetPosition.z <
                             liftEntity->GetWorldPos().z
                         ? 1
@@ -63719,6 +63907,8 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
                 m_pendingRemoteMainLiftObserverReplay = false;
                 m_remoteMainLiftPresentationActive = true;
                 m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+                m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+                m_remoteMainLiftPresentationStalledSeconds = 0.0f;
                 m_remoteMainLiftTargetPosition =
                     m_pendingRemoteMainLiftTransitTargetPosition;
                 ++m_remoteMainLiftPresentationFrames;
@@ -63750,11 +63940,12 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
             }
             else
             {
-                m_pendingRemoteMainLiftTransit = false;
-                m_pendingRemoteMainLiftObserverReplay = false;
-                m_lastRemoteMainLiftPresentationEvent =
+                const std::string failedEvent =
                     "failed deferred native kiosk transit detail=" +
                     (transitDetail.empty() ? lookupDetail : transitDetail);
+                ClearRemoteMainLiftPresentation(
+                    failedEvent.c_str(),
+                    /*clearPendingTransit=*/true);
                 LogCoop(m_lastRemoteMainLiftPresentationEvent);
             }
         }
@@ -63768,35 +63959,18 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
         return;
     }
 
-    if (m_remoteMainLiftPresentationActive)
-        ++m_remoteMainLiftPresentationFrames;
+    const bool hasLastPosition = m_mainLiftHasLastPosition;
+    const float liftDeltaZ = hasLastPosition
+        ? (liftPosition.z - m_mainLiftLastPosition.z)
+        : 0.0f;
+    const bool liftMoving =
+        hasLastPosition && std::fabs(liftDeltaZ) > kMovingEpsilon;
 
-    if (m_remoteMainLiftPresentationActive &&
-        !m_pendingRemoteMainLiftTransit)
-    {
-        if ((liftPosition - m_remoteMainLiftTargetPosition).GetLengthSquared() <= 0.01f)
-        {
-            // TransitComplete and its kiosk/global-fact callbacks run just
-            // after the mover reaches its exact target. Keep the observer
-            // presentation guard alive through that tail so none of those
-            // duplicate outputs can rewind Area Authority.
-            m_remoteMainLiftPresentationSettleSeconds +=
-                std::max(0.0f, frameTime);
-            if (m_remoteMainLiftPresentationSettleSeconds >= 2.0f)
-            {
-                m_remoteMainLiftPresentationActive = false;
-                m_remoteMainLiftPresentationSettleSeconds = 0.0f;
-                m_remoteMainLiftVelocity = Vec3(ZERO);
-                m_lastRemoteMainLiftPresentationEvent =
-                    "completed deferred native transit target=" +
-                    FormatVec3Trace(m_remoteMainLiftTargetPosition);
-            }
-        }
-        else
-        {
-            m_remoteMainLiftPresentationSettleSeconds = 0.0f;
-        }
-    }
+    TickRemoteMainLiftPresentationState(
+        liftPosition,
+        hasLastPosition,
+        liftMoving,
+        frameTime);
 
     if (!m_mainLiftHasLastPosition)
     {
@@ -63804,9 +63978,6 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
         m_mainLiftHasLastPosition = true;
         return;
     }
-
-    const float liftDeltaZ = liftPosition.z - m_mainLiftLastPosition.z;
-    const bool liftMoving = std::fabs(liftDeltaZ) > kMovingEpsilon;
 
     const Vec3 previousLiftPosition(
         liftPosition.x,
@@ -64374,19 +64545,42 @@ bool ModMain::QueueLocalAreaObjectEventForHook(
     if (m_networkMode == CoopNetworkMode::Client &&
         !IsClientAreaAuthorityActive() &&
         m_remoteMainLiftPresentationActive &&
-        eventKind != CoopProtocol::kAreaObjectEventMainLiftOutage &&
-        eventKind != CoopProtocol::kAreaObjectEventGenericElevatorKioskButtonPressed)
+        eventKind != CoopProtocol::kAreaObjectEventMainLiftOutage)
     {
-        // Native observer lift presentation produces the same delayed kiosk,
-        // door and trigger outputs as the authoritative ride. Keep those
-        // effects local; publishing them would rewind the already-completed
-        // Area Authority lift when the slower observer reaches a checkpoint.
-        ++m_reentrantAreaObjectEventSkips;
-        m_lastAreaObjectEvent =
-            "area_object_skip_remote_main_lift_presentation_kind_" +
-            std::to_string(eventKind) + "_guid_" +
-            std::to_string(targetGuid);
-        return false;
+        const bool settledPresentation =
+            IsRemoteMainLiftPresentationSettled();
+        const bool allowGenericElevatorPress =
+            eventKind == CoopProtocol::kAreaObjectEventGenericElevatorKioskButtonPressed &&
+            !m_replayingRemoteMainLiftKioskPress &&
+            settledPresentation;
+        const bool allowKioskPress =
+            eventKind == CoopProtocol::kAreaObjectEventKioskButtonPressed &&
+            !m_replayingRemoteMainLiftKioskPress &&
+            (settledPresentation || !m_mainLiftPassengerAttached);
+        if (!allowGenericElevatorPress && !allowKioskPress)
+        {
+            // Native observer lift presentation produces the same delayed kiosk,
+            // door and trigger outputs as the authoritative ride. Keep those
+            // effects local; publishing them would rewind the already-completed
+            // Area Authority lift when the slower observer reaches a checkpoint.
+            // Mid-transit elevator presses must also stay local so a click on a
+            // moving observer lift cannot reverse or relaunch Area Authority.
+            ++m_reentrantAreaObjectEventSkips;
+            m_lastAreaObjectEvent =
+                "area_object_skip_remote_main_lift_presentation_kind_" +
+                std::to_string(eventKind) + "_guid_" +
+                std::to_string(targetGuid);
+            return false;
+        }
+        if (allowGenericElevatorPress)
+        {
+            // Accepting a local elevator press once the observer has settled
+            // hands off from the finished remote presentation; otherwise the
+            // cabin moving away from the previous floor's target would reset
+            // the settle timer and wedge presentation suppression.
+            ClearRemoteMainLiftPresentation(
+                "cleared remote main lift presentation on settled local elevator kiosk press");
+        }
     }
 
     if (capturedAuthorityConsequence &&
@@ -65018,6 +65212,8 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
             // its Moving output changes the kiosk synchronously.
             m_remoteMainLiftPresentationActive = true;
             m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
         }
         detail =
             "queued_native_main_lift_outage_event_" +
@@ -65185,6 +65381,8 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
             m_pendingRemoteMainLiftTransitTargetPosition = destinationPosition;
             m_remoteMainLiftPresentationActive = true;
             m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
             m_remoteMainLiftTargetPosition = destinationPosition;
             m_lastRemoteMainLiftPresentationEvent =
                 std::string(localVanillaTransitAlreadyActive
