@@ -1692,7 +1692,9 @@ public:
     void ObserveLocalDialogueActivity(uint64_t dialogueId, uint64_t lineId, const char* reason);
     void OnLocalDialogueCompleted(uint64_t dialogueId, bool complete, const char* reason);
     void OnLocalStoryConditionStateChanged(ArkGameStateConditionManager* manager, uint16_t eventKind, uint64_t id, int count, bool changed, const char* reason);
-    bool CanPlayNativeCookIntro() const;
+    bool CanPlayNativeCookIntro(uint16_t nodeId = 0) const;
+    void RecordLocalCookIntroNodePlayed(uint16_t nodeId);
+    bool IsCookIntroDialogue(uint64_t ruleId) const;
     void OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason);
     void SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer);
     void ResetCoralQuestScans(ArkObjectiveComponent* component);
@@ -3266,6 +3268,8 @@ private:
     std::unordered_set<uint64_t> m_appliedStoryEventIds;
     std::unordered_map<uint64_t, uint32_t> m_storyRemoteEventCounts;
     bool m_mirroringCookIntro = false;
+    bool m_cookIntroStartedByRemote = false;
+    std::unordered_set<uint16_t> m_cookIntroLocalNodesFired;
     bool m_applyingRemoteStoryEvent = false;
     bool m_applyingRemoteCorpsePhantomResult = false;
     bool m_debugCorpsePhantomPending = false;
