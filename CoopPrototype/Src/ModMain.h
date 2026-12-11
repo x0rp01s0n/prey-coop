@@ -3509,6 +3509,7 @@ private:
         bool keepUntilArea;
     };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
+    uint32_t m_cargoBayExitReplayEpoch = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
     std::string m_lastDialogueLeaseEvent = "-";

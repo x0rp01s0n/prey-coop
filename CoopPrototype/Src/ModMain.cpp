@@ -417,12 +417,16 @@ constexpr char kCargoBayLevel[] = "campaign/engineering/cargobay";
 constexpr uint64_t kCargoBayShippingObjective = 844024417256800186ULL;
 constexpr uint64_t kCargoBayFindSarahTask = 4349723564878623606ULL;
 constexpr uint64_t kCargoBayOpenBayBTask = 4349723564878622331ULL;
+constexpr uint64_t kCargoBayEliminateTyphonTask = 4349723564945226064ULL;
 constexpr int64_t kCargoBayShippingInitialDescription = 4349723564878700142LL;
 constexpr int64_t kCargoBayShippingDoorOpenDescription = 4349723564915766508LL;
 constexpr int64_t kCargoBayShippingSarahKilledDescription = 4349723564960786029LL;
 constexpr int64_t kCargoBayShippingFinalTurretsDescription = 4349723564915766589LL;
 constexpr int64_t kCargoBayEarlyExitDescription = 4349723564915766724LL;
 constexpr uint64_t kCargoBayTurretsReadyToken = 1965443384;
+constexpr uint64_t kLifeSupportLocation = 4349723564895209499ULL;
+constexpr uint64_t kCargoBayLifeSupportDoor = 0x4335CC75340305F8ULL;
+constexpr uint64_t kCargoBayTransitionsGraph = 0x4A897E55FC21B6ECULL;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -3481,9 +3485,40 @@ bool IsCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& packet)
          (packet.eventKind == CoopProtocol::kStoryEventTaskActivated && packet.targetId == kCargoBayOpenBayBTask));
 }
 
-bool SupersedesCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& newer, const CoopProtocol::StoryEventPacket& pending)
+bool SupersedesPendingCargoJournal(
+    const CoopProtocol::StoryEventPacket& newer, const CoopProtocol::StoryEventPacket& pending, bool cargoBayEarlyExit)
 {
-    if (newer.levelId != pending.levelId || newer.worldEpoch != pending.worldEpoch || !IsCargoArrivalCatchup(pending))
+    if (newer.levelId != pending.levelId || newer.worldEpoch != pending.worldEpoch)
+        return false;
+    if (cargoBayEarlyExit)
+    {
+        constexpr uint64_t cargoLevelId = HashNormalizedLevelName(kCargoBayLevel);
+        if (pending.levelId != cargoLevelId)
+            return false;
+        if (pending.eventKind == CoopProtocol::kStoryEventGlobalBool &&
+            pending.targetId == kCargoBayTurretsReadyToken)
+            return true;
+        if (pending.eventKind == CoopProtocol::kStoryEventObjectiveAssigned &&
+            pending.targetId == kCargoBayShippingObjective)
+            return true;
+        if ((pending.eventKind == CoopProtocol::kStoryEventTaskActivated ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskCompleted ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskFailed ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskDeactivated) &&
+            (pending.targetId == kCargoBayFindSarahTask ||
+             pending.targetId == kCargoBayOpenBayBTask))
+            return true;
+        if ((pending.eventKind == CoopProtocol::kStoryEventTaskActivated ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskDeactivated) &&
+            pending.targetId == kCargoBayEliminateTyphonTask)
+            return true;
+        return pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription &&
+            (pending.targetId == kCargoBayShippingInitialDescription ||
+             pending.targetId == kCargoBayShippingDoorOpenDescription ||
+             pending.targetId == kCargoBayShippingSarahKilledDescription ||
+             pending.targetId == kCargoBayShippingFinalTurretsDescription);
+    }
+    if (!IsCargoArrivalCatchup(pending))
         return false;
     if (pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription)
         return newer.eventKind == CoopProtocol::kStoryEventObjectiveDescription && IsLaterCargoShippingDescription(newer.targetId);
@@ -3503,6 +3538,24 @@ bool IsCargoBayJournalPrerequisite(uint16_t kind, uint64_t targetId, uint64_t le
 bool IsAreaStoryUpdate(uint16_t kind, uint64_t targetId, uint64_t levelId)
 {
     return IsStoryJournalUpdate(kind) || IsCargoBayJournalPrerequisite(kind, targetId, levelId);
+}
+
+bool IsCargoBayEarlyExitStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId != HashNormalizedLevelName(kCargoBayLevel))
+        return false;
+
+    return (eventKind == CoopProtocol::kStoryEventTaskFailed && targetId == kCargoBayEliminateTyphonTask &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::FAILED)) ||
+        (eventKind == CoopProtocol::kStoryEventObjectiveCompleted && targetId == kCargoBayShippingObjective &&
+            count == static_cast<int32_t>(EArkObjectiveState::COMPLETED)) ||
+        (eventKind == CoopProtocol::kStoryEventObjectiveDescription && targetId == kCargoBayEarlyExitDescription && count == 1);
+}
+
+bool IsCargoBayEarlyExitStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return (packet.flags & CoopProtocol::kStoryEventFlagCargoBayEarlyExit) != 0 &&
+        IsCargoBayEarlyExitStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
 }
 
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
@@ -27189,6 +27242,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     if (!loadFailed && !arkLevelTransitionComplete)
     {
         m_pendingStoryEvents.clear();
+        m_cargoBayExitReplayEpoch = 0;
         // A native save load starts a different save timeline. Never export
         // entity transforms or durable object outcomes captured from the
         // previously loaded save into the new host/save scope.
@@ -42010,6 +42064,122 @@ bool FlowInputMatches(
     return false;
 }
 
+bool QueueNativeCargoBayEarlyExit()
+{
+    auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+    if (!entities || !IsLikelyRuntimeCppObject(entities))
+        return false;
+
+    EntityId graphEntityId = INVALID_ENTITYID;
+    EntityId doorId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit graph guid",
+            [entities]() { return entities->FindEntityByGuid(kCargoBayTransitionsGraph); },
+            graphEntityId,
+            nullptr) ||
+        graphEntityId == INVALID_ENTITYID ||
+        !TryGuardedCall(
+            "Cargo Bay early exit door guid",
+            [entities]() { return entities->FindEntityByGuid(kCargoBayLifeSupportDoor); },
+            doorId,
+            nullptr) ||
+        doorId == INVALID_ENTITYID)
+    {
+        return false;
+    }
+
+    IEntity* entity = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit graph entity",
+            [entities, graphEntityId]() { return entities->GetEntity(graphEntityId); },
+            entity,
+            nullptr) ||
+        !entity || !IsLikelyRuntimeCppObject(entity))
+    {
+        return false;
+    }
+
+    IEntityFlowGraphProxy* proxy = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit flowgraph proxy",
+            [entity]() { return static_cast<IEntityFlowGraphProxy*>(entity->GetProxy(ENTITY_PROXY_FLOWGRAPH)); },
+            proxy,
+            nullptr) ||
+        !proxy || !IsLikelyRuntimeCppObject(proxy))
+    {
+        return false;
+    }
+
+    IFlowGraph* graph = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit flowgraph",
+            [proxy]() { return proxy->GetFlowGraph(); },
+            graph,
+            nullptr) ||
+        !graph || !IsLikelyRuntimeCppObject(graph))
+    {
+        return false;
+    }
+
+    // Run the door's optional-fight consequence branch, not the travel branch.
+    SFlowAddress targetPort{};
+    bool foundEdge = false;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit find edge",
+            [graph, doorId, &targetPort]() -> bool
+            {
+                auto edges = graph->CreateEdgeIterator();
+                if (!edges)
+                    return false;
+                IFlowEdgeIterator::Edge edge{};
+                while (edges->Next(edge))
+                {
+                    if (graph->GetEntityId(edge.fromNodeId) != doorId)
+                        continue;
+
+                    SFlowNodeConfig fromConfig{};
+                    graph->GetNodeConfiguration(edge.fromNodeId, fromConfig);
+                    bool confirmedOutput = false;
+                    if (fromConfig.pOutputPorts)
+                    {
+                        for (uint16_t port = 0; port < 64; ++port)
+                        {
+                            const char* portName = fromConfig.pOutputPorts[port].name;
+                            if (!portName)
+                                break;
+                            if (port == edge.fromPortId)
+                            {
+                                confirmedOutput = std::strcmp(portName, "Confirmed") == 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (!confirmedOutput)
+                        continue;
+
+                    const char* type = graph->GetNodeTypeName(edge.toNodeId);
+                    if (!type || std::strcmp(type, "Ark:Objectives:GetTaskState") != 0 ||
+                        !FlowInputMatches(*graph, edge.toNodeId, "task_Task", std::to_string(kCargoBayEliminateTyphonTask)))
+                        continue;
+
+                    targetPort = SFlowAddress(edge.toNodeId, edge.toPortId, false);
+                    return true;
+                }
+                return false;
+            },
+            foundEdge,
+            nullptr) ||
+        !foundEdge)
+    {
+        return false;
+    }
+
+    return TryGuardedVoidCall(
+        "Cargo Bay early exit activate port",
+        [graph, targetPort]() { graph->ActivatePort(targetPort, SFlowSystemVoid()); },
+        nullptr);
+}
+
 bool FindAuthoredMissionTransitionEdge(
     IFlowGraph& graph,
     const std::string& nextLevel,
@@ -53638,6 +53808,7 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
     m_pendingStoryEvents.clear();
+    m_cargoBayExitReplayEpoch = 0;
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
     m_applyingRemoteStoryEvent = false;
@@ -61557,13 +61728,22 @@ bool ModMain::QueueLocalStoryEventForHook(
     if (IsReplayingRemoteDialogue())
         return false;
 
+    const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(eventKind, targetId, count, m_localLevelId);
+    const bool nativeCargoBayExit = cargoBayEarlyExit && m_arkLevelTransitionLoadActive &&
+        m_pendingArkTransitionLocationId == kLifeSupportLocation;
     const bool sharedAccessGrant = IsSharedAccessGrant(eventKind, targetId, count);
     const bool journalUpdate = IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     // Restoring an older save is not a new grant. Native area travel keeps the live world.
     if ((sharedAccessGrant && loading && !m_arkLevelTransitionLoadActive) ||
-        (journalUpdate && loading))
+        (journalUpdate && loading && !nativeCargoBayExit))
         return false;
+
+    // The native branch queues callbacks after the remote mutation has returned.
+    if (cargoBayEarlyExit && m_cargoBayExitReplayEpoch != 0 && m_cargoBayExitReplayEpoch == m_localWorldEpoch)
+        return false;
+    if (nativeCargoBayExit)
+        flags |= CoopProtocol::kStoryEventFlagCargoBayEarlyExit;
 
     const bool classifiedStoryKind =
         eventKind >= CoopProtocol::kStoryEventGrantKeycard &&
@@ -69079,8 +69259,10 @@ void ModMain::HandleStoryEvent(
     ++m_receivedStoryEventPackets;
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
-    const bool journalUpdate = packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
-    const bool travelSafeStory = sharedAccessGrant || journalUpdate;
+    const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
+    const bool journalUpdate = !cargoBayEarlyExit && packet.levelId != 0 &&
+        IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
+    const bool travelSafeStory = sharedAccessGrant || cargoBayEarlyExit || journalUpdate;
     if (!travelSafeStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
@@ -69140,7 +69322,8 @@ void ModMain::HandleStoryEvent(
     if (travelSafeStory && loading && !m_arkLevelTransitionLoadActive)
     {
         ++m_droppedStoryEventPackets;
-        m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" : "drop_journal_update_during_save_load";
+        m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
+            cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" : "drop_journal_update_during_save_load";
         return;
     }
 
@@ -69173,25 +69356,31 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    if ((travelSafeStory && loading) ||
-        (journalUpdate && !IsGameReady()) || (otherArea && keepUntilArea))
+    const bool defer = (travelSafeStory && loading) ||
+        ((journalUpdate || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
+    if (defer && keepUntilArea)
     {
-        if (keepUntilArea)
+        const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
         {
-            const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
+            return sameAreaAndWorld(pending) &&
+                ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
+                 (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
+        });
+        if (prior != m_pendingStoryEvents.end())
+            return;
+    }
+    if ((defer && keepUntilArea) || cargoBayEarlyExit)
+        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+            [&packet, cargoBayEarlyExit](const auto& pending)
             {
-                return sameAreaAndWorld(pending) &&
-                    ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
-                     (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
-            });
-            if (prior != m_pendingStoryEvents.end())
-                return;
-            m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
-                [&packet](const auto& pending) { return SupersedesCargoArrivalCatchup(packet, pending.packet); }),
-                m_pendingStoryEvents.end());
-        }
+                return SupersedesPendingCargoJournal(packet, pending.packet, cargoBayEarlyExit);
+            }),
+            m_pendingStoryEvents.end());
+    if (defer)
+    {
         m_pendingStoryEvents.push_back({packet, keepUntilArea});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
+            cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
             LogCoop(m_lastStoryEvent);
@@ -69236,8 +69425,28 @@ void ModMain::HandleStoryEvent(
     std::string detail;
 
     m_applyingRemoteStoryEvent = true;
-    const bool applied =
-        ApplyStoryEventMutation(packet, detail);
+    const bool inCargoBay = cargoBayEarlyExit && IsKnownSameLevel(m_localLevelName, kCargoBayLevel);
+    bool cargoBayDefenseAlreadyWon = false;
+    if (cargoBayEarlyExit)
+    {
+        int taskState = -1;
+        if (auto* component = GetStoryObjectiveComponent();
+            component && TryReadStoryTaskState(component, kCargoBayEliminateTyphonTask, taskState, "Cargo Bay native exit task", nullptr))
+        {
+            // None of the early-exit packets may undo or race a completed Cargo Bay defense.
+            cargoBayDefenseAlreadyWon = taskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED);
+            if (inCargoBay && !cargoBayDefenseAlreadyWon && m_cargoBayExitReplayEpoch != packet.worldEpoch &&
+                taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE) && QueueNativeCargoBayEarlyExit())
+                m_cargoBayExitReplayEpoch = packet.worldEpoch;
+        }
+    }
+
+    const bool nativeCargoBayExit = inCargoBay && m_cargoBayExitReplayEpoch == packet.worldEpoch;
+    const bool applied = cargoBayDefenseAlreadyWon || nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
+    if (cargoBayDefenseAlreadyWon)
+        detail = "already_completed_cargo_bay_defense";
+    else if (nativeCargoBayExit)
+        detail = "native_cargo_bay_early_exit_queued";
     m_applyingRemoteStoryEvent = false;
 
     if (!applied)
