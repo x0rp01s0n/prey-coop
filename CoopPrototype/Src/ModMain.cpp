@@ -422,12 +422,16 @@ constexpr char kCargoBayLevel[] = "campaign/engineering/cargobay";
 constexpr uint64_t kCargoBayShippingObjective = 844024417256800186ULL;
 constexpr uint64_t kCargoBayFindSarahTask = 4349723564878623606ULL;
 constexpr uint64_t kCargoBayOpenBayBTask = 4349723564878622331ULL;
+constexpr uint64_t kCargoBayEliminateTyphonTask = 4349723564945226064ULL;
 constexpr int64_t kCargoBayShippingInitialDescription = 4349723564878700142LL;
 constexpr int64_t kCargoBayShippingDoorOpenDescription = 4349723564915766508LL;
 constexpr int64_t kCargoBayShippingSarahKilledDescription = 4349723564960786029LL;
 constexpr int64_t kCargoBayShippingFinalTurretsDescription = 4349723564915766589LL;
 constexpr int64_t kCargoBayEarlyExitDescription = 4349723564915766724LL;
 constexpr uint64_t kCargoBayTurretsReadyToken = 1965443384;
+constexpr uint64_t kLifeSupportLocation = 4349723564895209499ULL;
+constexpr uint64_t kCargoBayLifeSupportDoor = 0x4335CC75340305F8ULL;
+constexpr uint64_t kCargoBayTransitionsGraph = 0x4A897E55FC21B6ECULL;
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -3435,6 +3439,11 @@ bool IsSharedAccessGrant(uint16_t eventKind, uint64_t targetId, int32_t count)
             eventKind == CoopProtocol::kStoryEventRosterPassword);
 }
 
+bool IsSharedAccessGrant(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
+}
+
 constexpr std::array<uint64_t, 2> kCoralExteriorMarkers{
     0x49F26AC34795C8A9ull, 0x4C24A48ED6D3ACC5ull,
 };
@@ -3526,9 +3535,40 @@ bool IsCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& packet)
          (packet.eventKind == CoopProtocol::kStoryEventTaskActivated && packet.targetId == kCargoBayOpenBayBTask));
 }
 
-bool SupersedesCargoArrivalCatchup(const CoopProtocol::StoryEventPacket& newer, const CoopProtocol::StoryEventPacket& pending)
+bool SupersedesPendingCargoJournal(
+    const CoopProtocol::StoryEventPacket& newer, const CoopProtocol::StoryEventPacket& pending, bool cargoBayEarlyExit)
 {
-    if (newer.levelId != pending.levelId || newer.worldEpoch != pending.worldEpoch || !IsCargoArrivalCatchup(pending))
+    if (newer.levelId != pending.levelId || newer.worldEpoch != pending.worldEpoch)
+        return false;
+    if (cargoBayEarlyExit)
+    {
+        constexpr uint64_t cargoLevelId = HashNormalizedLevelName(kCargoBayLevel);
+        if (pending.levelId != cargoLevelId)
+            return false;
+        if (pending.eventKind == CoopProtocol::kStoryEventGlobalBool &&
+            pending.targetId == kCargoBayTurretsReadyToken)
+            return true;
+        if (pending.eventKind == CoopProtocol::kStoryEventObjectiveAssigned &&
+            pending.targetId == kCargoBayShippingObjective)
+            return true;
+        if ((pending.eventKind == CoopProtocol::kStoryEventTaskActivated ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskCompleted ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskFailed ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskDeactivated) &&
+            (pending.targetId == kCargoBayFindSarahTask ||
+             pending.targetId == kCargoBayOpenBayBTask))
+            return true;
+        if ((pending.eventKind == CoopProtocol::kStoryEventTaskActivated ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskDeactivated) &&
+            pending.targetId == kCargoBayEliminateTyphonTask)
+            return true;
+        return pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription &&
+            (pending.targetId == kCargoBayShippingInitialDescription ||
+             pending.targetId == kCargoBayShippingDoorOpenDescription ||
+             pending.targetId == kCargoBayShippingSarahKilledDescription ||
+             pending.targetId == kCargoBayShippingFinalTurretsDescription);
+    }
+    if (!IsCargoArrivalCatchup(pending))
         return false;
     if (pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription)
         return newer.eventKind == CoopProtocol::kStoryEventObjectiveDescription && IsLaterCargoShippingDescription(newer.targetId);
@@ -3557,6 +3597,24 @@ bool IsAreaStoryUpdate(uint16_t kind, uint64_t targetId, uint64_t levelId)
         IsDeepStorageVoiceUnlock(kind, targetId, levelId);
 }
 
+bool IsCargoBayEarlyExitStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId != HashNormalizedLevelName(kCargoBayLevel))
+        return false;
+
+    return (eventKind == CoopProtocol::kStoryEventTaskFailed && targetId == kCargoBayEliminateTyphonTask &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::FAILED)) ||
+        (eventKind == CoopProtocol::kStoryEventObjectiveCompleted && targetId == kCargoBayShippingObjective &&
+            count == static_cast<int32_t>(EArkObjectiveState::COMPLETED)) ||
+        (eventKind == CoopProtocol::kStoryEventObjectiveDescription && targetId == kCargoBayEarlyExitDescription && count == 1);
+}
+
+bool IsCargoBayEarlyExitStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return (packet.flags & CoopProtocol::kStoryEventFlagCargoBayEarlyExit) != 0 &&
+        IsCargoBayEarlyExitStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
+}
+
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
 {
     if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
@@ -3565,6 +3623,7 @@ bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_
     CoopProtocol::StoryEventPacket packet = {};
     std::memcpy(&packet, payload, sizeof(packet));
     return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count) ||
+        IsCargoBayEarlyExitStoryEvent(packet) ||
         (packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId));
 }
 
@@ -3586,6 +3645,7 @@ bool IsAreaScopedReliablePayload(uint16_t payloadType)
     case CoopProtocol::PacketType::HazardEvent:
     case CoopProtocol::PacketType::CorpsePhantomRequest:
     case CoopProtocol::PacketType::EnemyInteraction:
+    case CoopProtocol::PacketType::NpcConsciousness:
         return true;
     default:
         return false;
@@ -8518,11 +8578,19 @@ static auto s_hookFlashUIShowLoadingScreen = CFlashUI::FShowLoadingScreen.MakeHo
 static auto s_hookFlashUIHideLoadingScreen = CFlashUI::FHideLoadingScreen.MakeHook();
 static auto s_hookArkWrenchComponentKillNpc = ArkWrenchComponent::FKillNpc.MakeHook();
 static auto s_hookArkNpcOnKill = ArkNpc::FOnKill.MakeHook();
+// Ark:NPC:NpcKill and the actor method it invokes without a hit.
+static PreyFunction<void(IFlowNode*, IFlowNode::EFlowEvent, IFlowNode::SActivationInfo*)> s_npcKillFlow(0x1407790);
+static auto s_hookNpcKillFlow = s_npcKillFlow.MakeHook();
+static PreyFunction<IActor*(EntityId)> s_getArkNpcActor(0x150D030);
+static PreyFunction<void(IActor*)> s_killArkNpcActor(0x150E660);
+static thread_local unsigned s_npcKillFlowDepth = 0;
+static thread_local unsigned s_npcWrenchFinisherDepth = 0;
 static PreyFunction<void(IFlowNode*, IFlowNode::EFlowEvent, IFlowNode::SActivationInfo*)> s_physicsActionImpulseFlow(0x493010);
 static auto s_hookPhysicsActionImpulseFlow = s_physicsActionImpulseFlow.MakeHook();
 static auto s_hookArkNpcMakeUnconscious = ArkNpc::FMakeUnconscious.MakeHook();
 static auto s_hookArkNpcMakeConscious = ArkNpc::FMakeConscious.MakeHook();
 static auto s_hookArkNpcStartStun = ArkNpc::FStartStun.MakeHook();
+static auto s_hookArkNpcStopStun = ArkNpc::FStopStun.MakeHook();
 static auto s_hookArkNpcRagdoll = ArkNpc::FRagdoll.MakeHook();
 static auto s_hookArkNpcPushIndefiniteRagdoll = ArkNpc::FPushIndefiniteRagdoll.MakeHook();
 static auto s_hookArkNpcOnCollisionSignal = ArkNpc::FOnCollisionSignal.MakeHook();
@@ -15237,9 +15305,57 @@ static bool ArkPsiThermalBlast_TriggerExplosion_Hook(CArkPsiThermalBlast* blast,
 static void PhysicsActionImpulseFlow_ProcessEvent_Hook(
     IFlowNode* node, IFlowNode::EFlowEvent event, IFlowNode::SActivationInfo* info)
 {
-    if (gMod && event == IFlowNode::eFE_Activate && info && info->pEntity && IsPortActive(info, 0))
-        gMod->NoteScriptedCorpseImpulse(*info->pEntity);
+    if (gMod && event == IFlowNode::eFE_Activate && info)
+    {
+        IEntity* targetEntity = nullptr;
+        bool activatePort = false;
+        if (TryGuardedCall(
+                "PhysicsActionImpulseFlow ProcessEvent activate check",
+                [info, &targetEntity]()
+                {
+                    if (!info->pEntity || !info->pInputPorts)
+                        return false;
+                    targetEntity = info->pEntity;
+                    return IsPortActive(info, 0);
+                },
+                activatePort,
+                nullptr) &&
+            activatePort &&
+            targetEntity)
+        {
+            gMod->NoteScriptedCorpseImpulse(*targetEntity);
+        }
+    }
     s_hookPhysicsActionImpulseFlow.InvokeOrig(node, event, info);
+}
+
+struct ScopedThreadLocalDepthGuard
+{
+    explicit ScopedThreadLocalDepthGuard(unsigned& depth)
+        : m_depth(depth)
+    {
+        ++m_depth;
+    }
+
+    ~ScopedThreadLocalDepthGuard()
+    {
+        if (m_depth > 0)
+            --m_depth;
+    }
+
+    unsigned& m_depth;
+};
+
+static void NpcKillFlow_ProcessEvent_Hook(
+    IFlowNode* node, IFlowNode::EFlowEvent event, IFlowNode::SActivationInfo* info)
+{
+    if (event != IFlowNode::eFE_Activate)
+    {
+        s_hookNpcKillFlow.InvokeOrig(node, event, info);
+        return;
+    }
+    ScopedThreadLocalDepthGuard depthGuard(s_npcKillFlowDepth);
+    s_hookNpcKillFlow.InvokeOrig(node, event, info);
 }
 
 static void ArkNpc_OnKill_LifecycleTrace_Hook(ArkNpc* npc, bool postSerializeKill)
@@ -15262,7 +15378,12 @@ static void ArkNpc_OnKill_LifecycleTrace_Hook(ArkNpc* npc, bool postSerializeKil
             entityId,
             npc,
             postSerializeKill ? "postSerialize=1" : "postSerialize=0");
+    const bool scripted = s_npcKillFlowDepth != 0;
+    if (gMod && scripted && !postSerializeKill)
+        gMod->NoteNativeEnemyKill(entityId, true);
     s_hookArkNpcOnKill.InvokeOrig(npc, postSerializeKill);
+    if (gMod && !scripted && !postSerializeKill)
+        gMod->NoteNativeEnemyKill(entityId, false);
     if (gMod)
         gMod->RecordNativeEntityLifecycleTrace(
             "ArkNpc::OnKill after",
@@ -15276,7 +15397,10 @@ static void ArkWrenchComponent_KillNpc_CoopDeath_Hook(
     ArkNpc& npc,
     unsigned weaponId)
 {
-    s_hookArkWrenchComponentKillNpc.InvokeOrig(wrench, npc, weaponId);
+    {
+        ScopedThreadLocalDepthGuard depthGuard(s_npcWrenchFinisherDepth);
+        s_hookArkWrenchComponentKillNpc.InvokeOrig(wrench, npc, weaponId);
+    }
     if (gMod && wrench)
         gMod->OnNativeWrenchFinisherPost(*wrench, npc, weaponId);
 }
@@ -15293,9 +15417,13 @@ static void ArkNpc_MakeUnconscious_LifecycleTrace_Hook(ArkNpc* npc)
     }
     if (gMod)
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeUnconscious before", entityId, npc, nullptr);
+    const bool wasUnconscious = npc && npc->IsUnconscious();
     s_hookArkNpcMakeUnconscious.InvokeOrig(npc);
     if (gMod)
+    {
+        gMod->OnNativeNpcConsciousnessChanged(entityId, npc, wasUnconscious);
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeUnconscious after", entityId, nullptr, nullptr);
+    }
 }
 
 static void ArkNpc_MakeConscious_LifecycleTrace_Hook(ArkNpc* npc)
@@ -15310,9 +15438,13 @@ static void ArkNpc_MakeConscious_LifecycleTrace_Hook(ArkNpc* npc)
     }
     if (gMod)
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeConscious before", entityId, npc, nullptr);
+    const bool wasUnconscious = npc && npc->IsUnconscious();
     s_hookArkNpcMakeConscious.InvokeOrig(npc);
     if (gMod)
+    {
+        gMod->OnNativeNpcConsciousnessChanged(entityId, npc, wasUnconscious);
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::MakeConscious after", entityId, nullptr, nullptr);
+    }
 }
 
 static void ArkNpc_StartStun_ProxyGuard_Hook(ArkNpc* npc, unsigned instigatorId, float duration)
@@ -15325,7 +15457,26 @@ static void ArkNpc_StartStun_ProxyGuard_Hook(ArkNpc* npc, unsigned instigatorId,
         gMod->RecordNativeEntityLifecycleTrace("ArkNpc::StartStun suppressed proxy", entityId, npc, nullptr);
         return;
     }
+    if (gMod && gMod->DeferNativeNpcStun(entityId, npc, instigatorId, duration))
+        return;
     s_hookArkNpcStartStun.InvokeOrig(npc, instigatorId, duration);
+    if (gMod)
+    {
+        gMod->OnNativeNpcStunChanged(entityId, npc, instigatorId, duration, true);
+        gMod->RecordNativeEntityLifecycleTrace("ArkNpc::StartStun after", entityId, nullptr, nullptr);
+    }
+}
+
+static void ArkNpc_StopStun_Hook(ArkNpc* npc)
+{
+    const EntityId entityId = ResolveNpcEntityIdForLifecycleTrace(npc);
+    const bool wasStunned = npc && npc->IsStunned();
+    s_hookArkNpcStopStun.InvokeOrig(npc);
+    if (gMod && wasStunned)
+    {
+        gMod->OnNativeNpcStunChanged(entityId, npc, INVALID_ENTITYID, 0.0f, false);
+        gMod->RecordNativeEntityLifecycleTrace("ArkNpc::StopStun after", entityId, nullptr, nullptr);
+    }
 }
 
 static void ArkNpc_PushFear_ProxyGuard_Hook(
@@ -15818,11 +15969,28 @@ static void ArkNpcAbilityManager_RemoveAbility_TransitionGuard_Hook(
 static void ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook(void* manager, ArkNpc* npc)
 {
     // Native unregister treats the second registry's end marker as an owner when both lookups miss.
-    if (gMod && gMod->ShouldGuardArkNpcAbilityOwnerRemoval() &&
-        !s_funcArkNpcAbilityManagerFindRegisteredNpc(manager, npc))
+    if (gMod && gMod->ShouldGuardArkNpcAbilityOwnerRemoval())
     {
-        LogCoop("skipped native NPC ability-owner unregister: NPC not registered");
-        return;
+        void* registeredNpc = nullptr;
+        std::string guardReason;
+        const bool lookupOk =
+            manager &&
+            TryGuardedCall(
+                "ArkNpcAbilityManager::FindRegisteredNpc transition guard",
+                [manager, npc]()
+                {
+                    return s_funcArkNpcAbilityManagerFindRegisteredNpc(manager, npc);
+                },
+                registeredNpc,
+                &guardReason);
+        if (!lookupOk || !registeredNpc)
+        {
+            const char* reason = !manager
+                ? "manager_missing"
+                : (!lookupOk ? guardReason.c_str() : "npc_not_registered");
+            gMod->RecordSkippedArkNpcAbilityOwnerUnregister(manager, npc, reason);
+            return;
+        }
     }
 
     s_hookArkNpcAbilityManagerUnregisterNpc.InvokeOrig(manager, npc);
@@ -21831,10 +21999,18 @@ static void ArkOperatorDispenser_SetState_Hook(ArkOperatorDispenser* dispenser, 
     // Let SetLocked notify the flowgraph and change the lock. Vanilla selects the
     // idle state after egress; changing it now would cancel the movement callbacks.
     if (dispenser && dispenser == s_applyingRemoteDispenserLock &&
-        dispenser->m_state == EArkDispenserState::Processing &&
         (state == EArkDispenserState::Locked || state == EArkDispenserState::Unlocked))
     {
-        return;
+        EArkDispenserState currentState = EArkDispenserState::Invalid;
+        if (TryReadArkOperatorDispenserState(
+                dispenser,
+                currentState,
+                "area object operator dispenser remote lock state check",
+                nullptr) &&
+            currentState == EArkDispenserState::Processing)
+        {
+            return;
+        }
     }
 
     if (IsLocalOperatorDispenserState(state))
@@ -21877,9 +22053,22 @@ static void ArkOperatorDispenser_MovementDesireCallback_Hook(
 {
     const bool fulfilled = event == EArkNpcMovementDesireCallbackEvent::fulfilled;
     const bool failed = event == EArkNpcMovementDesireCallbackEvent::failed;
-    const int index = dispenser && (fulfilled || failed) ? dispenser->m_spawningIndex : -1;
-    const EntityId operatorId = index >= 0 && static_cast<size_t>(index) < dispenser->m_spawnedOperators.size()
-        ? dispenser->m_spawnedOperators[index].m_operatorId : INVALID_ENTITYID;
+    int index = -1;
+    EntityId operatorId = INVALID_ENTITYID;
+    if (dispenser && (fulfilled || failed))
+    {
+        TryGuardedCall(
+            "operator dispenser movement callback pre-read",
+            [dispenser, &index]()
+            {
+                index = dispenser->m_spawningIndex;
+                return index >= 0 && static_cast<size_t>(index) < dispenser->m_spawnedOperators.size()
+                    ? dispenser->m_spawnedOperators[index].m_operatorId
+                    : INVALID_ENTITYID;
+            },
+            operatorId,
+            nullptr);
+    }
     const bool trace = operatorId != INVALID_ENTITYID && gMod && gMod->ShouldTraceNativeNpcSpawn() &&
         gEnv && gEnv->pEntitySystem;
     if (trace)
@@ -21889,16 +22078,41 @@ static void ArkOperatorDispenser_MovementDesireCallback_Hook(
     s_hookArkOperatorDispenserMovementDesireCallback.InvokeOrig(dispenser, event);
 
     // The first fulfilled waypoint can just align the operator inside the dispenser.
-    if (gMod && fulfilled && operatorId != INVALID_ENTITYID &&
-        static_cast<size_t>(index) < dispenser->m_spawnedOperators.size())
+    if (gMod && dispenser && (fulfilled || failed) && operatorId != INVALID_ENTITYID && index >= 0)
     {
-        const auto& slot = dispenser->m_spawnedOperators[index];
-        if (slot.m_operatorId == operatorId && slot.m_bExited)
+        bool exitCompleted = false;
+        bool failedCleared = false;
+        TryGuardedCall(
+            "operator dispenser movement callback post-read",
+            [dispenser, index, operatorId, fulfilled, failed, &failedCleared]()
+            {
+                if (fulfilled && static_cast<size_t>(index) < dispenser->m_spawnedOperators.size())
+                {
+                    const auto& slot = dispenser->m_spawnedOperators[index];
+                    if (slot.m_operatorId == operatorId && slot.m_bExited)
+                        return true;
+                }
+                if (failed)
+                {
+                    const bool slotCleared =
+                        dispenser->m_spawningIndex != index ||
+                        dispenser->m_state != EArkDispenserState::Processing ||
+                        static_cast<size_t>(index) >= dispenser->m_spawnedOperators.size() ||
+                        dispenser->m_spawnedOperators[index].m_operatorId != operatorId ||
+                        dispenser->m_spawnedOperators[index].m_bExited;
+                    if (slotCleared)
+                        failedCleared = true;
+                }
+                return false;
+            },
+            exitCompleted,
+            nullptr);
+        if (exitCompleted || failedCleared)
         {
             gMod->OnOperatorDispenserExitCompletedForHook(operatorId);
             if (trace)
                 gMod->RecordNativeNpcSpawnTrace("ArkOperatorDispenser::ExitCompleted",
-                    gEnv->pEntitySystem->GetEntity(operatorId), "slot_exited");
+                    gEnv->pEntitySystem->GetEntity(operatorId), exitCompleted ? "slot_exited" : "failed_cleared");
         }
     }
 }
@@ -26911,6 +27125,20 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
                     !authorityState.sentDeadState &&
                     (authorityState.rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
                     (authorityState.rosterFlags & CoopProtocol::kEnemyRosterFlagRemoved) == 0;
+                // Native removal of a published body is not a level teardown or a reveal.
+                const auto roster = m_enemyRosterByNetId.find(enemyNetId);
+                if ((m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive()) &&
+                    IsGameReady() && !m_saveLoadGuardActive && !m_waitingForPostLoadContinue &&
+                    !m_pendingPostLoadResync && !m_arkLevelTransitionLoadActive &&
+                    !m_runtimeTransitionCleanupPrepared && !m_areaOverlayApplyActive &&
+                    !m_applyingRemoteCorpsePhantomResult &&
+                    roster != m_enemyRosterByNetId.end() &&
+                    roster->second.areaId == m_localLevelId &&
+                    (roster->second.flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0 &&
+                    (roster->second.flags & CoopProtocol::kEnemyRosterFlagEthericDoppelganger) == 0)
+                {
+                    authorityState.pendingNativeRemovalId = removedEntityId;
+                }
                 authorityState.mimicReplacementOrphanUntilSeconds = mayReplaceMimicBody
                     ? GetNowSeconds() + 1.0f
                     : -1000.0f;
@@ -26963,6 +27191,88 @@ void ModMain::OnCoopRuntimeEntityRemoved(IEntity& entity)
         return;
 
     m_areaStateJournal.NoteEntityRemoved(levelName, entity);
+}
+
+void ModMain::NoteNativeEnemyKill(EntityId entityId, bool scripted)
+{
+    if (m_applyingRemoteEnemyDeathCommit || !IsEnemyReplicationGameplayReady())
+        return;
+
+    const auto binding = m_enemyNetIdsByEntity.find(entityId);
+    if (binding == m_enemyNetIdsByEntity.end())
+        return;
+    EnemyAuthorityState* state = FindEnemyAuthorityByNetId(binding->second);
+    if (!state || state->entityId != entityId)
+        return;
+
+    const bool localAreaAuthority = m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive();
+    if (scripted)
+    {
+        if (localAreaAuthority && (state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0)
+            state->nativeScriptedKillPending = true;
+        return;
+    }
+
+    if (!m_damageSyncEnabled || !m_hasRemoteEndpoint || s_npcWrenchFinisherDepth != 0 ||
+        state->remoteLocomotionAuthority ||
+        state->authorityOwnerAccountToken != GetLocalAccountToken() ||
+        state->localDeathPresentationEpochSent == state->authorityEpoch ||
+        state->stableEnemyId == 0 || state->archetypeId == 0 ||
+        !gEnv || !gEnv->pEntitySystem)
+    {
+        return;
+    }
+
+    IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
+    if (!entity || !IsEnemyRuntimeControlCandidate(*entity))
+        return;
+    const ArkNpc* npc = EntityUtils::GetArkNpc(entity);
+    if (!npc || !npc->IsDead())
+        return;
+
+    // OnHit can finish before the native kill. Reuse its exact signal only if
+    // it still belongs to the hit that the NPC recorded as lethal; otherwise
+    // (including environmental, hazard, fall, crush, or shooterId == 0 deaths)
+    // send the outcome, not a hit.
+    bool published = false;
+    if (npc->m_lastDamagingPackageId != 0 && npc->m_lastDamagingHitInfo.shooterId != 0)
+    {
+        if (const auto recentHit = m_pendingEnemyDamageSignals.find(entityId);
+            recentHit != m_pendingEnemyDamageSignals.end())
+        {
+            const PendingEnemyDamageSignal& hit = recentHit->second;
+            if (hit.hasHitInfo && hit.expiresAt >= GetNowSeconds() &&
+                hit.packageId == npc->m_lastDamagingPackageId &&
+                hit.hitInfo.shooterId == npc->m_lastDamagingHitInfo.shooterId &&
+                hit.hitInfo.uniqueId == npc->m_lastDamagingHitInfo.uniqueId)
+            {
+                published = QueueLocalEnemyDeathPresentation(
+                    *state, *entity, hit.hitInfo, "native OnKill", hit.packageId, hit.scale,
+                    hit.targetHealthBeforeHit);
+            }
+        }
+    }
+    if (!published)
+        published = QueueLocalEnemyNativeKillPresentation(*state, *entity, "no exact lethal hit");
+    if (published && !localAreaAuthority)
+    {
+        SendClientEnemyAuthorityStateNow(
+            *state, CoopProtocol::kEnemyStateSourceFlagAuthorityClaim |
+                CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot,
+            "client native death state send failed");
+    }
+}
+
+bool ModMain::ReplayNativeScriptedEnemyKill(EntityId entityId)
+{
+    IActor* actor = nullptr;
+    if (!TryGuardedCall("remote native NPC actor", [entityId]() { return s_getArkNpcActor(entityId); }, actor, nullptr) ||
+        !actor)
+    {
+        return false;
+    }
+
+    return TryGuardedVoidCall("remote native NPC kill", [actor]() { s_killArkNpcActor(actor); }, nullptr);
 }
 
 void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
@@ -27317,6 +27627,7 @@ void ModMain::ResetRuntimeWorldRefsForLoad(const char* reason)
     m_enemyNetIdsByEntity.clear();
     m_enemyStableSpawnIdsByEntity.clear();
     m_nativeDispensingOperators.clear();
+    m_liveExamEntered = false;
     m_enemyRaisedFromCorpseSourcesByEntity.clear();
     m_enemyEthericDoppelgangerSourcesByEntity.clear();
     m_enemyEthericDoppelgangerGenerationsByEntity.clear();
@@ -27897,6 +28208,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
         m_mirroringCookIntro = false;
         m_cookIntroStartedByRemote = false;
         m_cookIntroLocalNodesFired.clear();
+        m_cargoBayExitReplayEpoch = 0;
         // A native save load starts a different save timeline. Never export
         // entity transforms or durable object outcomes captured from the
         // previously loaded save into the new host/save scope.
@@ -31811,9 +32123,12 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
     m_activeClientCoopSaveSlotDirectory = CoopFilesystem::ToUtf8(slotDirectory);
     m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(tempDirectory);
     m_activeClientCoopSaveTransferId = transferId;
-    m_clientCoopArkTempBridgeActive = false;
-    m_clientCoopArkTempBridgeNeedsCleanup = false;
-    m_clientCoopArkTempBridgePath.clear();
+    if (!m_clientCoopArkTempBridgeNeedsCleanup)
+    {
+        m_clientCoopArkTempBridgeActive = false;
+        m_clientCoopArkTempBridgeNeedsCleanup = false;
+        m_clientCoopArkTempBridgePath.clear();
+    }
 
     m_lastClientLevelStateBridgeEvent =
         "activated coop save slot transfer=" + std::to_string(transferId) +
@@ -32417,6 +32732,24 @@ void ModMain::RecordSkippedArkNpcAbilityOwnerRemoval(
         << " manager=" << PointerHex(manager)
         << " owner=0x" << std::hex << std::uppercase << ownerKey
         << " ability=" << PointerHex(ability)
+        << " reason=" << (reason && reason[0] ? reason : "unknown");
+    m_lastArkNpcAbilityOwnerRemovalGuardEvent = out.str();
+    LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
+}
+
+void ModMain::RecordSkippedArkNpcAbilityOwnerUnregister(
+    const void* manager,
+    const void* npc,
+    const char* reason)
+{
+    ++m_arkNpcAbilityOwnerRemovalGuardSkips;
+    std::ostringstream out;
+    out
+        << "skipped ArkNpcAbilityManager::UnregisterNpc during transition"
+        << " count=" << m_arkNpcAbilityOwnerRemovalGuardSkips
+        << " checks=" << m_arkNpcAbilityOwnerRemovalGuardChecks
+        << " manager=" << PointerHex(manager)
+        << " npc=" << PointerHex(npc)
         << " reason=" << (reason && reason[0] ? reason : "unknown");
     m_lastArkNpcAbilityOwnerRemovalGuardEvent = out.str();
     LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
@@ -33656,14 +33989,16 @@ void ModMain::InitHooks()
     if (!EnvFlagEnabled("COOP_DISABLE_WRENCH_FINISHER_SYNC"))
         s_hookArkWrenchComponentKillNpc.SetHookFunc(&ArkWrenchComponent_KillNpc_CoopDeath_Hook);
 
+    s_hookNpcKillFlow.SetHookFunc(&NpcKillFlow_ProcessEvent_Hook);
     s_hookPhysicsActionImpulseFlow.SetHookFunc(&PhysicsActionImpulseFlow_ProcessEvent_Hook);
 
+    s_hookArkNpcOnKill.SetHookFunc(&ArkNpc_OnKill_LifecycleTrace_Hook);
+    s_hookArkNpcMakeUnconscious.SetHookFunc(&ArkNpc_MakeUnconscious_LifecycleTrace_Hook);
+    s_hookArkNpcMakeConscious.SetHookFunc(&ArkNpc_MakeConscious_LifecycleTrace_Hook);
+    s_hookArkNpcStartStun.SetHookFunc(&ArkNpc_StartStun_ProxyGuard_Hook);
+    s_hookArkNpcStopStun.SetHookFunc(&ArkNpc_StopStun_Hook);
     if (!EnvFlagEnabled("COOP_DISABLE_PROXY_NPC_STATE_GUARD"))
     {
-        s_hookArkNpcOnKill.SetHookFunc(&ArkNpc_OnKill_LifecycleTrace_Hook);
-        s_hookArkNpcMakeUnconscious.SetHookFunc(&ArkNpc_MakeUnconscious_LifecycleTrace_Hook);
-        s_hookArkNpcMakeConscious.SetHookFunc(&ArkNpc_MakeConscious_LifecycleTrace_Hook);
-        s_hookArkNpcStartStun.SetHookFunc(&ArkNpc_StartStun_ProxyGuard_Hook);
         s_hookArkNpcRagdoll.SetHookFunc(&ArkNpc_Ragdoll_CoopAuthority_Hook);
         s_hookArkNpcPushIndefiniteRagdoll.SetHookFunc(&ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook);
         s_hookArkNpcStartGlooEffects.SetHookFunc(&ArkNpc_StartGlooEffects_Hook);
@@ -33681,12 +34016,6 @@ void ModMain::InitHooks()
 
     if (!EnvFlagEnabled("COOP_DISABLE_NATIVE_ENTITY_LIFECYCLE_TRACE_HOOKS"))
     {
-        s_hookArkNpcOnKill.SetHookFunc(&ArkNpc_OnKill_LifecycleTrace_Hook);
-        if (EnvFlagEnabled("COOP_DISABLE_PROXY_NPC_STATE_GUARD"))
-        {
-            s_hookArkNpcMakeUnconscious.SetHookFunc(&ArkNpc_MakeUnconscious_LifecycleTrace_Hook);
-            s_hookArkNpcMakeConscious.SetHookFunc(&ArkNpc_MakeConscious_LifecycleTrace_Hook);
-        }
         s_hookArkNpcStartInstantDeath.SetHookFunc(&ArkNpc_StartInstantDeath_LifecycleTrace_Hook);
         s_hookArkNpcStartEnergizedDeath.SetHookFunc(&ArkNpc_StartEnergizedDeath_LifecycleTrace_Hook);
         s_hookArkNpcOnRecycled.SetHookFunc(&ArkNpc_OnRecycled_LifecycleTrace_Hook);
@@ -38254,7 +38583,7 @@ void ModMain::OnNativeWrenchFinisherPost(
     if (m_applyingRemoteEnemyDeathCommit ||
         m_networkMode == CoopNetworkMode::Off ||
         !m_damageSyncEnabled ||
-        !IsSessionGameplayReady() ||
+        !IsEnemyReplicationGameplayReady() ||
         !gEnv ||
         !gEnv->pEntitySystem)
     {
@@ -38856,12 +39185,16 @@ bool ModMain::TryAutoReengageAfterLoadingScreen()
         gEnv->pGame->GetIGameFramework()->PauseGame(false, true, 0, false);
     if (gEnv && gEnv->pGame)
         gEnv->pGame->RequestPause(false);
-    if (m_autoSkipAfterLoadingScreenRequested)
     {
-        // Autoskip bypasses the native menu exit that normally disables this preset.
+        // Direct continue bypasses the native menu exit that normally disables this preset.
         constexpr uint64_t kMenuPauseEffectId = 9805661808544907835ull;
         if (auto* postEffects = g_pGame->m_pArkPostEffectManager.get())
-            postEffects->DisableEffect(kMenuPauseEffectId, false);
+        {
+            TryGuardedVoidCall(
+                "auto loading screen skip DisableEffect",
+                [postEffects]() { postEffects->DisableEffect(kMenuPauseEffectId, false); },
+                nullptr);
+        }
     }
     if (ArkPlayer::GetInstancePtr())
     {
@@ -42697,6 +43030,122 @@ bool FlowInputMatches(
             _stricmp(value.c_str(), expected.c_str()) == 0;
     }
     return false;
+}
+
+bool QueueNativeCargoBayEarlyExit()
+{
+    auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+    if (!entities || !IsLikelyRuntimeCppObject(entities))
+        return false;
+
+    EntityId graphEntityId = INVALID_ENTITYID;
+    EntityId doorId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit graph guid",
+            [entities]() { return entities->FindEntityByGuid(kCargoBayTransitionsGraph); },
+            graphEntityId,
+            nullptr) ||
+        graphEntityId == INVALID_ENTITYID ||
+        !TryGuardedCall(
+            "Cargo Bay early exit door guid",
+            [entities]() { return entities->FindEntityByGuid(kCargoBayLifeSupportDoor); },
+            doorId,
+            nullptr) ||
+        doorId == INVALID_ENTITYID)
+    {
+        return false;
+    }
+
+    IEntity* entity = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit graph entity",
+            [entities, graphEntityId]() { return entities->GetEntity(graphEntityId); },
+            entity,
+            nullptr) ||
+        !entity || !IsLikelyRuntimeCppObject(entity))
+    {
+        return false;
+    }
+
+    IEntityFlowGraphProxy* proxy = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit flowgraph proxy",
+            [entity]() { return static_cast<IEntityFlowGraphProxy*>(entity->GetProxy(ENTITY_PROXY_FLOWGRAPH)); },
+            proxy,
+            nullptr) ||
+        !proxy || !IsLikelyRuntimeCppObject(proxy))
+    {
+        return false;
+    }
+
+    IFlowGraph* graph = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit flowgraph",
+            [proxy]() { return proxy->GetFlowGraph(); },
+            graph,
+            nullptr) ||
+        !graph || !IsLikelyRuntimeCppObject(graph))
+    {
+        return false;
+    }
+
+    // Run the door's optional-fight consequence branch, not the travel branch.
+    SFlowAddress targetPort{};
+    bool foundEdge = false;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit find edge",
+            [graph, doorId, &targetPort]() -> bool
+            {
+                auto edges = graph->CreateEdgeIterator();
+                if (!edges)
+                    return false;
+                IFlowEdgeIterator::Edge edge{};
+                while (edges->Next(edge))
+                {
+                    if (graph->GetEntityId(edge.fromNodeId) != doorId)
+                        continue;
+
+                    SFlowNodeConfig fromConfig{};
+                    graph->GetNodeConfiguration(edge.fromNodeId, fromConfig);
+                    bool confirmedOutput = false;
+                    if (fromConfig.pOutputPorts)
+                    {
+                        for (uint16_t port = 0; port < 64; ++port)
+                        {
+                            const char* portName = fromConfig.pOutputPorts[port].name;
+                            if (!portName)
+                                break;
+                            if (port == edge.fromPortId)
+                            {
+                                confirmedOutput = std::strcmp(portName, "Confirmed") == 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (!confirmedOutput)
+                        continue;
+
+                    const char* type = graph->GetNodeTypeName(edge.toNodeId);
+                    if (!type || std::strcmp(type, "Ark:Objectives:GetTaskState") != 0 ||
+                        !FlowInputMatches(*graph, edge.toNodeId, "task_Task", std::to_string(kCargoBayEliminateTyphonTask)))
+                        continue;
+
+                    targetPort = SFlowAddress(edge.toNodeId, edge.toPortId, false);
+                    return true;
+                }
+                return false;
+            },
+            foundEdge,
+            nullptr) ||
+        !foundEdge)
+    {
+        return false;
+    }
+
+    return TryGuardedVoidCall(
+        "Cargo Bay early exit activate port",
+        [graph, targetPort]() { graph->ActivatePort(targetPort, SFlowSystemVoid()); },
+        nullptr);
 }
 
 bool FindAuthoredMissionTransitionEdge(
@@ -54333,9 +54782,11 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_cookIntroLocalNodesFired.clear();
     m_pendingCoralQuestScans = 0;
     m_pendingCoralQuestScansEpoch = 0;
+    m_cargoBayExitReplayEpoch = 0;
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
     m_applyingRemoteStoryEvent = false;
+    m_liveExamEntered = false;
 }
 
 void ModMain::ResetAreaObjectEventState(const char* lastEvent, bool preserveAreaDrops)
@@ -54429,6 +54880,8 @@ void ModMain::ResetAreaObjectEventState(const char* lastEvent, bool preserveArea
     m_remoteMainLiftVelocity = Vec3(ZERO);
     m_remoteMainLiftLastPacketTime = -1000.0f;
     m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+    m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+    m_remoteMainLiftPresentationStalledSeconds = 0.0f;
     m_remoteMainLiftPresentationFrames = 0;
     m_lastRemoteMainLiftPresentationEvent = lastEvent ? lastEvent : "-";
     m_pendingRemoteMainLiftTransit = false;
@@ -55524,6 +55977,7 @@ void ModMain::StopNetwork()
     ResetRemoteEnemyMirrorPhysics("network stop");
     m_enemyNetIdsByEntity.clear();
     m_enemyStableSpawnIdsByEntity.clear();
+    m_nativeDispensingOperators.clear();
     m_enemyRaisedFromCorpseSourcesByEntity.clear();
     m_enemyEthericDoppelgangerSourcesByEntity.clear();
     m_enemyEthericDoppelgangerGenerationsByEntity.clear();
@@ -59584,7 +60038,7 @@ bool ModMain::EnsureEnemyRosterAnnounced(EnemyAuthorityState& state, const char*
     if (!localAreaAuthority ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
-        !IsSessionGameplayReady() ||
+        !IsEnemyReplicationGameplayReady() ||
         state.netId == 0 ||
         state.stableEnemyId == 0 ||
         state.archetypeId == 0)
@@ -59625,6 +60079,19 @@ bool ModMain::EnsureEnemyRosterAnnounced(EnemyAuthorityState& state, const char*
     packet.rosterVersion = state.rosterVersion;
     packet.flags = state.rosterFlags;
     packet.lifecycleGeneration = state.ethericDoppelgangerGeneration;
+    if ((packet.flags & CoopProtocol::kEnemyRosterFlagAlive) == 0)
+    {
+        // A death must keep the original roster identity even if a locally
+        // bound native body's GUID differs from the original sender's.
+        const auto previous = m_enemyRosterByNetId.find(state.netId);
+        if (previous != m_enemyRosterByNetId.end() &&
+            previous->second.stableEnemyId == packet.stableEnemyId &&
+            previous->second.areaId == packet.areaId &&
+            previous->second.archetypeId == packet.archetypeId)
+        {
+            packet.entityGuid = previous->second.entityGuid;
+        }
+    }
     packet.px = state.lastPosition.x;
     packet.py = state.lastPosition.y;
     packet.pz = state.lastPosition.z;
@@ -60325,6 +60792,10 @@ bool ModMain::BuildEnemyStatePacket(EnemyAuthorityState& state, CoopProtocol::Te
         if (!state.sentDeadState && state.deathCommitRepeatsRemaining == 0)
             state.deathCommitRepeatsRemaining = kMimicDeathCommitRepeatCount;
     }
+    else if (HasCommittedEnemyDeath(state.netId, state.stableEnemyId, state.archetypeId))
+    {
+        return false;
+    }
     else if (state.lastDamage > 0.0f)
     {
         packet.flags |= CoopProtocol::kTestMimicStateFlagHitCommit;
@@ -60604,7 +61075,20 @@ std::string ModMain::GetScopedServerAreaStateRoot(uint64_t hostSaveKeyHash) cons
 
 void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retainPrevious)
 {
-    if (saveKey == m_currentHostSaveStateKey && retainPrevious)
+    std::filesystem::path scratchDirectory;
+    bool activeIsScratch = false;
+    if (retainPrevious && m_networkMode == CoopNetworkMode::Client &&
+        !m_activeClientCoopLevelStateDirectory.empty())
+    {
+        const std::filesystem::path scratchRoot = BuildCoopProcessTempRoot();
+        if (!scratchRoot.empty())
+        {
+            scratchDirectory = scratchRoot / "ClientLevelState";
+            activeIsScratch =
+                CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory) == scratchDirectory;
+        }
+    }
+    if (saveKey == m_currentHostSaveStateKey && retainPrevious && !activeIsScratch)
         return;
 
     const bool timelineChanged =
@@ -60638,21 +61122,37 @@ void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retain
         !m_activeClientCoopLevelStateDirectory.empty())
     {
         const uint64_t hostToken = GetSessionHostAccountToken();
+        const auto activeDirectory = CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory);
         const auto previous = BuildCoopClientLevelStateDirectory(
             hostToken, m_currentHostSaveStateKey, m_currentHostTimelineId);
         const auto next = BuildCoopClientLevelStateDirectory(hostToken, saveKey, m_currentHostTimelineId);
-        if (!previous.empty() && !next.empty() && previous != next &&
-            CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory) == previous)
+        const bool canMoveActive =
+            (!previous.empty() && activeDirectory == previous) || activeIsScratch;
+        if (canMoveActive && !next.empty() && activeDirectory != next)
         {
             // A save in the same live timeline does not start a new world.
             std::error_code error;
-            std::filesystem::create_directories(next.parent_path(), error);
-            if (!error)
-                std::filesystem::rename(previous, next, error);
-            if (!error)
-                m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(next);
-            else
+            const bool sourceExists = std::filesystem::exists(activeDirectory, error);
+            if (!error && sourceExists)
+            {
+                std::filesystem::create_directories(next.parent_path(), error);
+                if (!error)
+                {
+                    const bool targetExists = std::filesystem::exists(next, error);
+                    if (!error && targetExists)
+                        std::filesystem::remove_all(next, error);
+                }
+                if (!error)
+                    std::filesystem::rename(activeDirectory, next, error);
+                if (!error)
+                    m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(next);
+                else
+                    LogCoop("client levelstate bridge kept previous cache after checkpoint: " + error.message());
+            }
+            else if (error)
+            {
                 LogCoop("client levelstate bridge kept previous cache after checkpoint: " + error.message());
+            }
         }
     }
     m_currentHostSaveStateKey = saveKey;
@@ -61168,6 +61668,12 @@ bool ModMain::DecodeTestMimicStateDatagram(
 
 bool ModMain::SendEnemyRosterTo(const CoopProtocol::EnemyRosterPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix)
 {
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !ResolveSessionHostEndpoint(address, port))
+    {
+        return false;
+    }
+
     if (!SendReliablePayloadTo(
             static_cast<uint16_t>(CoopProtocol::PacketType::EnemyRoster),
             &packet,
@@ -61213,6 +61719,12 @@ bool ModMain::SendEnemyDeathPresentationTo(
     uint16_t port,
     const char* failurePrefix)
 {
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !ResolveSessionHostEndpoint(address, port))
+    {
+        return false;
+    }
+
     if (!SendReliablePayloadTo(
             static_cast<uint16_t>(CoopProtocol::PacketType::EnemyDeathPresentation),
             &packet,
@@ -62270,35 +62782,114 @@ void ModMain::OnLocalStoryRosterStateChanged(
 
 void ModMain::RestoreLiveExamWeaverBinding()
 {
-    if (!gEnv || !gEnv->pEntitySystem)
-        return;
-    auto* child = gEnv->pEntitySystem->FindEntityByName(kLiveExamWeaverName);
-    const auto* archetype = child ? child->GetArchetype() : nullptr;
-    if (!archetype || archetype->GetId() != kWeaverArchetypeId)
+    if (m_networkMode == CoopNetworkMode::Off || !gEnv || !gEnv->pEntitySystem)
         return;
 
-    m_enemyStableSpawnIdsByEntity[child->GetId()] = kLiveExamSpawnerGuid;
+    IEntity* child = nullptr;
+    if (!TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding FindEntityByName",
+            []() { return gEnv->pEntitySystem->FindEntityByName(kLiveExamWeaverName); },
+            child,
+            nullptr) ||
+        !child)
+    {
+        return;
+    }
+
+    const IEntityArchetype* archetype = nullptr;
+    uint64_t archetypeId = 0;
+    if (!TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding GetArchetype",
+            [child]() { return child->GetArchetype(); },
+            archetype,
+            nullptr) ||
+        !archetype ||
+        !TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding archetype GetId",
+            [archetype]() { return archetype->GetId(); },
+            archetypeId,
+            nullptr) ||
+        archetypeId != kWeaverArchetypeId)
+    {
+        return;
+    }
+
+    EntityId childId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding GetId",
+            [child]() { return child->GetId(); },
+            childId,
+            nullptr) ||
+        childId == INVALID_ENTITYID)
+    {
+        return;
+    }
+
+    m_enemyStableSpawnIdsByEntity[childId] = kLiveExamSpawnerGuid;
     m_liveExamEntered = true;
 }
 
 void ModMain::OnLiveExamWeaverSpawned(IEntity& entity, const Vec3& spawnPosition)
 {
-    if (!gEnv || !gEnv->pEntitySystem)
+    if (m_networkMode == CoopNetworkMode::Off || !gEnv || !gEnv->pEntitySystem)
         return;
+
     auto* entities = gEnv->pEntitySystem;
-    auto* spawner = entities->GetEntity(entities->FindEntityByGuid(kLiveExamSpawnerGuid));
-    if (!spawner || (spawner->GetWorldPos() - spawnPosition).GetLengthSquared() > 0.01f)
+    IEntity* spawner = nullptr;
+    if (!TryGuardedCall(
+            "Live Examination OnLiveExamWeaverSpawned FindSpawner",
+            [entities]() -> IEntity*
+            {
+                const EntityId spawnerId = entities->FindEntityByGuid(static_cast<EntityGUID>(kLiveExamSpawnerGuid));
+                return spawnerId != INVALID_ENTITYID ? entities->GetEntity(spawnerId) : nullptr;
+            },
+            spawner,
+            nullptr) ||
+        !spawner)
+    {
         return;
+    }
+
+    Vec3 spawnerPos(ZERO);
+    if (!TryGuardedCall(
+            "Live Examination OnLiveExamWeaverSpawned spawner GetWorldPos",
+            [spawner]() { return spawner->GetWorldPos(); },
+            spawnerPos,
+            nullptr) ||
+        (spawnerPos - spawnPosition).GetLengthSquared() > 0.01f)
+    {
+        return;
+    }
+
+    EntityId entityId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "Live Examination OnLiveExamWeaverSpawned entity GetId",
+            [&entity]() { return entity.GetId(); },
+            entityId,
+            nullptr) ||
+        entityId == INVALID_ENTITYID)
+    {
+        return;
+    }
 
     // The graph binds the Weaver by entity ID. Its name survives a native
     // save/load even though the spawner's runtime child ID does not.
-    entity.SetName(kLiveExamWeaverName);
-    m_enemyStableSpawnIdsByEntity[entity.GetId()] = kLiveExamSpawnerGuid;
+    TryGuardedVoidCall(
+        "Live Examination OnLiveExamWeaverSpawned entity SetName",
+        [&entity]() { entity.SetName(kLiveExamWeaverName); },
+        nullptr);
+    m_enemyStableSpawnIdsByEntity[entityId] = kLiveExamSpawnerGuid;
     if (m_liveExamEntered)
         return;
-    m_liveExamEntered = true;
-    QueueLocalStoryEventForHook(
-        CoopProtocol::kStoryEventLiveExamEntered, kLiveExamTriggerGuid, 1, 0, "native Live Examination entry");
+    if (QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventLiveExamEntered,
+            kLiveExamTriggerGuid,
+            1,
+            0,
+            "native Live Examination entry"))
+    {
+        m_liveExamEntered = true;
+    }
 }
 
 bool ModMain::QueueLocalStoryEventForHook(
@@ -62321,13 +62912,22 @@ bool ModMain::QueueLocalStoryEventForHook(
         IsCookIntroQuestEffect(eventKind, targetId, count))
         return false;
 
+    const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(eventKind, targetId, count, m_localLevelId);
+    const bool nativeCargoBayExit = cargoBayEarlyExit && m_arkLevelTransitionLoadActive &&
+        m_pendingArkTransitionLocationId == kLifeSupportLocation;
     const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count);
     const bool journalUpdate = IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     // Restoring an older save is not a new event. Native area travel keeps the live world.
     if ((crossAreaStory && loading && !m_arkLevelTransitionLoadActive) ||
-        (journalUpdate && loading))
+        (journalUpdate && loading && !nativeCargoBayExit))
         return false;
+
+    // The native branch queues callbacks after the remote mutation has returned.
+    if (cargoBayEarlyExit && m_cargoBayExitReplayEpoch != 0 && m_cargoBayExitReplayEpoch == m_localWorldEpoch)
+        return false;
+    if (nativeCargoBayExit)
+        flags |= CoopProtocol::kStoryEventFlagCargoBayEarlyExit;
 
     const bool classifiedStoryKind =
         eventKind >= CoopProtocol::kStoryEventGrantKeycard &&
@@ -63440,8 +64040,9 @@ void ModMain::OnLocalAreaObjectGenericElevatorKioskButtonPressed(
 {
     if (!kiosk)
         return;
-    if ((m_applyingRemoteAreaObjectEvent ||
-            m_remoteAreaObjectEchoSuppressSeconds > 0.0f) &&
+    // The output hook already confirmed local input. A previous replay must
+    // not swallow this press; only an active replay can echo here.
+    if (m_applyingRemoteAreaObjectEvent &&
         m_localAreaObjectCommandMutationDepth == 0)
     {
         ++m_reentrantAreaObjectEventSkips;
@@ -64473,6 +65074,13 @@ void ModMain::TickMainLiftOutageEvent(float frameTime)
         else
         {
             m_pendingMainLiftOutagePresentation = false;
+            if (m_networkMode == CoopNetworkMode::Client &&
+                !IsClientAreaAuthorityActive() &&
+                m_remoteMainLiftPresentationActive)
+            {
+                ClearRemoteMainLiftPresentation(
+                    "cleared remote main lift presentation after failed outage replay");
+            }
             m_lastMainLiftOutageEvent =
                 "failed decentralized main-lift outage presentation reason=" +
                 StatusToken(reason.empty() ? std::string("-") : reason);
@@ -64510,6 +65118,8 @@ void ModMain::TickMainLiftOutageEvent(float frameTime)
     {
         m_remoteMainLiftPresentationActive = true;
         m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+        m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+        m_remoteMainLiftPresentationStalledSeconds = 0.0f;
         m_remoteMainLiftTargetPosition = destinationPosition;
     }
     m_lastMainLiftOutageEvent =
@@ -64519,6 +65129,169 @@ void ModMain::TickMainLiftOutageEvent(float frameTime)
         " source=" + StatusToken(reason) +
         " target=" + FormatVec3Trace(destinationPosition);
     LogCoop(m_lastMainLiftOutageEvent);
+}
+
+bool ModMain::TryGetLobbyMainLiftWorldPosition(Vec3& outPosition) const
+{
+    if (gEnv && gEnv->pEntitySystem)
+    {
+        IEntity* liftEntity = m_mainLiftPassengerEntityId != INVALID_ENTITYID
+            ? gEnv->pEntitySystem->GetEntity(m_mainLiftPassengerEntityId)
+            : nullptr;
+        if (!liftEntity || liftEntity->GetGuid() != kCoopLobbyMainLiftGuid)
+        {
+            const EntityId liftId = gEnv->pEntitySystem->FindEntityByGuid(
+                static_cast<EntityGUID>(kCoopLobbyMainLiftGuid));
+            liftEntity = liftId != INVALID_ENTITYID
+                ? gEnv->pEntitySystem->GetEntity(liftId)
+                : nullptr;
+        }
+        if (liftEntity)
+        {
+            Vec3 position(ZERO);
+            if (TryGuardedCall(
+                    "remote main lift settled GetWorldPos",
+                    [liftEntity]() { return liftEntity->GetWorldPos(); },
+                    position,
+                    nullptr) &&
+                IsFiniteVec3Trace(position))
+            {
+                outPosition = position;
+                return true;
+            }
+        }
+    }
+    if (m_mainLiftHasLastPosition && IsFiniteVec3Trace(m_mainLiftLastPosition))
+    {
+        outPosition = m_mainLiftLastPosition;
+        return true;
+    }
+    return false;
+}
+
+bool ModMain::IsRemoteMainLiftPresentationSettledAtPosition(
+    const Vec3& liftPosition,
+    bool hasLiftPosition) const
+{
+    constexpr float kArrivalToleranceSq = 0.01f;
+    if (!m_remoteMainLiftPresentationActive ||
+        m_pendingRemoteMainLiftTransit ||
+        m_pendingMainLiftOutagePresentation)
+    {
+        return false;
+    }
+    return hasLiftPosition &&
+        (liftPosition - m_remoteMainLiftTargetPosition).GetLengthSquared() <=
+            kArrivalToleranceSq;
+}
+
+bool ModMain::IsRemoteMainLiftPresentationSettled() const
+{
+    Vec3 liftPosition(ZERO);
+    const bool hasLiftPosition = TryGetLobbyMainLiftWorldPosition(liftPosition);
+    return IsRemoteMainLiftPresentationSettledAtPosition(
+        liftPosition,
+        hasLiftPosition);
+}
+
+void ModMain::ClearRemoteMainLiftPresentation(
+    const char* eventReason,
+    bool clearPendingTransit)
+{
+    m_remoteMainLiftPresentationActive = false;
+    m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+    m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+    m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+    m_remoteMainLiftVelocity = Vec3(ZERO);
+    m_remoteMainLiftTargetPosition = Vec3(ZERO);
+    if (clearPendingTransit)
+    {
+        m_pendingRemoteMainLiftTransit = false;
+        m_pendingRemoteMainLiftObserverReplay = false;
+        m_pendingRemoteMainLiftTransitDelayFrames = 0;
+        m_pendingRemoteMainLiftTransitAttempts = 0;
+        m_pendingRemoteMainLiftTransitLink.clear();
+        m_pendingRemoteMainLiftTransitTargetPosition = Vec3(ZERO);
+    }
+    if (eventReason && eventReason[0])
+        m_lastRemoteMainLiftPresentationEvent = eventReason;
+}
+
+void ModMain::TickRemoteMainLiftPresentationState(
+    const Vec3& liftPosition,
+    bool hasLastPosition,
+    bool liftMoving,
+    float frameTime)
+{
+    constexpr float kArrivalToleranceSq = 0.01f;
+    constexpr float kSettleDurationSeconds = 2.0f;
+    constexpr float kStalledTimeoutSeconds = 4.0f;
+    constexpr float kMaxActiveDurationSeconds = 35.0f;
+
+    if (!m_remoteMainLiftPresentationActive)
+        return;
+
+    const float clampedFrameTime = std::max(0.0f, frameTime);
+    ++m_remoteMainLiftPresentationFrames;
+    m_remoteMainLiftPresentationActiveSeconds += clampedFrameTime;
+
+    if (!m_pendingRemoteMainLiftTransit && !m_pendingMainLiftOutagePresentation)
+    {
+        if ((liftPosition - m_remoteMainLiftTargetPosition).GetLengthSquared() <=
+            kArrivalToleranceSq)
+        {
+            // TransitComplete and its kiosk/global-fact callbacks run just
+            // after the mover reaches its exact target. Keep the observer
+            // presentation guard alive through that tail so none of those
+            // duplicate outputs can rewind Area Authority.
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+            m_remoteMainLiftPresentationSettleSeconds += clampedFrameTime;
+            if (m_remoteMainLiftPresentationSettleSeconds >=
+                kSettleDurationSeconds)
+            {
+                const std::string completedEvent =
+                    "completed deferred native transit target=" +
+                    FormatVec3Trace(m_remoteMainLiftTargetPosition);
+                ClearRemoteMainLiftPresentation(completedEvent.c_str());
+                return;
+            }
+        }
+        else
+        {
+            m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            if (hasLastPosition && !liftMoving)
+                m_remoteMainLiftPresentationStalledSeconds += clampedFrameTime;
+            else
+                m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+        }
+    }
+    else
+    {
+        m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+        m_remoteMainLiftPresentationStalledSeconds = 0.0f;
+    }
+
+    if (m_remoteMainLiftPresentationStalledSeconds >= kStalledTimeoutSeconds ||
+        m_remoteMainLiftPresentationActiveSeconds >= kMaxActiveDurationSeconds)
+    {
+        const bool timedOutStalled =
+            m_remoteMainLiftPresentationStalledSeconds >= kStalledTimeoutSeconds;
+        const std::string warningEvent =
+            std::string("warning: cleared ") +
+            (timedOutStalled ? "stalled" : "timed-out") +
+            " remote main lift presentation active=" +
+            std::to_string(m_remoteMainLiftPresentationActiveSeconds) +
+            "s stalled=" +
+            std::to_string(m_remoteMainLiftPresentationStalledSeconds) +
+            "s pending=" +
+            std::to_string(m_pendingRemoteMainLiftTransit ? 1 : 0) +
+            " pos=" + FormatVec3Trace(liftPosition) +
+            " target=" + FormatVec3Trace(m_remoteMainLiftTargetPosition);
+        ClearRemoteMainLiftPresentation(
+            warningEvent.c_str(),
+            /*clearPendingTransit=*/true);
+        LogCoop(warningEvent);
+    }
 }
 
 void ModMain::TickMainLiftPassengerCarry(float frameTime)
@@ -64552,16 +65325,26 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
         m_lastMainLiftPassengerEvent = reason && reason[0] ? reason : "main lift passenger reset";
     };
 
+    const bool wrongLevel =
+        NormalizeLevelName(GetCurrentLevelName()) != "campaign/research/lobby";
     if (m_networkMode == CoopNetworkMode::Off ||
         !IsSessionGameplayReady() ||
         m_saveLoadGuardActive ||
         !gEnv ||
         !gEnv->pEntitySystem ||
         !ArkPlayer::GetInstancePtr() ||
-        NormalizeLevelName(GetCurrentLevelName()) != "campaign/research/lobby")
+        wrongLevel)
     {
         if (m_mainLiftHasLastPosition || m_mainLiftPassengerAttached)
             resetTracking("main lift passenger unavailable");
+        if (m_remoteMainLiftPresentationActive &&
+            (m_networkMode == CoopNetworkMode::Off ||
+                (IsSessionGameplayReady() && !m_saveLoadGuardActive && wrongLevel)))
+        {
+            ClearRemoteMainLiftPresentation(
+                "cleared remote main lift presentation outside lobby",
+                /*clearPendingTransit=*/true);
+        }
         return;
     }
 
@@ -64615,6 +65398,8 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
             m_mainLiftOutageAwaitingContinuation = false;
             m_remoteMainLiftPresentationActive = true;
             m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
             m_remoteMainLiftTargetPosition =
                 m_pendingRemoteMainLiftTransitTargetPosition;
             m_lastRemoteMainLiftPresentationEvent =
@@ -64650,6 +65435,7 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
                 button =
                     pendingLink == "Lobby" ? 1 :
                     pendingLink == "Arboretum" ? 0 :
+                    pendingLink == "Life Support" ? 2 :
                     m_pendingRemoteMainLiftTransitTargetPosition.z <
                             liftEntity->GetWorldPos().z
                         ? 1
@@ -64707,6 +65493,8 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
                 m_pendingRemoteMainLiftObserverReplay = false;
                 m_remoteMainLiftPresentationActive = true;
                 m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+                m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+                m_remoteMainLiftPresentationStalledSeconds = 0.0f;
                 m_remoteMainLiftTargetPosition =
                     m_pendingRemoteMainLiftTransitTargetPosition;
                 ++m_remoteMainLiftPresentationFrames;
@@ -64738,11 +65526,12 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
             }
             else
             {
-                m_pendingRemoteMainLiftTransit = false;
-                m_pendingRemoteMainLiftObserverReplay = false;
-                m_lastRemoteMainLiftPresentationEvent =
+                const std::string failedEvent =
                     "failed deferred native kiosk transit detail=" +
                     (transitDetail.empty() ? lookupDetail : transitDetail);
+                ClearRemoteMainLiftPresentation(
+                    failedEvent.c_str(),
+                    /*clearPendingTransit=*/true);
                 LogCoop(m_lastRemoteMainLiftPresentationEvent);
             }
         }
@@ -64756,35 +65545,18 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
         return;
     }
 
-    if (m_remoteMainLiftPresentationActive)
-        ++m_remoteMainLiftPresentationFrames;
+    const bool hasLastPosition = m_mainLiftHasLastPosition;
+    const float liftDeltaZ = hasLastPosition
+        ? (liftPosition.z - m_mainLiftLastPosition.z)
+        : 0.0f;
+    const bool liftMoving =
+        hasLastPosition && std::fabs(liftDeltaZ) > kMovingEpsilon;
 
-    if (m_remoteMainLiftPresentationActive &&
-        !m_pendingRemoteMainLiftTransit)
-    {
-        if ((liftPosition - m_remoteMainLiftTargetPosition).GetLengthSquared() <= 0.01f)
-        {
-            // TransitComplete and its kiosk/global-fact callbacks run just
-            // after the mover reaches its exact target. Keep the observer
-            // presentation guard alive through that tail so none of those
-            // duplicate outputs can rewind Area Authority.
-            m_remoteMainLiftPresentationSettleSeconds +=
-                std::max(0.0f, frameTime);
-            if (m_remoteMainLiftPresentationSettleSeconds >= 2.0f)
-            {
-                m_remoteMainLiftPresentationActive = false;
-                m_remoteMainLiftPresentationSettleSeconds = 0.0f;
-                m_remoteMainLiftVelocity = Vec3(ZERO);
-                m_lastRemoteMainLiftPresentationEvent =
-                    "completed deferred native transit target=" +
-                    FormatVec3Trace(m_remoteMainLiftTargetPosition);
-            }
-        }
-        else
-        {
-            m_remoteMainLiftPresentationSettleSeconds = 0.0f;
-        }
-    }
+    TickRemoteMainLiftPresentationState(
+        liftPosition,
+        hasLastPosition,
+        liftMoving,
+        frameTime);
 
     if (!m_mainLiftHasLastPosition)
     {
@@ -64792,9 +65564,6 @@ void ModMain::TickMainLiftPassengerCarry(float frameTime)
         m_mainLiftHasLastPosition = true;
         return;
     }
-
-    const float liftDeltaZ = liftPosition.z - m_mainLiftLastPosition.z;
-    const bool liftMoving = std::fabs(liftDeltaZ) > kMovingEpsilon;
 
     const Vec3 previousLiftPosition(
         liftPosition.x,
@@ -64966,14 +65735,41 @@ bool ModMain::IsNativeOperatorDispensing(EntityId operatorId) const
         return false;
 
     const auto& binding = pending->second;
-    ArkOperatorDispenser* dispenser = GetArkOperatorDispenserExtensionFromEntity(
-        gEnv->pEntitySystem->GetEntity(binding.dispenserId));
-    if (!dispenser || dispenser->m_state != EArkDispenserState::Processing ||
-        binding.slotIndex >= dispenser->m_spawnedOperators.size())
+    ArkOperatorDispenser* dispenser = nullptr;
+    if (!TryGuardedCall(
+            "operator dispenser dispensing lookup",
+            [&binding]()
+            {
+                return GetArkOperatorDispenserExtensionFromEntity(
+                    gEnv->pEntitySystem->GetEntity(binding.dispenserId));
+            },
+            dispenser,
+            nullptr) ||
+        !dispenser)
+    {
         return false;
+    }
 
-    const auto& slot = dispenser->m_spawnedOperators[binding.slotIndex];
-    return slot.m_operatorId == operatorId && slot.m_bDispensed && !slot.m_bExited;
+    bool dispensing = false;
+    if (!TryGuardedCall(
+            "operator dispenser dispensing state read",
+            [dispenser, &binding, operatorId]()
+            {
+                if (dispenser->m_state != EArkDispenserState::Processing ||
+                    dispenser->m_spawningIndex != static_cast<int>(binding.slotIndex) ||
+                    binding.slotIndex >= dispenser->m_spawnedOperators.size())
+                {
+                    return false;
+                }
+                const auto& slot = dispenser->m_spawnedOperators[binding.slotIndex];
+                return slot.m_operatorId == operatorId && slot.m_bDispensed && !slot.m_bExited;
+            },
+            dispensing,
+            nullptr))
+    {
+        return false;
+    }
+    return dispensing;
 }
 
 void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
@@ -64985,16 +65781,31 @@ void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
     if (!dispenser || operatorId == INVALID_ENTITYID || slotIndex < 0 || !gEnv || !gEnv->pEntitySystem)
         return;
 
-    if (static_cast<size_t>(slotIndex) < dispenser->m_spawnedOperators.size())
+    bool slotMatchesOperator = false;
+    bool slotDispensing = false;
+    EntityId dispenserEntityId = INVALID_ENTITYID;
+    if (TryGuardedCall(
+            "operator dispenser assigned slot read",
+            [dispenser, operatorId, slotIndex, &slotDispensing, &dispenserEntityId]()
+            {
+                if (static_cast<size_t>(slotIndex) >= dispenser->m_spawnedOperators.size())
+                    return false;
+                const auto& slot = dispenser->m_spawnedOperators[slotIndex];
+                if (slot.m_operatorId != operatorId)
+                    return false;
+                slotDispensing = slot.m_bDispensed && !slot.m_bExited;
+                if (slotDispensing)
+                    dispenserEntityId = dispenser->GetEntityId();
+                return true;
+            },
+            slotMatchesOperator,
+            nullptr) &&
+        slotMatchesOperator)
     {
-        const auto& slot = dispenser->m_spawnedOperators[slotIndex];
-        if (slot.m_operatorId == operatorId)
-        {
-            if (slot.m_bDispensed && !slot.m_bExited)
-                m_nativeDispensingOperators[operatorId] = {dispenser->GetEntityId(), static_cast<size_t>(slotIndex)};
-            else
-                m_nativeDispensingOperators.erase(operatorId);
-        }
+        if (slotDispensing && dispenserEntityId != INVALID_ENTITYID)
+            m_nativeDispensingOperators[operatorId] = {dispenserEntityId, static_cast<size_t>(slotIndex)};
+        else
+            m_nativeDispensingOperators.erase(operatorId);
     }
 
     std::string stableDetail;
@@ -65364,16 +66175,40 @@ bool ModMain::QueueLocalAreaObjectEventForHook(
         m_remoteMainLiftPresentationActive &&
         eventKind != CoopProtocol::kAreaObjectEventMainLiftOutage)
     {
-        // Native observer lift presentation produces the same delayed kiosk,
-        // door and trigger outputs as the authoritative ride. Keep those
-        // effects local; publishing them would rewind the already-completed
-        // Area Authority lift when the slower observer reaches a checkpoint.
-        ++m_reentrantAreaObjectEventSkips;
-        m_lastAreaObjectEvent =
-            "area_object_skip_remote_main_lift_presentation_kind_" +
-            std::to_string(eventKind) + "_guid_" +
-            std::to_string(targetGuid);
-        return false;
+        const bool settledPresentation =
+            IsRemoteMainLiftPresentationSettled();
+        const bool allowGenericElevatorPress =
+            eventKind == CoopProtocol::kAreaObjectEventGenericElevatorKioskButtonPressed &&
+            !m_replayingRemoteMainLiftKioskPress &&
+            settledPresentation;
+        const bool allowKioskPress =
+            eventKind == CoopProtocol::kAreaObjectEventKioskButtonPressed &&
+            !m_replayingRemoteMainLiftKioskPress &&
+            (settledPresentation || !m_mainLiftPassengerAttached);
+        if (!allowGenericElevatorPress && !allowKioskPress)
+        {
+            // Native observer lift presentation produces the same delayed kiosk,
+            // door and trigger outputs as the authoritative ride. Keep those
+            // effects local; publishing them would rewind the already-completed
+            // Area Authority lift when the slower observer reaches a checkpoint.
+            // Mid-transit elevator presses must also stay local so a click on a
+            // moving observer lift cannot reverse or relaunch Area Authority.
+            ++m_reentrantAreaObjectEventSkips;
+            m_lastAreaObjectEvent =
+                "area_object_skip_remote_main_lift_presentation_kind_" +
+                std::to_string(eventKind) + "_guid_" +
+                std::to_string(targetGuid);
+            return false;
+        }
+        if (allowGenericElevatorPress)
+        {
+            // Accepting a local elevator press once the observer has settled
+            // hands off from the finished remote presentation; otherwise the
+            // cabin moving away from the previous floor's target would reset
+            // the settle timer and wedge presentation suppression.
+            ClearRemoteMainLiftPresentation(
+                "cleared remote main lift presentation on settled local elevator kiosk press");
+        }
     }
 
     if (capturedAuthorityConsequence &&
@@ -66011,6 +66846,8 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
             // its Moving output changes the kiosk synchronously.
             m_remoteMainLiftPresentationActive = true;
             m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
         }
         detail =
             "queued_native_main_lift_outage_event_" +
@@ -66178,6 +67015,8 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
             m_pendingRemoteMainLiftTransitTargetPosition = destinationPosition;
             m_remoteMainLiftPresentationActive = true;
             m_remoteMainLiftPresentationSettleSeconds = 0.0f;
+            m_remoteMainLiftPresentationActiveSeconds = 0.0f;
+            m_remoteMainLiftPresentationStalledSeconds = 0.0f;
             m_remoteMainLiftTargetPosition = destinationPosition;
             m_lastRemoteMainLiftPresentationEvent =
                 std::string(localVanillaTransitAlreadyActive
@@ -68985,8 +69824,25 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
         }
 
         auto* entities = gEnv->pEntitySystem;
-        auto* trigger = entities->GetEntity(entities->FindEntityByGuid(kLiveExamTriggerGuid));
-        auto* script = trigger ? trigger->GetScriptTable() : nullptr;
+        IEntity* trigger = nullptr;
+        IScriptTable* script = nullptr;
+        TryGuardedCall(
+            "Live Examination trigger lookup",
+            [entities]() -> IEntity*
+            {
+                const EntityId triggerId = entities->FindEntityByGuid(static_cast<EntityGUID>(kLiveExamTriggerGuid));
+                return triggerId != INVALID_ENTITYID ? entities->GetEntity(triggerId) : nullptr;
+            },
+            trigger,
+            nullptr);
+        if (trigger)
+        {
+            TryGuardedCall(
+                "Live Examination trigger GetScriptTable",
+                [trigger]() { return trigger->GetScriptTable(); },
+                script,
+                nullptr);
+        }
         if (!script)
         {
             detail = "missing_live_exam_trigger";
@@ -69692,10 +70548,12 @@ void ModMain::HandleStoryEvent(
 {
     ++m_receivedStoryEventPackets;
 
-    const bool sharedAccessGrant = IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
+    const bool sharedAccessGrant = IsSharedAccessGrant(packet);
     const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count);
-    const bool journalUpdate = packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
-    const bool travelSafeStory = crossAreaStory || journalUpdate;
+    const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
+    const bool journalUpdate = !cargoBayEarlyExit && packet.levelId != 0 &&
+        IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
+    const bool travelSafeStory = crossAreaStory || cargoBayEarlyExit || journalUpdate;
     if (!travelSafeStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
@@ -69756,6 +70614,7 @@ void ModMain::HandleStoryEvent(
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
+            cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
             journalUpdate ? "drop_journal_update_during_save_load" : "drop_coral_quest_scan_during_save_load";
         return;
     }
@@ -69782,28 +70641,42 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
+    if (packet.eventKind == CoopProtocol::kStoryEventLiveExamEntered && otherArea)
+    {
+        // Ignore locally without incrementing m_droppedStoryEventPackets so the
+        // Host still relays to same-area peers in Psychotronics.
+        m_lastStoryEvent = "skip_live_exam_entered_other_area";
+        return;
+    }
+
     const bool gatheringEchoesSample =
         packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
-    if (((sharedAccessGrant || gatheringEchoesSample || journalUpdate) && loading) ||
-        ((journalUpdate || gatheringEchoesSample) && !IsGameReady()) || (otherArea && keepUntilArea))
+    const bool defer = ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || journalUpdate) && loading) ||
+        ((journalUpdate || gatheringEchoesSample || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
+    if (defer && keepUntilArea)
     {
-        if (keepUntilArea)
+        const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
         {
-            const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
+            return sameAreaAndWorld(pending) &&
+                ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
+                 (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
+        });
+        if (prior != m_pendingStoryEvents.end())
+            return;
+    }
+    if ((defer && keepUntilArea) || cargoBayEarlyExit)
+        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+            [&packet, cargoBayEarlyExit](const auto& pending)
             {
-                return sameAreaAndWorld(pending) &&
-                    ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
-                     (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
-            });
-            if (prior != m_pendingStoryEvents.end())
-                return;
-            m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
-                [&packet](const auto& pending) { return SupersedesCargoArrivalCatchup(packet, pending.packet); }),
-                m_pendingStoryEvents.end());
-        }
+                return SupersedesPendingCargoJournal(packet, pending.packet, cargoBayEarlyExit);
+            }),
+            m_pendingStoryEvents.end());
+    if (defer)
+    {
         m_pendingStoryEvents.push_back({packet, keepUntilArea, 0});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
+            cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
             LogCoop(m_lastStoryEvent);
@@ -69848,8 +70721,28 @@ void ModMain::HandleStoryEvent(
     std::string detail;
 
     m_applyingRemoteStoryEvent = true;
-    const bool applied =
-        ApplyStoryEventMutation(packet, detail);
+    const bool inCargoBay = cargoBayEarlyExit && IsKnownSameLevel(m_localLevelName, kCargoBayLevel);
+    bool cargoBayDefenseAlreadyWon = false;
+    if (cargoBayEarlyExit)
+    {
+        int taskState = -1;
+        if (auto* component = GetStoryObjectiveComponent();
+            component && TryReadStoryTaskState(component, kCargoBayEliminateTyphonTask, taskState, "Cargo Bay native exit task", nullptr))
+        {
+            // None of the early-exit packets may undo or race a completed Cargo Bay defense.
+            cargoBayDefenseAlreadyWon = taskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED);
+            if (inCargoBay && !cargoBayDefenseAlreadyWon && m_cargoBayExitReplayEpoch != packet.worldEpoch &&
+                taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE) && QueueNativeCargoBayEarlyExit())
+                m_cargoBayExitReplayEpoch = packet.worldEpoch;
+        }
+    }
+
+    const bool nativeCargoBayExit = inCargoBay && m_cargoBayExitReplayEpoch == packet.worldEpoch;
+    const bool applied = cargoBayDefenseAlreadyWon || nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
+    if (cargoBayDefenseAlreadyWon)
+        detail = "already_completed_cargo_bay_defense";
+    else if (nativeCargoBayExit)
+        detail = "native_cargo_bay_early_exit_queued";
     m_applyingRemoteStoryEvent = false;
 
     if (!applied)
@@ -69999,7 +70892,13 @@ void ModMain::FinalizeAppliedAreaObjectEvent(
 {
     if (packet.eventId != 0)
         m_appliedAreaObjectEventIds.insert(packet.eventId);
-    m_areaObjectJournal.Record(m_localLevelName, packet);
+    const bool skipJournalRecord =
+        packet.eventKind == CoopProtocol::kAreaObjectEventOperatorDispenserState &&
+        (IsLocalOperatorDispenserState(static_cast<EArkDispenserState>(packet.value)) ||
+            detail.rfind("ignored_local_operator_dispenser_state_", 0) == 0 ||
+            detail.rfind("kept_local_operator_dispenser_spawn_guid_", 0) == 0);
+    if (!skipJournalRecord)
+        m_areaObjectJournal.Record(m_localLevelName, packet);
     m_areaObjectRevision = std::max(
         m_areaObjectRevision,
         packet.postVersion != 0 ? packet.postVersion : m_areaObjectRevision + 1);
@@ -70428,6 +71327,7 @@ bool ModMain::SendReliablePayloadTo(
             type == CoopProtocol::PacketType::EnemyAbilityFxEvent ||
             type == CoopProtocol::PacketType::EnemyMannequinAction ||
             type == CoopProtocol::PacketType::EnemyDeathPresentation ||
+            type == CoopProtocol::PacketType::NpcConsciousness ||
             type == CoopProtocol::PacketType::StoryEvent ||
             type == CoopProtocol::PacketType::AreaObjectEvent ||
             type == CoopProtocol::PacketType::EnemyRoster ||
@@ -70508,7 +71408,9 @@ bool ModMain::QueueReliablePayloadToEndpoint(
                 bytes + sequenceEnd,
                 payloadSize - sequenceEnd) == 0;
     };
-    const auto duplicate = std::find_if(
+    // A start/stop/start can queue before the first start is acknowledged.
+    const auto duplicate = payloadType == static_cast<uint16_t>(CoopProtocol::PacketType::NpcConsciousness) ?
+        m_reliableSendQueue.rend() : std::find_if(
         m_reliableSendQueue.rbegin(),
         m_reliableSendQueue.rend(),
         [&](const PendingReliablePacket& pending)
@@ -70851,6 +71753,7 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         reliablePayloadType == CoopProtocol::PacketType::EnemyMannequinAction ||
         reliablePayloadType == CoopProtocol::PacketType::EnemyRoster ||
         reliablePayloadType == CoopProtocol::PacketType::CorpsePhantomRequest ||
+        reliablePayloadType == CoopProtocol::PacketType::NpcConsciousness ||
         reliablePayloadType == CoopProtocol::PacketType::EnemyInteraction;
     const bool enemyReplicationReceiveReady =
         IsEnemyReplicationGameplayReady() ||
@@ -71236,7 +72139,7 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
 
         CoopProtocol::TestMimicStatePacket packet = {};
         std::memcpy(&packet, payload, sizeof(packet));
-        HandleTestMimicState(packet);
+        HandleTestMimicState(packet, true);
         return;
     }
     case CoopProtocol::PacketType::EnemyInteraction:
@@ -71246,6 +72149,13 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
         CoopProtocol::EnemyInteractionPacket packet = {};
         std::memcpy(&packet, payload, sizeof(packet));
         HandleEnemyInteraction(packet);
+        return;
+    }
+    case CoopProtocol::PacketType::NpcConsciousness:
+    {
+        CoopProtocol::NpcConsciousnessPacket packet{};
+        if (CopyReliablePayload(payload, payloadSize, packet) && IsEnemyReplicationGameplayReady())
+            HandleNpcConsciousness(packet);
         return;
     }
     case CoopProtocol::PacketType::EnemyDamageRequest:
@@ -71260,7 +72170,8 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::EnemyDeathPresentation:
     {
-        if (payloadSize != sizeof(CoopProtocol::EnemyDeathPresentationPacket) || !IsSessionGameplayReady())
+        if (payloadSize != sizeof(CoopProtocol::EnemyDeathPresentationPacket) ||
+            !IsEnemyReplicationGameplayReady())
             return;
 
         CoopProtocol::EnemyDeathPresentationPacket packet = {};
@@ -71879,6 +72790,7 @@ void ModMain::RelayReliablePayloadToPeers(
         type == CoopProtocol::PacketType::EnemyAbilityFxEvent ||
         type == CoopProtocol::PacketType::EnemyMannequinAction ||
         type == CoopProtocol::PacketType::EnemyDeathPresentation ||
+        type == CoopProtocol::PacketType::NpcConsciousness ||
         type == CoopProtocol::PacketType::StoryEvent ||
         type == CoopProtocol::PacketType::AreaObjectEvent ||
         type == CoopProtocol::PacketType::EnemyRoster ||
@@ -73522,7 +74434,7 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
 
             if (m_networkMode == CoopNetworkMode::Host)
                 m_activePacketSourceAccountToken = endpointPeer ? endpointPeer->accountToken : 0;
-            HandleTestMimicState(packet);
+            HandleTestMimicState(packet, false);
             if (m_networkMode == CoopNetworkMode::Host)
             {
                 StoreActiveRemotePeerContext();
@@ -74369,6 +75281,12 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
         return;
     }
 
+    if ((packet.flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
+        HasCommittedEnemyDeath(packet.enemyNetId, packet.stableEnemyId, packet.archetypeId))
+    {
+        return;
+    }
+
     if (packet.stableEnemyId == kLiveExamSpawnerGuid)
         RestoreLiveExamWeaverBinding();
 
@@ -74553,7 +75471,7 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
     }
 
     if ((packet.flags & CoopProtocol::kEnemyRosterFlagRemoved) != 0)
-        DiscardRemoteEnemyBinding(packet.enemyNetId, "enemy roster removed");
+        DiscardRemoteEnemyBinding(packet.enemyNetId, "enemy roster removed", !ethericDoppelganger);
     else if ((packet.flags & CoopProtocol::kEnemyRosterFlagAlive) == 0)
         ApplyEnemyDeathCommitToLocal(
             packet.enemyNetId,
@@ -74571,14 +75489,14 @@ void ModMain::HandleEnemyRoster(const CoopProtocol::EnemyRosterPacket& packet)
     }
 }
 
-void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet)
+void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& packet, bool reliable)
 {
     if (!IsGameReady())
         return;
 
     if (m_networkMode == CoopNetworkMode::Host)
     {
-        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet);
+        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet, reliable);
         return;
     }
 
@@ -74592,7 +75510,7 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
         authorityCandidate &&
         packet.authorityOwnerAccountToken != GetLocalAccountToken())
     {
-        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet);
+        HandleRemoteEnemyAuthorityStateOnAreaAuthority(packet, reliable);
         return;
     }
 
@@ -74620,6 +75538,8 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
 
     EnemyRosterRecord* rosterRecord = nullptr;
     if (!ValidateEnemyPoseRoster(packet, rosterRecord))
+        return;
+    if (SuppressLivingEnemyStateAfterDeath(packet))
         return;
 
     if (packet.authorityOwnerAccountToken == 0 ||
@@ -74654,7 +75574,8 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
     CoopSerialSequence::Observe(packet.sequence, m_lastMimicStateSequence);
     ++m_receivedMimicStatePackets;
 
-    if (packet.authorityOwnerAccountToken == GetLocalAccountToken())
+    if (packet.authorityOwnerAccountToken == GetLocalAccountToken() &&
+        (packet.flags & CoopProtocol::kTestMimicStateFlagDead) == 0)
     {
         // The grant was sequenced by the area authority. Our first owner
         // snapshot must be newer than that grant on every observer.
@@ -74673,7 +75594,16 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
             (authorityState->entityId != INVALID_ENTITYID &&
                 m_remoteEnemyPhysicsSnapshots.find(authorityState->entityId) != m_remoteEnemyPhysicsSnapshots.end());
         if (authorityChanged)
+        {
+            if (authorityState->authorityOwnerAccountToken != 0 &&
+                authorityState->authorityEpoch != 0 &&
+                CoopSerialSequence::IsAfter(packet.authorityEpoch, authorityState->authorityEpoch))
+            {
+                authorityState->previousAuthorityOwnerAccountToken = authorityState->authorityOwnerAccountToken;
+                authorityState->previousAuthorityEpoch = authorityState->authorityEpoch;
+            }
             ResetEnemySemanticReplicationState(*authorityState);
+        }
         authorityState->authorityOwnerAccountToken = packet.authorityOwnerAccountToken;
         authorityState->authorityEpoch = packet.authorityEpoch;
         authorityState->authorityAttentionLevel = packet.authorityAttentionLevel;
@@ -74715,6 +75645,14 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
 
     if (authorityState)
     {
+        if (authorityChanged &&
+            authorityState->authorityOwnerAccountToken != 0 &&
+            authorityState->authorityEpoch != 0 &&
+            CoopSerialSequence::IsAfter(packet.authorityEpoch, authorityState->authorityEpoch))
+        {
+            authorityState->previousAuthorityOwnerAccountToken = authorityState->authorityOwnerAccountToken;
+            authorityState->previousAuthorityEpoch = authorityState->authorityEpoch;
+        }
         if (authorityChanged && gEnv && gEnv->pEntitySystem &&
             authorityState->entityId != INVALID_ENTITYID)
         {
@@ -74936,10 +75874,10 @@ void ModMain::HandleEnemyDeathPresentation(
     ++m_receivedEnemyDeathPresentationPackets;
     const bool wrenchFinisher =
         (packet.flags & CoopProtocol::kEnemyDeathPresentationFlagWrenchFinisher) != 0;
+    const bool nativeKill = (packet.flags & CoopProtocol::kEnemyDeathPresentationFlagNativeKill) != 0;
     bool materializedValuesFinite =
-        wrenchFinisher ||
-        (packet.signalValueCount > 0 &&
-            packet.signalValueCount <= CoopProtocol::kMaxEnemyDamageSignalValues);
+        packet.signalValueCount <= CoopProtocol::kMaxEnemyDamageSignalValues &&
+        (nativeKill || wrenchFinisher || packet.signalValueCount > 0);
     for (size_t i = 0; materializedValuesFinite && i < packet.signalValueCount; ++i)
     {
         materializedValuesFinite =
@@ -74959,7 +75897,7 @@ void ModMain::HandleEnemyDeathPresentation(
         std::isfinite(packet.finisherSpeedRangeFactor) &&
         std::isfinite(packet.finisherSpeedRangeMax);
     const bool finite =
-        (wrenchFinisher ? finisherPayloadFinite : damagePayloadFinite) &&
+        (nativeKill ? !wrenchFinisher : (wrenchFinisher ? finisherPayloadFinite : damagePayloadFinite)) &&
         std::isfinite(packet.hitX) && std::isfinite(packet.hitY) && std::isfinite(packet.hitZ) &&
         std::isfinite(packet.dirX) && std::isfinite(packet.dirY) && std::isfinite(packet.dirZ) &&
         std::isfinite(packet.normalX) && std::isfinite(packet.normalY) && std::isfinite(packet.normalZ) &&
@@ -74987,11 +75925,31 @@ void ModMain::HandleEnemyDeathPresentation(
     const uint64_t archetypeId = state && state->archetypeId != 0
         ? state->archetypeId
         : (rosterIt != m_enemyRosterByNetId.end() ? rosterIt->second.archetypeId : 0);
-    if (!state ||
-        stableEnemyId != packet.stableEnemyId ||
+    const bool localAreaAuthority =
+        m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive();
+    const bool matchesCurrentOwner = state &&
+        state->authorityOwnerAccountToken == packet.authorityOwnerAccountToken &&
+        state->authorityEpoch == packet.authorityEpoch;
+    const bool matchesOutgoingOwner = state &&
+        !matchesCurrentOwner &&
+        state->previousAuthorityOwnerAccountToken != 0 &&
+        state->previousAuthorityOwnerAccountToken == packet.authorityOwnerAccountToken &&
+        state->previousAuthorityEpoch != 0 &&
+        state->previousAuthorityEpoch == packet.authorityEpoch &&
+        CoopSerialSequence::Next(state->previousAuthorityEpoch) == state->authorityEpoch &&
+        m_enemyDeathPresentations.find(packet.enemyNetId) == m_enemyDeathPresentations.end() &&
+        state->localDeathPresentationEpochSent != state->authorityEpoch &&
+        !state->sentDeadState &&
+        ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0 ||
+            m_pendingEnemyDeathCommits.find(packet.enemyNetId) != m_pendingEnemyDeathCommits.end() ||
+            !localAreaAuthority);
+    const bool matchesUnboundClientRoster = !localAreaAuthority &&
+        (!state || state->authorityOwnerAccountToken == 0) &&
+        rosterIt != m_enemyRosterByNetId.end() &&
+        rosterIt->second.areaId == m_localLevelId;
+    if (stableEnemyId != packet.stableEnemyId ||
         archetypeId != packet.enemyArchetypeId ||
-        state->authorityOwnerAccountToken != packet.authorityOwnerAccountToken ||
-        state->authorityEpoch != packet.authorityEpoch)
+        (!matchesCurrentOwner && !matchesOutgoingOwner && !matchesUnboundClientRoster))
     {
         ++m_droppedEnemyDeathPresentationPackets;
         m_lastEnemyDeathPresentationEvent =
@@ -75009,7 +75967,31 @@ void ModMain::HandleEnemyDeathPresentation(
         return;
     }
     CoopSerialSequence::Observe(packet.sequence, lastSequence);
+    if (const auto previous = m_enemyDeathPresentations.find(packet.enemyNetId);
+        nativeKill && previous != m_enemyDeathPresentations.end() &&
+        previous->second.stableEnemyId == packet.stableEnemyId &&
+        previous->second.enemyArchetypeId == packet.enemyArchetypeId &&
+        previous->second.authorityEpoch == packet.authorityEpoch)
+    {
+        // Do not replace an already accepted exact hit or repeat this kill.
+        return;
+    }
     m_enemyDeathPresentations[packet.enemyNetId] = packet;
+    if (localAreaAuthority && matchesOutgoingOwner && state)
+    {
+        if ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0)
+        {
+            state->rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
+            ++state->rosterVersion;
+            state->rosterAnnouncedVersion = 0;
+        }
+        state->authorityOwnerAccountToken = GetLocalAccountToken();
+        state->remoteLocomotionAuthority = false;
+        state->remoteAuthorityHasAttention = false;
+        state->remoteAuthorityBlocked = false;
+        state->remoteTargetAccountToken = 0;
+        EnsureEnemyRosterAnnounced(*state, "outgoing owner death presentation roster failed");
+    }
 
     const Vec3 position(packet.entityX, packet.entityY, packet.entityZ);
     Quat rotation(packet.entityQw, packet.entityQx, packet.entityQy, packet.entityQz);
@@ -75027,10 +76009,26 @@ void ModMain::HandleEnemyDeathPresentation(
         &rotation,
         nullptr,
         "authority-confirmed native death presentation");
+    if (matchesUnboundClientRoster)
+    {
+        if (EnemyAuthorityState* boundState = FindEnemyAuthorityByNetId(packet.enemyNetId);
+            boundState && boundState->authorityOwnerAccountToken == 0)
+        {
+            boundState->authorityOwnerAccountToken = packet.authorityOwnerAccountToken;
+            boundState->authorityEpoch = packet.authorityEpoch;
+        }
+    }
     if (applied)
     {
         ++m_appliedEnemyDeathPresentationPackets;
         m_pendingEnemyDeathCommits.erase(packet.enemyNetId);
+    }
+    else if (nativeKill)
+    {
+        PendingEnemyDeathCommit& pending = m_pendingEnemyDeathCommits[packet.enemyNetId];
+        pending.archetypeId = packet.enemyArchetypeId;
+        pending.position = position;
+        pending.rotation = rotation;
     }
     m_lastEnemyDeathPresentationEvent =
         std::string(applied ? "applied" : "cached") +
@@ -89301,7 +90299,10 @@ void ModMain::AddRuntimeEnemyEntityIds(std::vector<EntityId>& ids) const
     if (m_networkMode == CoopNetworkMode::Client)
     {
         for (const auto& entry : m_enemyAuthorities)
-            add(entry.second.entityId);
+        {
+            if (!HasNativeEnemyScriptListener(entry.second.entityId))
+                add(entry.second.entityId);
+        }
     }
 
     // Host-authored level enemies retain native ownership. Only enemies
@@ -90549,12 +91550,13 @@ uint64_t ModMain::ResolveEnemyStableId(IEntity& entity, uint64_t archetypeId, ui
     }
     std::string lowerIdentity = identity;
     std::transform(lowerIdentity.begin(), lowerIdentity.end(), lowerIdentity.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    const bool stableNamedIdentity =
+    const bool stableNativeIdentity =
         lowerIdentity.find("human") != std::string::npos ||
         lowerIdentity.find("named") != std::string::npos ||
-        lowerIdentity.find("story") != std::string::npos;
+        lowerIdentity.find("story") != std::string::npos ||
+        HasNativeEnemyScriptListener(entity.GetId());
     mix64(HashStoryString(identity));
-    if (!stableNamedIdentity)
+    if (!stableNativeIdentity)
     {
         const Vec3 position = entity.GetWorldPos();
         mix64(static_cast<uint64_t>(static_cast<int64_t>(std::llround(position.x * 10.0f))));
@@ -90740,8 +91742,16 @@ ModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(IEntity& entity
         m_enemyStableSpawnIdsByEntity[entityId] = stableEnemyId;
     }
 
+    const bool deathCommitted = HasCommittedEnemyDeath(netId, stableEnemyId, archetypeId);
     EnemyAuthorityState& state = m_enemyAuthorities[netId];
+    const bool sameBody = state.entityId == entityId;
     state.entityId = entityId;
+    // A native deletion can leave its old body discoverable until deletion
+    // finishes. Only a different body cancels the pending removal.
+    if (state.pendingNativeRemovalId != entityId)
+        state.pendingNativeRemovalId = INVALID_ENTITYID;
+    if (!sameBody)
+        state.nativeScriptedKillPending = false;
     state.netId = netId;
     if (!adoptedMimicReplacementIdentity &&
         state.mimicReplacementOrphanUntilSeconds > -999.0f &&
@@ -90782,6 +91792,10 @@ ModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(IEntity& entity
         state.ethericDoppelgangerGeneration = ethericGenerationIt->second;
     state.rosterAreaId = m_localLevelId;
     uint32_t rosterFlags = BuildEnemyRosterFlags(entity);
+    if (deathCommitted)
+        rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
+    if (sameBody && (state.rosterFlags & CoopProtocol::kEnemyRosterFlagScriptedKill) != 0)
+        rosterFlags = (rosterFlags & ~CoopProtocol::kEnemyRosterFlagAlive) | CoopProtocol::kEnemyRosterFlagScriptedKill;
     if (raisedSourceIt != m_enemyRaisedFromCorpseSourcesByEntity.end())
         rosterFlags |= CoopProtocol::kEnemyRosterFlagRaisedFromCorpse;
     if (ethericSourceIt != m_enemyEthericDoppelgangerSourcesByEntity.end())
@@ -90804,10 +91818,21 @@ ModMain::EnemyAuthorityState& ModMain::EnsureEnemyAuthorityState(IEntity& entity
     return state;
 }
 
+bool ModMain::HasNativeEnemyScriptListener(EntityId entityId) const
+{
+    // ArkNpc::OnKill emits the native Dead output on this event lane.
+    const auto* system = gEnv ? static_cast<const CEntitySystem*>(gEnv->pEntitySystem) : nullptr;
+    return system && system->m_eventListeners[ENTITY_EVENT_SCRIPT_EVENT].count(entityId) != 0;
+}
+
 void ModMain::ProcessPendingEnemyRegistryCandidates()
 {
+    // TickNetwork does not refresh the area while the native load owns it.
+    // Keep discoveries queued so their fallback ids use the loaded area.
     if (m_pendingEnemyRegistryEntityIds.empty() ||
         m_networkMode == CoopNetworkMode::Off ||
+        m_saveLoadGuardActive ||
+        m_arkLevelTransitionLoadActive ||
         !IsGameReady() ||
         !gEnv ||
         !gEnv->pEntitySystem)
@@ -90915,11 +91940,10 @@ void ModMain::ProcessPendingEnemyRegistryCandidates()
             continue;
         }
 
-        // Both peers load authored/saved humans and named story actors from
-        // the same Host snapshot. Keep the Client copy alive until the exact
-        // reliable roster binds it; story actors may never use loose matching
-        // or a dynamically spawned replacement.
-        if ((BuildEnemyRosterFlags(*entity) & CoopProtocol::kEnemyRosterFlagStoryCritical) != 0)
+        // Keep the actor that the native graph is listening to, even if it
+        // was spawned by the level and is not on the named story roster.
+        if (HasNativeEnemyScriptListener(entityId) ||
+            (BuildEnemyRosterFlags(*entity) & CoopProtocol::kEnemyRosterFlagStoryCritical) != 0)
             continue;
 
         // A client-authored Create Phantom result already has the exact
@@ -91047,7 +92071,7 @@ void ModMain::ScanLocalEnemyAuthorityRegistry(const char* statusPrefix)
     for (auto& entry : m_enemyAuthorities)
     {
         EnemyAuthorityState& state = entry.second;
-        if (state.entityId == INVALID_ENTITYID)
+        if (state.entityId == INVALID_ENTITYID || state.pendingNativeRemovalId != INVALID_ENTITYID)
             continue;
 
         IEntity* entity = gEnv->pEntitySystem->GetEntity(state.entityId);
@@ -91101,6 +92125,25 @@ void ModMain::TickClientAreaAuthority(float frameTime)
             {
                 BeginAreaJournalTransfer("client area authority handoff to returning host", m_localLevelName);
             }
+
+            ClearAllRemoteEnemyMovementDesires("client area authority handoff");
+            if (!m_saveLoadGuardActive && !m_arkLevelTransitionLoadActive && !m_runtimeTransitionCleanupPrepared)
+                ResetRemoteEnemyMirrorPhysics("client area authority handoff");
+            m_enemyPuppets.clear();
+            m_enemyNetIdsByEntity.clear();
+            for (auto it = m_enemyStableSpawnIdsByEntity.begin(); it != m_enemyStableSpawnIdsByEntity.end(); )
+            {
+                const bool preserve =
+                    it->second == kLiveExamSpawnerGuid ||
+                    m_nativeDispensingOperators.count(it->first) != 0;
+                if (preserve)
+                    ++it;
+                else
+                    it = m_enemyStableSpawnIdsByEntity.erase(it);
+            }
+            m_enemyAuthorities.clear();
+            m_enemyRosterByNetId.clear();
+            m_enemyLocomotionLastSequences.clear();
 
             m_clientAreaAuthorityActive = false;
             m_clientLocalAreaEnteredByTransitionLevel.clear();
@@ -91427,7 +92470,8 @@ void ModMain::CullClientLocalEnemies()
         if (entityId == INVALID_ENTITYID ||
             IsRemoteProxyEntity(entityId) ||
             IsEnemyPuppetEntity(entityId) ||
-            IsCoopRuntimeEntityName(entity->GetName()))
+            IsCoopRuntimeEntityName(entity->GetName()) ||
+            HasNativeEnemyScriptListener(entityId))
         {
             continue;
         }
@@ -91438,6 +92482,9 @@ void ModMain::CullClientLocalEnemies()
 
         const auto stable = m_enemyStableSpawnIdsByEntity.find(entityId);
         if (stable != m_enemyStableSpawnIdsByEntity.end() && stable->second == kLiveExamSpawnerGuid)
+            continue;
+
+        if (IsNativeOperatorDispensing(entityId))
             continue;
 
         entitiesToRemove.push_back(entityId);
@@ -91672,6 +92719,58 @@ void ModMain::DrawNpcDebugLine(const char* label, EntityId entityId, uint64_t ne
         archetypeName);
 }
 
+bool ModMain::QueueLocalEnemyNativeKillPresentation(EnemyAuthorityState& state, IEntity& entity, const char* reason)
+{
+    if (m_networkMode == CoopNetworkMode::Off ||
+        !IsEnemyReplicationGameplayReady() ||
+        m_socket == kInvalidNetworkSocket ||
+        !m_hasRemoteEndpoint ||
+        state.netId == 0 || state.stableEnemyId == 0 || state.archetypeId == 0)
+    {
+        return false;
+    }
+
+    uint32_t address = m_remoteAddress;
+    uint16_t port = m_remotePort;
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !ResolveSessionHostEndpoint(address, port))
+    {
+        return false;
+    }
+
+    CoopProtocol::EnemyDeathPresentationPacket packet = {};
+    packet.sequence = CoopSerialSequence::Advance(m_enemyDeathPresentationSequence);
+    packet.worldEpoch = m_localWorldEpoch;
+    packet.levelId = m_localLevelId;
+    packet.enemyNetId = state.netId;
+    packet.stableEnemyId = state.stableEnemyId;
+    packet.enemyArchetypeId = state.archetypeId;
+    packet.authorityOwnerAccountToken = state.authorityOwnerAccountToken;
+    packet.authorityEpoch = state.authorityEpoch;
+    packet.flags = CoopProtocol::kEnemyDeathPresentationFlagNativeKill;
+    if (entity.IsHidden())
+        packet.flags |= CoopProtocol::kEnemyDeathPresentationFlagAuthorityHidden;
+    const Vec3 position = entity.GetWorldPos();
+    const Quat rotation = entity.GetWorldRotation();
+    packet.entityX = position.x;
+    packet.entityY = position.y;
+    packet.entityZ = position.z;
+    packet.entityQw = rotation.w;
+    packet.entityQx = rotation.v.x;
+    packet.entityQy = rotation.v.y;
+    packet.entityQz = rotation.v.z;
+
+    if (!SendEnemyDeathPresentationTo(packet, address, port, "native kill presentation send failed"))
+        return false;
+
+    state.localDeathPresentationEpochSent = state.authorityEpoch;
+    m_lastEnemyDeathPresentationEvent = "sent native kill seq=" + std::to_string(packet.sequence) +
+        " net=" + std::to_string(packet.enemyNetId) + " epoch=" + std::to_string(packet.authorityEpoch) +
+        " reason=" + reason;
+    AppendEnemySyncTrace("death_presentation", m_lastEnemyDeathPresentationEvent);
+    return true;
+}
+
 bool ModMain::QueueLocalEnemyWrenchFinisherPresentation(
     EnemyAuthorityState& state,
     IEntity& entity,
@@ -91680,7 +92779,7 @@ bool ModMain::QueueLocalEnemyWrenchFinisherPresentation(
     const char* reason)
 {
     if (m_networkMode == CoopNetworkMode::Off ||
-        !IsSessionGameplayReady() ||
+        !IsEnemyReplicationGameplayReady() ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
         m_applyingRemoteEnemyDeathCommit ||
@@ -91779,7 +92878,7 @@ bool ModMain::QueueLocalEnemyDeathPresentation(
     const char* rejectReason = nullptr;
     if (m_networkMode == CoopNetworkMode::Off)
         rejectReason = "network_off";
-    else if (!IsSessionGameplayReady())
+    else if (!IsEnemyReplicationGameplayReady())
         rejectReason = "session_not_ready";
     else if (m_socket == kInvalidNetworkSocket)
         rejectReason = "socket_invalid";
