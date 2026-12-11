@@ -31,7 +31,7 @@ fixture = r"""
 #include <string>
 #include <string_view>
 """ + section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId") + (
-    section("constexpr uint64_t HashNormalizedLevelName(", "bool SupersedesCargoArrivalCatchup(")
+    section("constexpr uint64_t HashNormalizedLevelName(", "bool SupersedesPendingCargoJournal(")
 ) + r"""
 enum class EArkObjectiveTaskState { ACTIVE = 0, INACTIVE = 1, COMPLETED = 2, FAILED = 3 };
 enum class CoopNetworkMode { Off, Host, Client };
