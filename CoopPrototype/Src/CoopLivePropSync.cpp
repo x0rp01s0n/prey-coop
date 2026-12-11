@@ -41,6 +41,7 @@ using CoopRuntimeGuards::ReadRuntimeCString;
 using CoopRuntimeGuards::RuntimeAccess;
 using CoopRuntimeGuards::TryGuardedCall;
 using CoopRuntimeGuards::TryGuardedVoidCall;
+using CoopRuntimeGuards::TryReadRuntimeValue;
 
 constexpr float kLivePropSyncSeconds = 0.016f;
 constexpr float kLivePropCarriedSendSeconds = 0.033f;
@@ -512,23 +513,13 @@ bool TryReadLivePropCollisionPayload(const SEntityEvent& event, EventPhysCollisi
         return false;
     }
 
-    if (!PreflightRuntimePointer(
-            "live prop collision payload",
-            collision,
-            sizeof(EventPhysCollision),
-            RuntimeAccess::Read,
-            &reason))
+    if (!TryReadRuntimeValue(collision, outCollision))
     {
+        reason = "collision payload read failed";
         return false;
     }
 
-    return TryGuardedVoidCall(
-        "live prop collision copy payload",
-        [collision, &outCollision]()
-        {
-            std::memcpy(&outCollision, collision, sizeof(EventPhysCollision));
-        },
-        &reason);
+    return true;
 }
 
 IEntity* ResolveLivePropCollisionPhysicsEntity(IPhysicalEntity* physics, std::string& reason)
@@ -536,7 +527,8 @@ IEntity* ResolveLivePropCollisionPhysicsEntity(IPhysicalEntity* physics, std::st
     if (!physics || physics == WORLD_ENTITY || !gEnv || !gEnv->pEntitySystem)
         return nullptr;
 
-    if (!IsLikelyRuntimeCppObject(physics))
+    const void* vtable = nullptr;
+    if (!TryReadRuntimeValue(reinterpret_cast<const void* const*>(physics), vtable) || !vtable)
     {
         reason = "collision physics pointer is not a runtime object";
         return nullptr;
@@ -2262,8 +2254,42 @@ bool ModMain::QueueLivePropCollisionAuthority(
         return false;
     }
 
-    LivePropState snapshot;
+    const bool directLocalContact =
+        localCarryContact ||
+        localPlayerContact ||
+        localAttackContact ||
+        localEnemyBodyContact;
     std::string guardReason;
+    if (!chained && !directLocalContact)
+    {
+        if (m_liveProps.empty())
+            return false;
+
+        EntityId fastEntityId = INVALID_ENTITYID;
+        if (!TryGuardedCall("live prop collision fast GetId", [&entity]() { return entity.GetId(); }, fastEntityId, &guardReason) ||
+            fastEntityId == INVALID_ENTITYID)
+        {
+            return false;
+        }
+        uint64_t fastGuid = 0;
+        TryGuardedCall("live prop collision fast GetGuid", [&entity]() { return entity.GetGuid(); }, fastGuid, &guardReason);
+        bool tracked = fastGuid != 0 && m_liveProps.find(fastGuid) != m_liveProps.end();
+        if (!tracked)
+        {
+            for (const auto& entry : m_liveProps)
+            {
+                if (entry.second.entityId == fastEntityId)
+                {
+                    tracked = true;
+                    break;
+                }
+            }
+        }
+        if (!tracked)
+            return false;
+    }
+
+    LivePropState snapshot;
     if (!CaptureLivePropState(entity, false, snapshot, guardReason, true))
         return false;
 
@@ -2279,11 +2305,6 @@ bool ModMain::QueueLivePropCollisionAuthority(
     if (localCarryNow)
         return false;
     const bool nearLocalPlayer = IsLocalPlayerNearPosition(snapshot.position, kLivePropCollisionPlayerDistanceSq);
-    const bool directLocalContact =
-        localCarryContact ||
-        localPlayerContact ||
-        localAttackContact ||
-        localEnemyBodyContact;
 
     if (existingIt != m_liveProps.end())
     {
@@ -2431,6 +2452,29 @@ bool ModMain::QueueLivePropXformContactAuthority(IEntity& entity, const char* re
         return false;
     }
 
+    EntityId fastEntityId = INVALID_ENTITYID;
+    if (!TryGuardedCall("live prop xform discovery fast GetId", [&entity]() { return entity.GetId(); }, fastEntityId, &guardReason) ||
+        fastEntityId == INVALID_ENTITYID ||
+        fastEntityId == carriedEntityId ||
+        fastEntityId == m_proxyEntityId ||
+        fastEntityId == m_mimicEntityId ||
+        IsRemoteProxyEntity(fastEntityId) ||
+        IsEnemyPuppetEntity(fastEntityId))
+    {
+        return false;
+    }
+
+    Vec3 fastPosition(ZERO);
+    if (!TryGuardedCall("live prop xform discovery fast GetWorldPos", [&entity]() { return entity.GetWorldPos(); }, fastPosition, &guardReason) ||
+        !IsFiniteVec3(fastPosition) ||
+        (fastPosition - carriedPosition).GetLengthSquared() > kLivePropXformCarryDiscoveryDistanceSq)
+    {
+        return false;
+    }
+
+    if (!IsLooseLiveProp(entity, guardReason))
+        return false;
+
     LivePropState snapshot;
     if (!CaptureLivePropState(entity, false, snapshot, guardReason, true))
         return false;
@@ -2464,8 +2508,53 @@ bool ModMain::QueueLivePropXformLocalPlayerAuthority(IEntity& entity, const char
         return false;
     }
 
-    LivePropState snapshot;
+    if (!ArkPlayer::GetInstancePtr())
+        return false;
+
     std::string guardReason;
+    EntityId fastEntityId = INVALID_ENTITYID;
+    if (!TryGuardedCall("live prop xform player fast GetId", [&entity]() { return entity.GetId(); }, fastEntityId, &guardReason) ||
+        fastEntityId == INVALID_ENTITYID ||
+        fastEntityId == m_proxyEntityId ||
+        fastEntityId == m_mimicEntityId ||
+        IsRemoteProxyEntity(fastEntityId) ||
+        IsEnemyPuppetEntity(fastEntityId) ||
+        m_sharedDropByEntityId.find(fastEntityId) != m_sharedDropByEntityId.end())
+    {
+        return false;
+    }
+
+    if (IEntity* localPlayerEntity = ArkPlayer::GetInstance().GetEntity())
+    {
+        if (localPlayerEntity == &entity || localPlayerEntity->GetId() == fastEntityId)
+            return false;
+    }
+
+    Vec3 fastPosition(ZERO);
+    if (!TryGuardedCall("live prop xform player fast GetWorldPos", [&entity]() { return entity.GetWorldPos(); }, fastPosition, &guardReason) ||
+        !IsFiniteVec3(fastPosition) ||
+        !IsLocalPlayerNearPosition(fastPosition, kLivePropCollisionPlayerDistanceSq))
+    {
+        return false;
+    }
+
+    if (!IsLooseLiveProp(entity, guardReason) || IsLocalPlayerCarryingEntity(fastEntityId))
+        return false;
+
+    Vec3 fastVelocity(ZERO);
+    Vec3 fastAngularVelocity(ZERO);
+    CapturePhysicsDynamics(entity, fastVelocity, fastAngularVelocity);
+    if (!IsFiniteVec3(fastVelocity) || fastVelocity.GetLengthSquared() > kLivePropMaxVelocitySq)
+        fastVelocity = Vec3(ZERO);
+    if (!IsFiniteVec3(fastAngularVelocity) || fastAngularVelocity.GetLengthSquared() > kLivePropMaxAngularVelocitySq)
+        fastAngularVelocity = Vec3(ZERO);
+    if (fastVelocity.GetLengthSquared() < kLivePropVelocityActiveSq &&
+        fastAngularVelocity.GetLengthSquared() < kLivePropAngularVelocityActiveSq)
+    {
+        return false;
+    }
+
+    LivePropState snapshot;
     if (!CaptureLivePropState(entity, false, snapshot, guardReason, true))
         return false;
 
@@ -2515,6 +2604,30 @@ bool ModMain::QueueLivePropXformLocalPlayerAuthority(IEntity& entity, const char
 void ModMain::HandleLivePropCollisionEvent(IEntity& entity, const SEntityEvent& event)
 {
     ++m_livePropCollisionEvents;
+
+    if (!m_enableLivePropSync ||
+        m_livePropApplyActive ||
+        m_areaOverlayApplyActive ||
+        m_networkMode == CoopNetworkMode::Off ||
+        !m_hasRemoteSession ||
+        !m_hasRemoteEndpoint ||
+        !IsSessionGameplayReady() ||
+        !IsKnownSameLevel(m_localLevelName, m_remoteLevelName))
+    {
+        return;
+    }
+
+    std::string payloadReason;
+    EventPhysCollision prefetchedCollision = {};
+    const bool hasCollisionPayload = TryReadLivePropCollisionPayload(event, prefetchedCollision, payloadReason);
+    if (hasCollisionPayload && m_liveProps.empty())
+    {
+        const bool worldOnlyContact =
+            !prefetchedCollision.pEntity[0] || prefetchedCollision.pEntity[0] == WORLD_ENTITY ||
+            !prefetchedCollision.pEntity[1] || prefetchedCollision.pEntity[1] == WORLD_ENTITY;
+        if (worldOnlyContact)
+            return;
+    }
 
     IEntity* candidates[3] = { &entity, nullptr, nullptr };
     bool candidatePlayerContact[3] = {};
@@ -2614,8 +2727,9 @@ void ModMain::HandleLivePropCollisionEvent(IEntity& entity, const SEntityEvent& 
             candidateId == entityId;
     };
 
-    if (TryReadLivePropCollisionPayload(event, collision, reason))
+    if (hasCollisionPayload)
     {
+        collision = prefetchedCollision;
         IPhysicalEntity* sourcePhysics = nullptr;
         TryGuardedCall("live prop collision source GetPhysics", [&entity]() { return entity.GetPhysics(); }, sourcePhysics, &reason);
 

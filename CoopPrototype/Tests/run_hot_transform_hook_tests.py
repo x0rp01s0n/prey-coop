@@ -21,6 +21,40 @@ def main():
     override_end = enemy_cpp.index("bool ModMain::TryGetDebugEnemyAttentionOverride(", override_start)
     override_body = enemy_cpp[override_start:override_end]
 
+    live_prop_cpp = (src / "CoopLivePropSync.cpp").read_text()
+    assert "PreflightRuntimePointer" not in live_prop_cpp[
+        live_prop_cpp.index("bool TryReadLivePropCollisionPayload("):
+        live_prop_cpp.index("IEntity* ResolveLivePropCollisionPhysicsEntity(")
+    ], "TryReadLivePropCollisionPayload must use TryReadRuntimeValue without PreflightRuntimePointer"
+    assert "IsLikelyRuntimeCppObject" not in live_prop_cpp[
+        live_prop_cpp.index("IEntity* ResolveLivePropCollisionPhysicsEntity("):
+        live_prop_cpp.index("std::string DescribeCarryEntityForTrace(")
+    ], "ResolveLivePropCollisionPhysicsEntity must avoid IsLikelyRuntimeCppObject VQ probes"
+    q_coll_body = live_prop_cpp[
+        live_prop_cpp.index("bool ModMain::QueueLivePropCollisionAuthority("):
+        live_prop_cpp.index("bool ModMain::QueueLivePropXformContactAuthority(")
+    ]
+    assert q_coll_body.index("if (!chained && !directLocalContact)") < q_coll_body.index("CaptureLivePropState("), (
+        "QueueLivePropCollisionAuthority must fast-reject untracked non-direct collisions before CaptureLivePropState"
+    )
+    q_xform_player = live_prop_cpp[
+        live_prop_cpp.index("bool ModMain::QueueLivePropXformLocalPlayerAuthority("):
+        live_prop_cpp.index("void ModMain::HandleLivePropCollisionEvent(")
+    ]
+    assert q_xform_player.index("IsLocalPlayerNearPosition(fastPosition") < q_xform_player.index("CaptureLivePropState("), (
+        "QueueLivePropXformLocalPlayerAuthority must reject distant entities before CaptureLivePropState"
+    )
+    assert q_xform_player.index("CapturePhysicsDynamics(entity") < q_xform_player.index("CaptureLivePropState("), (
+        "QueueLivePropXformLocalPlayerAuthority must reject stationary entities before CaptureLivePropState"
+    )
+    h_coll_body = live_prop_cpp[
+        live_prop_cpp.index("void ModMain::HandleLivePropCollisionEvent("):
+        live_prop_cpp.index("bool ModMain::IsLivePropHeldByPeer(")
+    ]
+    assert "worldOnlyContact" in h_coll_body and "IsSessionGameplayReady()" in h_coll_body, (
+        "HandleLivePropCollisionEvent must gate on session readiness and fast-exit world-only contacts when m_liveProps is empty"
+    )
+
     cpp = r"""
 #include <cassert>
 #include <cmath>

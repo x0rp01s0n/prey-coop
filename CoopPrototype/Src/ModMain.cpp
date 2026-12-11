@@ -27344,8 +27344,10 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
         event.event == ENTITY_EVENT_HIDE ||
         event.event == ENTITY_EVENT_UNHIDE)
     {
-        const bool traceEvents = m_livePropTraceEvents || m_livePropOpenEventFilter || EnvFlagEnabled("COOP_LIVE_PROP_TRACE_EVENTS");
-        const bool openEventFilter = m_livePropOpenEventFilter || EnvFlagEnabled("COOP_LIVE_PROP_OPEN_EVENT_FILTER");
+        static const bool s_envLivePropTraceEvents = EnvFlagEnabled("COOP_LIVE_PROP_TRACE_EVENTS");
+        static const bool s_envLivePropOpenEventFilter = EnvFlagEnabled("COOP_LIVE_PROP_OPEN_EVENT_FILTER");
+        const bool traceEvents = m_livePropTraceEvents || m_livePropOpenEventFilter || s_envLivePropTraceEvents;
+        const bool openEventFilter = m_livePropOpenEventFilter || s_envLivePropOpenEventFilter;
         if (traceEvents)
         {
             ++m_livePropEventTraceTotal;
@@ -27374,11 +27376,13 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
         bool eventWasContactDiscovered = false;
         bool eventWasAuthoredMover = false;
         uint64_t eventGuid = 0;
-        EntityId entityId = INVALID_ENTITYID;
+        bool eventGuidRead = false;
+        EntityId entityId = coverageEntityId;
         std::string livePropReason;
-        if (TryGuardedCall("live prop event IEntity::GetId", [&entity]() { return entity.GetId(); }, entityId, &livePropReason) &&
-            entityId != INVALID_ENTITYID &&
-            ArkPlayer::GetInstancePtr())
+        if (entityId == INVALID_ENTITYID)
+            TryGuardedCall("live prop event IEntity::GetId", [&entity]() { return entity.GetId(); }, entityId, &livePropReason);
+
+        if (entityId != INVALID_ENTITYID && ArkPlayer::GetInstancePtr())
         {
             unsigned carriedEntityId = INVALID_ENTITYID;
             if (TryGuardedCall(
@@ -27396,10 +27400,15 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
             }
         }
 
-        if (!shouldQueueLiveProp)
+        const bool checkAuthoredMover =
+            event.event == ENTITY_EVENT_XFORM &&
+            (m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive());
+        if (!shouldQueueLiveProp && (!m_liveProps.empty() || checkAuthoredMover))
         {
-            if (TryGuardedCall("live prop event IEntity::GetGuid", [&entity]() { return entity.GetGuid(); }, eventGuid, &livePropReason) &&
+            eventGuidRead = TryGuardedCall("live prop event IEntity::GetGuid", [&entity]() { return entity.GetGuid(); }, eventGuid, &livePropReason);
+            if (eventGuidRead &&
                 eventGuid != 0 &&
+                !m_liveProps.empty() &&
                 m_liveProps.find(eventGuid) != m_liveProps.end())
             {
                 shouldQueueLiveProp = true;
@@ -27407,16 +27416,7 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
             }
         }
 
-        if (event.event == ENTITY_EVENT_XFORM && eventGuid == 0)
-        {
-            TryGuardedCall(
-                "authored mover event IEntity::GetGuid",
-                [&entity]() { return entity.GetGuid(); },
-                eventGuid,
-                &livePropReason);
-        }
-        if (event.event == ENTITY_EVENT_XFORM &&
-            (m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive()) &&
+        if (checkAuthoredMover &&
             (eventGuid == 5389049150946449579ULL ||
                 eventGuid == 5114921584089089230ULL ||
                 eventGuid == 5617616201710343076ULL))
@@ -27473,8 +27473,9 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
 
         if (shouldQueueLiveProp)
         {
-            uint64_t debugGuid = 0;
-            TryGuardedCall("live prop debug event guid", [&entity]() { return entity.GetGuid(); }, debugGuid, &livePropReason);
+            uint64_t debugGuid = eventGuid;
+            if (!eventGuidRead)
+                TryGuardedCall("live prop debug event guid", [&entity]() { return entity.GetGuid(); }, debugGuid, &livePropReason);
             const auto debugIt = debugGuid != 0 ? m_liveProps.find(debugGuid) : m_liveProps.end();
             const LivePropState* debugState = debugIt != m_liveProps.end() ? &debugIt->second : nullptr;
             const char* eventName =
