@@ -5847,11 +5847,13 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
 
     EntityId bestEntityId = INVALID_ENTITYID;
     float bestDistanceSq = kEnemyLocomotionBindDistanceMeters * kEnemyLocomotionBindDistanceMeters;
+    const bool localAreaAuthority =
+        m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive();
 
     // Generated names may differ after a native load. Infer identity only
-    // when the named archetype is unique on both sides.
+    // when the story-critical archetype is unique on both sides.
     const bool uniqueNamedRoster =
-        m_networkMode == CoopNetworkMode::Client && nativeWithoutGuid &&
+        !localAreaAuthority && nativeWithoutGuid &&
         rosterRecord->areaId == m_localLevelId && rosterRecord->archetypeId == archetypeId &&
         sourceGuid != 0 && sourceGuid == rosterRecord->stableEnemyId &&
         ((rosterRecord->flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 || allowCommittedDeathBind) &&
@@ -5931,19 +5933,23 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         return bindEntity(*scriptedActor, "bound exact native script listener");
     }
 
-    if (bestEntityId == INVALID_ENTITYID && uniqueNative && !ambiguousNative)
+    if (bestEntityId == INVALID_ENTITYID && uniqueNamedRoster && uniqueNative && !ambiguousNative)
     {
         const EntityId entityId = uniqueNative->GetId();
-        const char* archetypeName = uniqueNative->GetArchetype()->GetName();
-        if (archetypeName && std::string_view(archetypeName).find("\\Named.") != std::string_view::npos &&
-            uniqueNative->GetGuid() == 0 &&
-            (!rosterOnly || allowCommittedDeathBind ||
-                (uniqueNative->GetWorldPos() - position).GetLengthSquared() < bestDistanceSq) &&
+        uint64_t uniqueGuid = 0;
+        const bool guidReadOk = TryGuardedCall(
+            "enemy locomotion unique native GetGuid",
+            [uniqueNative]() -> uint64_t { return uniqueNative->GetGuid(); },
+            uniqueGuid,
+            nullptr);
+        if (guidReadOk &&
+            uniqueGuid == 0 &&
+            (BuildEnemyRosterFlags(*uniqueNative) & CoopProtocol::kEnemyRosterFlagStoryCritical) != 0 &&
             m_enemyNetIdsByEntity.count(entityId) == 0 &&
             m_enemyStableSpawnIdsByEntity.count(entityId) == 0)
         {
             ++m_enemyLocomotionBinds;
-            return bindEntity(*uniqueNative, "bound unique native named enemy");
+            return bindEntity(*uniqueNative, "bound unique native story-critical enemy");
         }
     }
 
@@ -9283,6 +9289,385 @@ void ModMain::OnNativeNpcGlooStateChanged(ArkNpc* npc, const char* stage, bool f
         " sent=" + std::to_string(sent ? 1 : 0);
 }
 
+uint64_t ModMain::GetNpcConsciousnessIdentity(IEntity& entity, const ArkNpc& npc, uint64_t archetypeId) const
+{
+    // Authored non-combat NPCs can differ in entity GUID across fresh load vs save restore;
+    // prefer their authored characterId consistently when available.
+    if (npc.m_characterId != 0 && !IsEnemyRuntimeControlCandidate(entity))
+        return npc.m_characterId;
+    if (const auto binding = m_enemyNetIdsByEntity.find(entity.GetId()); binding != m_enemyNetIdsByEntity.end())
+    {
+        const auto state = m_enemyAuthorities.find(binding->second);
+        if (state != m_enemyAuthorities.end() && state->second.entityId == entity.GetId() && state->second.stableEnemyId != 0)
+            return state->second.stableEnemyId;
+    }
+    const uint64_t guid = entity.GetGuid();
+    const uint64_t resolved = ResolveEnemyStableId(entity, archetypeId, guid);
+    return resolved != 0 ? resolved : npc.m_characterId;
+}
+
+IEntity* ModMain::ResolveNpcConsciousnessTarget(const CoopProtocol::NpcConsciousnessPacket& packet)
+{
+    if (!gEnv || !gEnv->pEntitySystem)
+        return nullptr;
+    IEntityItPtr entities = gEnv->pEntitySystem->GetEntityIterator();
+    if (!entities)
+        return nullptr;
+
+    entities->MoveFirst();
+    IEntity* exactMatch = nullptr;
+    size_t exactMatches = 0;
+    IEntity* guidOrStableMatch = nullptr;
+    size_t guidOrStableMatches = 0;
+    IEntity* characterMatch = nullptr;
+    size_t characterMatches = 0;
+    while (!entities->IsEnd())
+    {
+        IEntity* entity = entities->Next();
+        if (!entity)
+            continue;
+        const auto* archetype = entity->GetArchetype();
+        if (!archetype || archetype->GetId() != packet.archetypeId || IsRemoteProxyEntity(entity->GetId()))
+            continue;
+        ArkNpc* npc = EntityUtils::GetArkNpc(entity);
+        if (!npc || npc->IsDead())
+            continue;
+
+        if (GetNpcConsciousnessIdentity(*entity, *npc, packet.archetypeId) == packet.stableEnemyId)
+        {
+            exactMatch = entity;
+            ++exactMatches;
+            continue;
+        }
+
+        const uint64_t guid = entity->GetGuid();
+        const uint64_t resolvedStableId = ResolveEnemyStableId(*entity, packet.archetypeId, guid);
+        if ((packet.entityGuid != 0 && guid == packet.entityGuid) ||
+            (guid != 0 && guid == packet.stableEnemyId) ||
+            (resolvedStableId != 0 && resolvedStableId == packet.stableEnemyId))
+        {
+            guidOrStableMatch = entity;
+            ++guidOrStableMatches;
+            continue;
+        }
+
+        const bool conflictingGuid = packet.entityGuid != 0 && guid != 0 && packet.entityGuid != guid;
+        if (!conflictingGuid && npc->m_characterId != 0 &&
+            ((packet.characterId != 0 && npc->m_characterId == packet.characterId) ||
+                npc->m_characterId == packet.stableEnemyId))
+        {
+            characterMatch = entity;
+            ++characterMatches;
+        }
+    }
+    if (exactMatches > 0)
+        return exactMatches == 1 ? exactMatch : nullptr;
+    if (guidOrStableMatches > 0)
+        return guidOrStableMatches == 1 ? guidOrStableMatch : nullptr;
+    return characterMatches == 1 ? characterMatch : nullptr;
+}
+
+uint64_t ModMain::GetNpcConsciousnessAuthority(IEntity& entity) const
+{
+    const EntityId entityId = entity.GetId();
+    // Native humans can have a local combat entry without a shared enemy lease.
+    if (const auto binding = m_enemyNetIdsByEntity.find(entityId);
+        binding != m_enemyNetIdsByEntity.end() && IsEnemyRuntimeControlCandidate(entity))
+    {
+        const auto state = m_enemyAuthorities.find(binding->second);
+        if (state != m_enemyAuthorities.end() && state->second.entityId == entityId && state->second.authorityOwnerAccountToken != 0)
+            return state->second.authorityOwnerAccountToken;
+    }
+    if (m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive())
+        return GetLocalAccountToken();
+    for (const auto& entry : m_remotePeers)
+    {
+        const auto& peer = entry.second;
+        if (peer.sessionReady && peer.worldEpoch == m_localWorldEpoch && peer.levelId == m_localLevelId &&
+            (peer.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0)
+            return entry.first;
+    }
+    return m_areaLeaseActive && m_areaLeaseAreaId == m_localLevelId ? m_areaLeaseAuthorityPeerToken : 0;
+}
+
+bool ModMain::ApplyNativeNpcConsciousness(IEntity& entity, bool unconscious, bool suppressStoryEvents)
+{
+    ArkNpc* npc = EntityUtils::GetArkNpc(&entity);
+    if (!npc || npc->IsDead())
+        return false;
+    if (npc->IsUnconscious() == unconscious)
+        return true;
+
+    const EntityId entityId = entity.GetId();
+    const EntityId previousEntity = std::exchange(m_remoteNpcConsciousnessEntity, entityId);
+    const bool previousStoryApply = m_applyingRemoteStoryEvent;
+    if (suppressStoryEvents)
+        m_applyingRemoteStoryEvent = true;
+    // Run the native transition on the existing body; no copied ragdoll or hit.
+    const bool applied = TryGuardedVoidCall("remote NPC consciousness", [npc, unconscious]()
+    {
+        if (unconscious)
+            npc->MakeUnconscious();
+        else
+            npc->MakeConscious();
+    }, nullptr);
+    m_applyingRemoteStoryEvent = previousStoryApply;
+    m_remoteNpcConsciousnessEntity = previousEntity;
+
+    auto* current = gEnv && gEnv->pEntitySystem ? gEnv->pEntitySystem->GetEntity(entityId) : nullptr;
+    return applied && current && EntityUtils::GetArkNpc(current) == npc &&
+        !npc->IsDead() && npc->IsUnconscious() == unconscious;
+}
+
+bool ModMain::ApplyNativeNpcStun(IEntity& entity, const CoopProtocol::NpcConsciousnessPacket& packet)
+{
+    using Command = CoopProtocol::NpcConsciousnessCommand;
+    ArkNpc* npc = EntityUtils::GetArkNpc(&entity);
+    if (!npc || npc->IsDead())
+        return false;
+
+    const bool starting = packet.command != Command::StopStun;
+    if (starting && (!std::isfinite(packet.stunDuration) || packet.stunDuration <= 0.0f))
+        return false;
+    if (!starting && !npc->IsStunned())
+        return true;
+
+    EntityId instigatorId = INVALID_ENTITYID;
+    if (packet.instigatorAccountToken != 0)
+    {
+        if (packet.instigatorAccountToken == GetLocalAccountToken() && ArkPlayer::GetInstancePtr())
+        {
+            if (const IEntity* player = ArkPlayer::GetInstance().GetEntity())
+                instigatorId = player->GetId();
+        }
+        else if (const auto peer = m_remotePeers.find(packet.instigatorAccountToken); peer != m_remotePeers.end())
+        {
+            instigatorId = peer->second.proxyEntityId;
+        }
+    }
+
+    const EntityId entityId = entity.GetId();
+    const EntityId previousEntity = std::exchange(m_remoteNpcConsciousnessEntity, entityId);
+    const bool previousStoryApply = m_applyingRemoteStoryEvent;
+    if (packet.command != Command::ReportStun)
+        m_applyingRemoteStoryEvent = true;
+    const bool applied = TryGuardedVoidCall("remote NPC stun", [&]()
+    {
+        if (starting)
+            npc->StartStun(instigatorId, packet.stunDuration);
+        else
+            npc->StopStun();
+    }, nullptr);
+    m_applyingRemoteStoryEvent = previousStoryApply;
+    m_remoteNpcConsciousnessEntity = previousEntity;
+
+    auto* current = gEnv && gEnv->pEntitySystem ? gEnv->pEntitySystem->GetEntity(entityId) : nullptr;
+    return applied && current && EntityUtils::GetArkNpc(current) == npc &&
+        !npc->IsDead() && npc->IsStunned() == starting;
+}
+
+bool ModMain::SendNpcConsciousness(const CoopProtocol::NpcConsciousnessPacket& packet)
+{
+    uint32_t address = m_remoteAddress;
+    uint16_t port = m_remotePort;
+    if (m_networkMode == CoopNetworkMode::Client && !ResolveSessionHostEndpoint(address, port))
+        return false;
+    if (!SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::NpcConsciousness),
+            &packet, sizeof(packet), address, port, "native NPC consciousness send failed"))
+        return false;
+    LogCoop("sent native NPC consciousness stable=" + std::to_string(packet.stableEnemyId) +
+        " command=" + std::to_string(static_cast<uint16_t>(packet.command)));
+    return true;
+}
+
+IEntity* ModMain::BuildNpcConsciousnessPacket(EntityId entityId, ArkNpc* originalNpc,
+    CoopProtocol::NpcConsciousnessPacket& packet)
+{
+    if (m_networkMode == CoopNetworkMode::Off || m_remoteNpcConsciousnessEntity == entityId ||
+        m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive ||
+        !IsEnemyReplicationGameplayReady() || !gEnv || !gEnv->pEntitySystem || IsRemoteProxyEntity(entityId))
+        return nullptr;
+
+    IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
+    ArkNpc* npc = entity ? EntityUtils::GetArkNpc(entity) : nullptr;
+    const auto* archetype = entity ? entity->GetArchetype() : nullptr;
+    if (!npc || npc != originalNpc || npc->IsDead() || !archetype)
+        return nullptr;
+
+    packet = {};
+    packet.worldEpoch = m_localWorldEpoch;
+    packet.levelId = m_localLevelId;
+    packet.archetypeId = archetype->GetId();
+    packet.entityGuid = entity->GetGuid();
+    packet.characterId = npc->m_characterId;
+    packet.stableEnemyId = GetNpcConsciousnessIdentity(*entity, *npc, packet.archetypeId);
+    return packet.stableEnemyId != 0 ? entity : nullptr;
+}
+
+void ModMain::OnNativeNpcConsciousnessChanged(EntityId entityId, ArkNpc* npc, bool wasUnconscious)
+{
+    using Command = CoopProtocol::NpcConsciousnessCommand;
+    CoopProtocol::NpcConsciousnessPacket packet{};
+    IEntity* entity = BuildNpcConsciousnessPacket(entityId, npc, packet);
+    if (!entity || npc->IsUnconscious() == wasUnconscious)
+        return;
+
+    const bool unconscious = !wasUnconscious;
+    const uint64_t owner = GetNpcConsciousnessAuthority(*entity);
+    const bool localOwns = owner == GetLocalAccountToken();
+    if (owner == 0 || (!localOwns && !unconscious))
+        return;
+
+    packet.sequence = CoopSerialSequence::Advance(m_npcConsciousnessSequence);
+    packet.command = !localOwns ? Command::ReportKnockout :
+        unconscious ? Command::SetUnconscious : Command::SetConscious;
+    SendNpcConsciousness(packet);
+}
+
+bool ModMain::DeferNativeNpcStun(EntityId entityId, ArkNpc* npc, EntityId instigatorId, float duration)
+{
+    if (m_networkMode == CoopNetworkMode::Off || m_remoteNpcConsciousnessEntity == entityId ||
+        !std::isfinite(duration) || duration <= 0.0f)
+        return false;
+
+    CoopProtocol::NpcConsciousnessPacket packet{};
+    IEntity* entity = BuildNpcConsciousnessPacket(entityId, npc, packet);
+    if (!entity)
+        return false;
+    const uint64_t localAccount = GetLocalAccountToken();
+    const uint64_t owner = GetNpcConsciousnessAuthority(*entity);
+    if (owner == 0 || owner == localAccount)
+        return false;
+
+    const IEntity* player = ArkPlayer::GetInstancePtr() ? ArkPlayer::GetInstance().GetEntity() : nullptr;
+    if (player && instigatorId != INVALID_ENTITYID && player->GetId() == instigatorId)
+        packet.instigatorAccountToken = localAccount;
+    else
+        packet.instigatorAccountToken = 0;
+
+    // Send the native effect, not a fabricated damage hit. Only defer when queued.
+    packet.sequence = CoopSerialSequence::Advance(m_npcConsciousnessSequence);
+    packet.command = CoopProtocol::NpcConsciousnessCommand::ReportStun;
+    packet.stunDuration = duration;
+    return SendNpcConsciousness(packet);
+}
+
+void ModMain::OnNativeNpcStunChanged(EntityId entityId, ArkNpc* npc, EntityId instigatorId, float duration, bool starting)
+{
+    using Command = CoopProtocol::NpcConsciousnessCommand;
+    CoopProtocol::NpcConsciousnessPacket packet{};
+    IEntity* entity = BuildNpcConsciousnessPacket(entityId, npc, packet);
+    if (!entity || npc->IsStunned() != starting || !std::isfinite(duration) ||
+        (starting && duration <= 0.0f))
+        return;
+    const uint64_t localAccount = GetLocalAccountToken();
+    if (localAccount == 0 || GetNpcConsciousnessAuthority(*entity) != localAccount)
+        return;
+
+    packet.sequence = CoopSerialSequence::Advance(m_npcConsciousnessSequence);
+    packet.command = starting ? Command::StartStun : Command::StopStun;
+    packet.stunDuration = duration;
+    if (starting && instigatorId != INVALID_ENTITYID && instigatorId != 0)
+    {
+        const IEntity* player = ArkPlayer::GetInstancePtr() ? ArkPlayer::GetInstance().GetEntity() : nullptr;
+        if (player && player->GetId() == instigatorId)
+            packet.instigatorAccountToken = localAccount;
+        else
+        {
+            for (const auto& entry : m_remotePeers)
+            {
+                if (entry.second.proxyEntityId == instigatorId)
+                {
+                    packet.instigatorAccountToken = entry.first;
+                    break;
+                }
+            }
+        }
+    }
+    SendNpcConsciousness(packet);
+}
+
+void ModMain::HandleNpcConsciousness(const CoopProtocol::NpcConsciousnessPacket& packet)
+{
+    using Command = CoopProtocol::NpcConsciousnessCommand;
+    const bool stun = packet.command == Command::ReportStun ||
+        packet.command == Command::StartStun || packet.command == Command::StopStun;
+    const bool stunStart = packet.command == Command::ReportStun ||
+        packet.command == Command::StartStun;
+    const bool report = packet.command == Command::ReportKnockout || packet.command == Command::ReportStun;
+    if (m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive ||
+        packet.worldEpoch == 0 || packet.worldEpoch != m_localWorldEpoch ||
+        packet.levelId == 0 || packet.levelId != m_localLevelId ||
+        packet.stableEnemyId == 0 || packet.archetypeId == 0 ||
+        (!stun && !report && packet.command != Command::SetUnconscious && packet.command != Command::SetConscious) ||
+        (stun && !std::isfinite(packet.stunDuration)) ||
+        (stunStart && packet.stunDuration <= 0.0f))
+        return;
+
+    const auto source = m_remotePeers.find(m_activePacketSourceAccountToken);
+    if (source == m_remotePeers.end() || !source->second.sessionReady)
+        return;
+    IEntity* entity = ResolveNpcConsciousnessTarget(packet);
+    if (!entity)
+        return;
+    ArkNpc* resolvedNpc = EntityUtils::GetArkNpc(entity);
+    if (!resolvedNpc || resolvedNpc->IsDead())
+        return;
+
+    const EntityId entityId = entity->GetId();
+    const uint64_t owner = GetNpcConsciousnessAuthority(*entity);
+    if (owner == 0 || (report ? owner != GetLocalAccountToken() : owner != source->first))
+        return;
+    const uint64_t canonicalGuid = entity->GetGuid();
+    const uint64_t canonicalCharacterId = resolvedNpc->m_characterId;
+    const uint64_t canonicalStableId = GetNpcConsciousnessIdentity(*entity, *resolvedNpc, packet.archetypeId);
+    if (stun)
+    {
+        auto event = packet;
+        if (report)
+        {
+            event.instigatorAccountToken =
+                (packet.instigatorAccountToken == source->first) ? source->first : 0;
+        }
+        if (!ApplyNativeNpcStun(*entity, event))
+            return;
+        LogCoop("applied native NPC stun stable=" + std::to_string(packet.stableEnemyId) +
+            " entity=" + std::to_string(entityId) + " command=" + std::to_string(static_cast<uint16_t>(packet.command)));
+        if (report)
+        {
+            event.sequence = CoopSerialSequence::Advance(m_npcConsciousnessSequence);
+            if (canonicalStableId != 0)
+                event.stableEnemyId = canonicalStableId;
+            if (canonicalGuid != 0)
+                event.entityGuid = canonicalGuid;
+            if (canonicalCharacterId != 0)
+                event.characterId = canonicalCharacterId;
+            event.command = Command::StartStun;
+            SendNpcConsciousness(event);
+        }
+        return;
+    }
+    if (!ApplyNativeNpcConsciousness(*entity, packet.command != Command::SetConscious, !report))
+        return;
+
+    LogCoop("applied native NPC consciousness stable=" + std::to_string(packet.stableEnemyId) +
+        " entity=" + std::to_string(entityId) + " unconscious=" +
+        std::to_string(packet.command != Command::SetConscious));
+    if (report)
+    {
+        auto commit = packet;
+        commit.sequence = CoopSerialSequence::Advance(m_npcConsciousnessSequence);
+        if (canonicalStableId != 0)
+            commit.stableEnemyId = canonicalStableId;
+        if (canonicalGuid != 0)
+            commit.entityGuid = canonicalGuid;
+        if (canonicalCharacterId != 0)
+            commit.characterId = canonicalCharacterId;
+        commit.command = Command::SetUnconscious;
+        SendNpcConsciousness(commit);
+    }
+}
+
 bool ModMain::SendEnemyInteractionTo(
     const CoopProtocol::EnemyInteractionPacket& packet, uint64_t targetAccountToken)
 {
@@ -9664,6 +10049,8 @@ bool ModMain::ShouldBlockRemoteEnemyRagdoll(void* npcPtr, const char* stage)
 
     if (IsRemoteProxyEntity(entityId))
         return ShouldSuppressProxyNpcNativeState(entityId, stage ? stage : "Ragdoll");
+    if (m_remoteNpcConsciousnessEntity == entityId)
+        return false;
 
     IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
     if (!entity || !IsEnemyRuntimeControlCandidate(*entity))

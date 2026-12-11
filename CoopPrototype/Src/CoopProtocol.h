@@ -8,7 +8,7 @@
 namespace CoopProtocol
 {
 constexpr uint32_t kPacketMagic = 0x504F4F43; // "COOP" on little endian
-constexpr uint16_t kProtocolVersion = 270;
+constexpr uint16_t kProtocolVersion = 272;
 constexpr uint32_t kModBuild = 20260725;
 constexpr size_t kUsernameSize = 32;
 constexpr size_t kPasswordSize = 32;
@@ -262,12 +262,15 @@ constexpr uint16_t kStoryEventCutsceneIntent = 34;
 constexpr uint16_t kStoryEventGlobalInt = 35;
 constexpr uint16_t kStoryEventGlobalString = 36;
 constexpr uint16_t kStoryEventLiveExamEntered = 37;
+constexpr uint16_t kStoryEventCoralQuestScan = 38;
+constexpr uint16_t kStoryEventGatheringEchoesSample = 39;
 constexpr size_t kStoryTextValueCapacity = 32;
 constexpr uint16_t kStoryEventFlagUnlimited = 1u << 0;
 constexpr uint16_t kStoryEventFlagShowHud = 1u << 1;
 constexpr uint16_t kStoryEventFlagResponseWriteback = 1u << 2;
 constexpr uint16_t kStoryEventFlagResponseConversation = 1u << 3;
 constexpr uint16_t kStoryEventFlagResponseComplete = 1u << 4;
+constexpr uint16_t kStoryEventFlagCargoBayEarlyExit = 1u << 7;
 constexpr uint16_t kAreaObjectEventDoorOpen = 1;
 constexpr uint16_t kAreaObjectEventDoorLocked = 2;
 constexpr uint16_t kAreaObjectEventDoorPowered = 3;
@@ -433,6 +436,7 @@ enum class PacketType : uint16_t
     EnemyDeathPresentation = 0x24,
     TextChat = 0x25,
     EnemyInteraction = 0x26,
+    NpcConsciousness = 0x27,
 };
 
 enum class EnemyMannequinActionCommand : uint16_t
@@ -825,6 +829,34 @@ struct EnemyInteractionPacket
     uint32_t interactionRevision = 0;
     uint16_t command = static_cast<uint16_t>(EnemyInteractionCommand::HackCompleted);
     uint16_t reserved = 0;
+};
+
+enum class NpcConsciousnessCommand : uint16_t
+{
+    ReportKnockout = 1,
+    SetUnconscious = 2,
+    SetConscious = 3,
+    ReportStun = 4,
+    StartStun = 5,
+    StopStun = 6,
+};
+
+struct NpcConsciousnessPacket
+{
+    uint32_t magic = kPacketMagic;
+    uint16_t version = kProtocolVersion;
+    uint16_t type = static_cast<uint16_t>(PacketType::NpcConsciousness);
+    uint32_t sequence = 0;
+    uint32_t worldEpoch = 0;
+    uint64_t levelId = 0;
+    uint64_t stableEnemyId = 0;
+    uint64_t archetypeId = 0;
+    uint64_t entityGuid = 0;
+    uint64_t characterId = 0;
+    NpcConsciousnessCommand command = NpcConsciousnessCommand::SetUnconscious;
+    uint16_t reserved = 0;
+    float stunDuration = 0.0f;
+    uint64_t instigatorAccountToken = 0;
 };
 
 // Direct enemy snapshots carry an interaction revision in addition to the
@@ -1629,6 +1661,8 @@ static_assert(sizeof(TestMimicSpawnPacket) <= kMaxPacketSize);
 static_assert(sizeof(TestMimicStatePacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyStateWirePacket) == 150);
 static_assert(sizeof(EnemyInteractionPacket) <= kReliablePayloadSize);
+static_assert(sizeof(NpcConsciousnessPacket) == 72);
+static_assert(sizeof(NpcConsciousnessPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyStateWirePacket) < sizeof(TestMimicStatePacket));
 static_assert(sizeof(EnemyDamageRequestPacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyDeathPresentationPacket) <= kReliablePayloadSize);
