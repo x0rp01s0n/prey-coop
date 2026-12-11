@@ -444,6 +444,9 @@ public:
     void OnNativeNpcPersistentStatusChanged(ArkNpc* npc, uint32_t statusFlag, bool enabled, const char* stage);
     void OnNativeNpcHackCompleted(ArkNpc* npc, bool wasHacked);
     bool DeferNativeNpcHack(ArkNpc* npc);
+    void OnNativeNpcConsciousnessChanged(EntityId entityId, ArkNpc* npc, bool wasUnconscious);
+    bool DeferNativeNpcStun(EntityId entityId, ArkNpc* npc, EntityId instigatorId, float duration);
+    void OnNativeNpcStunChanged(EntityId entityId, ArkNpc* npc, EntityId instigatorId, float duration, bool starting);
     void RecordPsiFxSniper(std::string event);
     bool MarkLocalGooResultSource(EntityId projectileEntityId, const char* reason);
     bool TryCorrectRemoteGooFinalTransform(CArkProjectileGoo* goo, EntityId projectileEntityId, const char* reason, bool logTrace = true);
@@ -2023,6 +2026,14 @@ private:
     void HandleTimeDilation(const CoopProtocol::TimeDilationPacket& packet);
     void HandleEnemyDamageRequest(const CoopProtocol::EnemyDamageRequestPacket& packet);
     void HandleEnemyInteraction(const CoopProtocol::EnemyInteractionPacket& packet);
+    void HandleNpcConsciousness(const CoopProtocol::NpcConsciousnessPacket& packet);
+    uint64_t GetNpcConsciousnessIdentity(IEntity& entity, const ArkNpc& npc, uint64_t archetypeId) const;
+    IEntity* ResolveNpcConsciousnessTarget(const CoopProtocol::NpcConsciousnessPacket& packet);
+    uint64_t GetNpcConsciousnessAuthority(IEntity& entity) const;
+    bool ApplyNativeNpcConsciousness(IEntity& entity, bool unconscious, bool suppressStoryEvents = true);
+    bool ApplyNativeNpcStun(IEntity& entity, const CoopProtocol::NpcConsciousnessPacket& packet);
+    IEntity* BuildNpcConsciousnessPacket(EntityId entityId, ArkNpc* npc, CoopProtocol::NpcConsciousnessPacket& packet);
+    bool SendNpcConsciousness(const CoopProtocol::NpcConsciousnessPacket& packet);
     bool SendEnemyInteractionTo(const CoopProtocol::EnemyInteractionPacket& packet, uint64_t targetAccountToken);
     void TickPendingEnemyInteractions();
     bool ApplyNativeEnemyHack(EnemyAuthorityState& state, bool applyIfMissing = true);
@@ -3551,6 +3562,7 @@ private:
     bool m_applyingRemoteEnemyProjectileEvent = false;
     bool m_applyingRemoteEnemyAbilityFxEvent = false;
     bool m_applyingRemoteEnemyDeathCommit = false;
+    EntityId m_remoteNpcConsciousnessEntity = INVALID_ENTITYID;
     uint32_t m_remoteCystoidNestTriggerDepth = 0;
     std::vector<NetworkOriginatedCystoidNestZone> m_networkOriginatedCystoidNestZones;
     std::vector<NetworkOriginatedCystoidEntity> m_networkOriginatedCystoidEntities;
@@ -3559,6 +3571,7 @@ private:
     bool m_applyingRemoteEnemyGlooState = false;
     bool m_applyingRemoteEnemyPersistentStatus = false;
     uint32_t m_enemyInteractionSequence = 0;
+    uint32_t m_npcConsciousnessSequence = 0;
     uint32_t m_remoteProxyTransformWriteDepth = 0;
     uint32_t m_remoteEnemyTransformWriteDepth = 0;
     std::unordered_set<EntityId> m_remoteGooResultEntityIds;
