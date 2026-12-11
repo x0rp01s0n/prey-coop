@@ -1050,6 +1050,8 @@ struct DialogueLeasePacket
     uint16_t queryFactCount = 0;
 
     char conceptText[kDialogueConceptBytes] = {};
+    uint16_t reserved16 = 0;
+    uint32_t reserved32 = 0;
 };
 
 struct TimeDilationPacket
@@ -1642,6 +1644,8 @@ static_assert(sizeof(SharedStoragePacket) <= kReliablePayloadSize);
 static_assert(sizeof(HazardEventPacket) <= kReliablePayloadSize);
 static_assert(std::is_standard_layout_v<DialogueLeasePacket>);
 static_assert(std::is_trivially_copyable_v<DialogueLeasePacket>);
+static_assert(sizeof(DialogueLeasePacket) == 232);
+static_assert(offsetof(DialogueLeasePacket, conceptText) == 130);
 static_assert(sizeof(DialogueLeasePacket) <= kReliablePayloadSize);
 static_assert(sizeof(TimeDilationPacket) <= kReliablePayloadSize);
 static_assert(sizeof(PeerPresencePacket) <= kReliablePayloadSize);

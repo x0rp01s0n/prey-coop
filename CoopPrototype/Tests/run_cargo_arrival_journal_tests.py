@@ -117,13 +117,15 @@ int main()
     assert(!holdDescription());
     assert(!holdTask(EArkObjectiveTaskState::INACTIVE));
     assert(!holdTask(EArkObjectiveTaskState::ACTIVE));
-    assert(!holdTask(EArkObjectiveTaskState::FAILED));
+    assert(holdTask(EArkObjectiveTaskState::FAILED));
     assert(!holdTask(EArkObjectiveTaskState::COMPLETED, kCargoBayFindSarahTask + 1));
+    assert(!holdTask(EArkObjectiveTaskState::FAILED, kCargoBayFindSarahTask + 1));
 
     for (auto mode : {CoopNetworkMode::Host, CoopNetworkMode::Client})
     {
         mod.m_networkMode = mode;
-        assert(holdTask());
+        assert(holdTask(EArkObjectiveTaskState::COMPLETED));
+        assert(holdTask(EArkObjectiveTaskState::FAILED));
         for (auto later : {kCargoBayShippingDoorOpenDescription, kCargoBayShippingSarahKilledDescription,
                            kCargoBayShippingFinalTurretsDescription, kCargoBayEarlyExitDescription})
         {
@@ -134,6 +136,8 @@ int main()
     }
     assert(!mod.PreserveCompletedCargoArrivalTask(&other, kCargoBayFindSarahTask,
         static_cast<int>(EArkObjectiveTaskState::COMPLETED)));
+    assert(!mod.PreserveCompletedCargoArrivalTask(&other, kCargoBayFindSarahTask,
+        static_cast<int>(EArkObjectiveTaskState::FAILED)));
     assert(!mod.PreserveCargoBayShippingDescription(&other, kCargoBayShippingInitialDescription));
     mod.local.hasShipping = false;
     assert(!holdDescription());
@@ -141,11 +145,15 @@ int main()
     mod.m_localLevelName = "campaign/engineering/lifesupport";
     assert(!holdTask() && !holdDescription());
     mod.m_localLevelName = kCargoBayLevel;
+    // Disconnecting a peer before the Host arrives must not re-enable journal rollback.
     mod.m_hasRemoteEndpoint = false;
-    assert(!holdTask() && !holdDescription());
+    assert(holdTask(EArkObjectiveTaskState::COMPLETED));
+    assert(holdTask(EArkObjectiveTaskState::FAILED));
+    assert(holdDescription());
+    assert(holdDescription(kCargoBayShippingDoorOpenDescription));
     mod.m_hasRemoteEndpoint = true;
     mod.m_networkMode = CoopNetworkMode::Off;
-    assert(!holdTask() && !holdDescription());
+    assert(!holdTask() && !holdTask(EArkObjectiveTaskState::FAILED) && !holdDescription());
 
     // Both entry points must actually skip the native setter, not merely consult the predicate.
     gMod = &mod;
@@ -227,10 +235,34 @@ int main()
         assert(mod.local.taskState == EArkObjectiveTaskState::FAILED);
     }
 
+    // Local native FlowGraph calls approaching Sarah's door also must not rewind progressed
+    // descriptions back to DoorOpen, and failed Find Sarah must not reactivate locally or remotely.
     mod.m_networkMode = CoopNetworkMode::Host;
     mod.m_applyingRemoteStoryEvent = false;
-    mod.local.shipping.m_currentDescriptionId = kCargoBayEarlyExitDescription;
-    assert(!holdDescription(kCargoBayShippingDoorOpenDescription));
+    mod.m_hasRemoteEndpoint = false;
+    for (auto later : {kCargoBayShippingSarahKilledDescription, kCargoBayShippingFinalTurretsDescription,
+                       kCargoBayEarlyExitDescription})
+    {
+        mod.local = {};
+        mod.local.shipping.m_currentDescriptionId = later;
+        assert(holdDescription(kCargoBayShippingDoorOpenDescription));
+        ArkObjectiveComponent_SetObjectiveDescription_Hook(&mod.local, kCargoBayShippingDoorOpenDescription);
+        assert(mod.local.descriptions == 0 && mod.local.shipping.m_currentDescriptionId == later);
+    }
+    mod.local = {};
+    mod.local.shipping.m_currentDescriptionId = kCargoBayShippingInitialDescription;
+    ArkObjectiveComponent_SetObjectiveDescription_Hook(&mod.local, kCargoBayShippingDoorOpenDescription);
+    assert(mod.local.descriptions == 1 && mod.local.shipping.m_currentDescriptionId == kCargoBayShippingDoorOpenDescription);
+
+    mod.local = {};
+    mod.local.taskState = EArkObjectiveTaskState::FAILED;
+    ArkObjectiveComponent_ActivateTask_Hook(&mod.local, kCargoBayFindSarahTask);
+    assert(mod.local.activations == 0 && mod.local.taskState == EArkObjectiveTaskState::FAILED);
+    packet.eventKind = kStoryEventTaskActivated;
+    packet.targetId = kCargoBayFindSarahTask;
+    assert(mod.ApplyTestMutation(packet, detail));
+    assert(mod.local.activations == 0 && mod.local.taskState == EArkObjectiveTaskState::FAILED);
+    mod.m_hasRemoteEndpoint = true;
 
     mod.m_networkMode = CoopNetworkMode::Off;
     mod.local = {};
