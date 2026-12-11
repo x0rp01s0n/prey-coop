@@ -17400,6 +17400,14 @@ static void ArkNpcBodyState_StoreAction_Hook(void* stateSlot, void* transitionPa
             callChain.c_str());
 }
 
+static EntityId TryFastReadTransformHookEntityId(CEntity* entity)
+{
+    EntityId entityId = INVALID_ENTITYID;
+    if (!entity || !TryReadRuntimeValue(&entity->m_nID, entityId))
+        return INVALID_ENTITYID;
+    return entityId;
+}
+
 static CoopHookStats::Slot* s_hookStatSetPosRotScale = CoopHookStats::Register("CEntity::SetPosRotScale");
 static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
     CEntity* entity,
@@ -17412,7 +17420,9 @@ static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetPosRotScale");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPosRotScale"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPosRotScale", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17435,20 +17445,23 @@ static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
         s_hookCEntitySetPosRotScale.InvokeOrig(entity, safePosition, safeRotation, scale, whyFlags);
     };
 
-    Vec3 rewrittenPosition = position;
-    Quat rewrittenRotation = rotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetPosRotScale",
-            true,
-            true,
-            rewrittenPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenPosition, rewrittenRotation);
-        return;
+        Vec3 rewrittenPosition = position;
+        Quat rewrittenRotation = rotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetPosRotScale",
+                true,
+                true,
+                rewrittenPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenPosition, rewrittenRotation);
+            return;
+        }
     }
 
     invokeOrig(position, rotation);
@@ -17464,7 +17477,9 @@ static void CEntity_SetWorldTM_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetWorldTM");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetWorldTM"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetWorldTM", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17487,31 +17502,34 @@ static void CEntity_SetWorldTM_RemoteEnemyTransform_Hook(
         s_hookCEntitySetWorldTM.InvokeOrig(entity, safeTm, whyFlags);
     };
 
-    Matrix34 rewrittenTm = tm;
-    const Vec3 originalPosition = tm.GetTranslation();
-    Quat originalRotation(tm);
-    originalRotation.Normalize();
-    Vec3 rewrittenPosition = originalPosition;
-    Quat rewrittenRotation = originalRotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetWorldTM",
-            true,
-            true,
-            rewrittenPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        const bool positionChanged = (rewrittenPosition - originalPosition).GetLengthSquared() > 0.000001f;
-        const bool rotationChanged = std::fabs(originalRotation | rewrittenRotation) < 0.999999f;
-        if (rotationChanged)
-            rewrittenTm = Matrix34::Create(tm.GetScale(), rewrittenRotation, positionChanged ? rewrittenPosition : originalPosition);
-        else if (positionChanged)
-            rewrittenTm.SetTranslation(rewrittenPosition);
+        Matrix34 rewrittenTm = tm;
+        const Vec3 originalPosition = tm.GetTranslation();
+        Quat originalRotation(tm);
+        originalRotation.Normalize();
+        Vec3 rewrittenPosition = originalPosition;
+        Quat rewrittenRotation = originalRotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetWorldTM",
+                true,
+                true,
+                rewrittenPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            const bool positionChanged = (rewrittenPosition - originalPosition).GetLengthSquared() > 0.000001f;
+            const bool rotationChanged = std::fabs(originalRotation | rewrittenRotation) < 0.999999f;
+            if (rotationChanged)
+                rewrittenTm = Matrix34::Create(tm.GetScale(), rewrittenRotation, positionChanged ? rewrittenPosition : originalPosition);
+            else if (positionChanged)
+                rewrittenTm.SetTranslation(rewrittenPosition);
 
-        invokeOrig(rewrittenTm);
-        return;
+            invokeOrig(rewrittenTm);
+            return;
+        }
     }
 
     invokeOrig(tm);
@@ -17529,7 +17547,9 @@ static void CEntity_SetPos_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetPos");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPos"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPos", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17552,20 +17572,23 @@ static void CEntity_SetPos_RemoteEnemyTransform_Hook(
         s_hookCEntitySetPos.InvokeOrig(entity, safePosition, whyFlags, recalcPhysicsBounds, force);
     };
 
-    Vec3 rewrittenPosition = position;
-    Quat unusedRotation(IDENTITY);
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetPos",
-            true,
-            false,
-            rewrittenPosition,
-            unusedRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenPosition);
-        return;
+        Vec3 rewrittenPosition = position;
+        Quat unusedRotation(IDENTITY);
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetPos",
+                true,
+                false,
+                rewrittenPosition,
+                unusedRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenPosition);
+            return;
+        }
     }
 
     invokeOrig(position);
@@ -17581,7 +17604,9 @@ static void CEntity_SetRotation_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetRotation");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetRotation"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetRotation", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17604,20 +17629,23 @@ static void CEntity_SetRotation_RemoteEnemyTransform_Hook(
         s_hookCEntitySetRotation.InvokeOrig(entity, safeRotation, whyFlags);
     };
 
-    Vec3 unusedPosition(ZERO);
-    Quat rewrittenRotation = rotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetRotation",
-            false,
-            true,
-            unusedPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenRotation);
-        return;
+        Vec3 unusedPosition(ZERO);
+        Quat rewrittenRotation = rotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetRotation",
+                false,
+                true,
+                unusedPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenRotation);
+            return;
+        }
     }
 
     invokeOrig(rotation);
@@ -36879,25 +36907,33 @@ bool ModMain::ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stag
     return true;
 }
 
-bool ModMain::ShouldBlockRemoteProxyTransformWrite(IEntity* entity, const char* stage)
+bool ModMain::ShouldBlockRemoteProxyTransformWrite(
+    IEntity* entity,
+    const char* stage,
+    EntityId preReadEntityId)
 {
     if (m_remoteProxyTransformWriteDepth != 0 ||
         m_networkMode == CoopNetworkMode::Off ||
-        !entity)
+        !entity ||
+        (m_proxyEntityId == INVALID_ENTITYID &&
+            m_remotePeers.empty() &&
+            m_transitionRuntimeProxyEntityIds.empty()))
     {
         return false;
     }
 
-    EntityId entityId = INVALID_ENTITYID;
-    if (!TryGuardedCall(
+    EntityId entityId = preReadEntityId;
+    if (entityId == INVALID_ENTITYID &&
+        !TryGuardedCall(
             "remote proxy transform gate GetId",
             [entity]() { return entity->GetId(); },
             entityId,
-            nullptr) ||
-        !IsRemoteProxyEntity(entityId))
+            nullptr))
     {
         return false;
     }
+    if (!IsRemoteProxyEntity(entityId))
+        return false;
 
     // A remote player is a packet-driven visual avatar, never a local ArkHuman.
     // Dropping the native write entirely also prevents the character controller

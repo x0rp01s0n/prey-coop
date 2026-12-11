@@ -4105,33 +4105,36 @@ bool ModMain::TryGetRemoteDrivenEnemyTransformOverride(
     bool overridePosition,
     bool overrideRotation,
     Vec3& ioPosition,
-    Quat& ioRotation)
+    Quat& ioRotation,
+    EntityId preReadEntityId)
 {
+    static const bool kDisableRemoteEnemyTransformRewrite =
+        EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_TRANSFORM_REWRITE");
+
     if (!entity ||
         !gEnv ||
         !gEnv->pEntitySystem ||
-        m_networkMode == CoopNetworkMode::Off)
-    {
-        return false;
-    }
-
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4))
-        return false;
-
-    EntityId entityId = INVALID_ENTITYID;
-    std::string reason;
-    if (!TryGuardedCall("remote enemy transform gate GetId", [entity]() { return entity->GetId(); }, entityId, &reason) ||
-        entityId == INVALID_ENTITYID)
-    {
-        return false;
-    }
-
-    if (EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_TRANSFORM_REWRITE") ||
+        m_networkMode == CoopNetworkMode::Off ||
+        kDisableRemoteEnemyTransformRewrite ||
         m_remoteEnemyTransformWriteDepth != 0 ||
         !m_enemyLocomotionSyncEnabled ||
+        m_enemyNetIdsByEntity.empty() ||
         !IsEnemyReplicationGameplayReady())
     {
         return false;
+    }
+
+    EntityId entityId = preReadEntityId;
+    std::string reason;
+    if (entityId == INVALID_ENTITYID)
+    {
+        if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4))
+            return false;
+        if (!TryGuardedCall("remote enemy transform gate GetId", [entity]() { return entity->GetId(); }, entityId, &reason) ||
+            entityId == INVALID_ENTITYID)
+        {
+            return false;
+        }
     }
 
     const auto netIt = m_enemyNetIdsByEntity.find(entityId);
@@ -4141,6 +4144,19 @@ bool ModMain::TryGetRemoteDrivenEnemyTransformOverride(
     EnemyAuthorityState* state = FindEnemyAuthorityByNetId(netIt->second);
     if (!state || !state->hasLastPosition || state->entityId != entityId)
         return false;
+
+    if (m_networkMode == CoopNetworkMode::Host &&
+        !state->remoteLocomotionAuthority &&
+        !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+
+    if (preReadEntityId != INVALID_ENTITYID &&
+        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4))
+    {
+        return false;
+    }
 
     const IEntityArchetype* currentArchetype = nullptr;
     uint64_t currentArchetypeId = 0;

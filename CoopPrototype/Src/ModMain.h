@@ -214,7 +214,11 @@ public:
     void StartClient();
     void StopNetwork();
     bool ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stage);
-    bool ShouldBlockRemoteProxyTransformWrite(IEntity* entity, const char* stage);
+    bool HasActiveNetworkForTransformHook() const { return m_networkMode != CoopNetworkMode::Off; }
+    bool ShouldBlockRemoteProxyTransformWrite(
+        IEntity* entity,
+        const char* stage,
+        EntityId preReadEntityId = INVALID_ENTITYID);
     bool ShouldSuppressProxyNpcNativeState(EntityId entityId, const char* stage);
     bool ShouldSuppressArkNpcHit(EntityId entityId, const HitInfo& hitInfo) const;
     void SanitizeArkNpcHitForOriginal(EntityId entityId, HitInfo& hitInfo) const;
@@ -428,7 +432,8 @@ public:
         bool overridePosition,
         bool overrideRotation,
         Vec3& ioPosition,
-        Quat& ioRotation);
+        Quat& ioRotation,
+        EntityId preReadEntityId = INVALID_ENTITYID);
     void RecordAuthorityEnemyMovementDesire(void* movementManagerPtr, const char* stage);
     void RecordAuthorityEnemyMovementRequest(void* movementManagerPtr, const MovementRequest& request, const char* stage);
     void RecordAuthorityEnemyMovementResult(
