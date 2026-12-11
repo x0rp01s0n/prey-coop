@@ -25090,6 +25090,7 @@ ArkSpeakerBase_TriggerRule_CoopHook(
     if (conversation &&
         gMod &&
         !replayingRemoteAtEntry &&
+        resultRuntimeId != 0 &&
         (previousRemoteRuntimeId == 0 || resultRuntimeId != previousRemoteRuntimeId) &&
         !gMod->IsReplayingRemoteDialogue() &&
         !gMod->IsRemoteDialogueRuntimeId(
@@ -25290,11 +25291,6 @@ static bool ArkSpeakerBase_PlayResponse_Hook(
     // ruleId is the persistent/story identity used by conversation status.
     const uint64_t storyConversationId = ruleId;
 
-    if (gMod && storyConversationId != 0)
-    {
-        gMod->m_lastActiveStoryConversationId = storyConversationId;
-    }
-
     if (runtimeConversationId != 0 && storyConversationId != 0)
     {
         gMod->BindDialogueRuntimeId(
@@ -25302,8 +25298,18 @@ static bool ArkSpeakerBase_PlayResponse_Hook(
             storyConversationId);
     }
 
+    const uint64_t leaseStoryId =
+        runtimeConversationId != 0
+            ? gMod->ResolveDialogueStoryId(runtimeConversationId)
+            : storyConversationId;
+
+    if (gMod && leaseStoryId != 0)
+    {
+        gMod->m_lastActiveStoryConversationId = leaseStoryId;
+    }
+
     gMod->ObserveLocalDialogueActivity(
-        storyConversationId,
+        leaseStoryId,
         responseId,
         "ArkSpeakerBase::PlayResponse");
 
