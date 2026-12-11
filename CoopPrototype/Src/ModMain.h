@@ -3496,6 +3496,7 @@ private:
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
+    uint32_t m_pendingCoralQuestScansEpoch = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
     std::string m_lastDialogueLeaseEvent = "-";

@@ -2042,8 +2042,33 @@ void ModMain::EnterLocalDowned(uint32_t reason, bool sendStatus, bool clampHealt
 
     if (!wasAlreadyDowned)
     {
-        if (auto* scope = ArkPlayer::GetInstance().m_playerComponent.m_pScopeComponent.get())
-            scope->Close();
+        ArkPlayerScopeComponent* scope = nullptr;
+        std::string scopeReason;
+        if (TryGuardedCall(
+                "downed get scope component",
+                []() -> ArkPlayerScopeComponent*
+                {
+                    ArkPlayer* player = ArkPlayer::GetInstancePtr();
+                    return player ? player->m_playerComponent.m_pScopeComponent.get() : nullptr;
+                },
+                scope,
+                &scopeReason) &&
+            scope)
+        {
+            bool scopeOn = false;
+            if (TryGuardedCall(
+                    "downed scope IsScopeOn",
+                    [scope]() { return scope->IsScopeOn(); },
+                    scopeOn,
+                    &scopeReason) &&
+                scopeOn)
+            {
+                TryGuardedVoidCall(
+                    "downed scope Close",
+                    [scope]() { scope->Close(); },
+                    &scopeReason);
+            }
+        }
         StopLocalFocusModeForDowned("enter");
     }
 

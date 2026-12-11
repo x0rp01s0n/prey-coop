@@ -27,6 +27,10 @@ def main():
     coral = section("void ModMain::SerializeCoralQuestScans(", "void ModMain::ApplyPendingCoralQuestScans(")
     coral += section("void ModMain::ApplyPendingCoralQuestScans(", "\n}\n") + "\n}\n"
     coral_receive = section("bool ModMain::ApplyStoryEventMutation(", "    ArkPlayer* player =")
+    coral_topic_filter = section("bool CoralScanNodeMatchesTopic(", "bool ActivateCoralQuestOutput(")
+    load_guard_coral_clear = section(
+        "    if (!arkLevelTransitionComplete)\n    {\n        m_pendingCoralQuestScans = 0;",
+        "    if (!loadFailed && !arkLevelTransitionComplete)")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
@@ -36,6 +40,7 @@ def main():
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cctype>
 #include <cstring>
 #include <set>
 #include <string>
@@ -46,9 +51,87 @@ def main():
 
 using CoopProtocol::PacketType;
 using CoopProtocol::StoryEventPacket;
+using string = std::string;
+using TFlowNodeId = uint16_t;
+using TFlowPortId = uint8_t;
 enum class CoopNetworkMode { Off, Host, Client };
 enum class EArkObjectiveTaskState { INACTIVE, ACTIVE, COMPLETED };
+constexpr uint64_t kCoralResearchTopic = 3149325216948275658ull;
 constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
+constexpr TFlowPortId kCoralScanCompletedPort = 3;
+template <typename Func, typename Out>
+bool TryGuardedCall(const char*, Func&& func, Out& out, std::string*)
+{
+    out = func();
+    return true;
+}
+std::string ToLowerAscii(std::string value)
+{
+    for (char& ch : value)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value;
+}
+bool TryParseUint64(std::string_view text, uint64_t& outValue)
+{
+    if (text.empty())
+        return false;
+    uint64_t value = 0;
+    for (const char ch : text)
+    {
+        if (ch < '0' || ch > '9')
+            return false;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (value > (UINT64_MAX - digit) / 10ull)
+            return false;
+        value = value * 10ull + digit;
+    }
+    outValue = value;
+    return true;
+}
+struct TFlowInputData
+{
+    std::string value;
+    bool convertible = true;
+    bool GetValueWithConversion(string& out) const
+    {
+        if (!convertible)
+            return false;
+        out = value;
+        return true;
+    }
+};
+struct SInputPortConfig
+{
+    const char* name = nullptr;
+};
+struct SFlowNodeConfig
+{
+    const SInputPortConfig* pInputPorts = nullptr;
+};
+struct SFlowAddress
+{
+    TFlowNodeId node = 0;
+    TFlowPortId port = 0;
+    bool isOutput = false;
+};
+struct IFlowGraph
+{
+    enum EFlowGraphType { eFGT_Default = 0, eFGT_GlobalAction = 1 };
+    EFlowGraphType type = eFGT_GlobalAction;
+    const char* nodeTypeName = "ArkPlayer:AlienScanEvent";
+    std::vector<SInputPortConfig> inputPorts;
+    std::vector<TFlowInputData> inputValues;
+    EFlowGraphType GetType() const { return type; }
+    const char* GetNodeTypeName(TFlowNodeId) const { return nodeTypeName; }
+    void GetNodeConfiguration(TFlowNodeId, SFlowNodeConfig& cfg) const
+    {
+        cfg.pInputPorts = inputPorts.empty() ? nullptr : inputPorts.data();
+    }
+    const TFlowInputData* GetInputValue(TFlowNodeId, TFlowPortId port) const
+    {
+        return port < inputValues.size() ? &inputValues[port] : nullptr;
+    }
+};
 constexpr int eST_SaveGame = 1;
 enum class SerializationMode { Read, Write };
 struct TSerialize
@@ -131,6 +214,7 @@ struct ModMain
     ArkObjectiveComponent objective;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
+    uint32_t m_pendingCoralQuestScansEpoch = 0;
     std::set<uint64_t> m_appliedStoryEventIds;
     struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea; };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
@@ -189,8 +273,9 @@ struct ModMain
     bool RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket&) const;
     void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
     void FlushPendingStoryEvents();
+    void EndCoopLoadGuardCoralCleanup(bool loadFailed);
 };
-""" + cargo_ids + access + send + coral + broadcast + coral_receive + r"""
+""" + cargo_ids + access + coral_topic_filter + send + coral + broadcast + coral_receive + r"""
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
         nativeTurretsReady = packet.count != 0;
     if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
@@ -242,6 +327,12 @@ void ModMain::RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&
     const bool areaScoped = false;
     const bool remoteEnemyAuthorityCandidate = false;
 """ + relay + r"""
+}
+
+void ModMain::EndCoopLoadGuardCoralCleanup(bool loadFailed)
+{
+    const bool arkLevelTransitionComplete = !loadFailed && m_arkLevelTransitionLoadActive;
+""" + load_guard_coral_clear + r"""
 }
 
 """ + flush + coalescing + r"""
@@ -402,6 +493,107 @@ int main()
     assert(scanner.m_coralQuestScans == 1 && nativeCoralPulses == 2);
     assert(!scanner.RecordCoralQuestScan(a, false));
     assert(scanner.RecordCoralQuestScan(b, false));
+
+    // Pending Coral scans carry their worldEpoch and are discarded on epoch mismatch or failed load.
+    {
+        ModMain epochObserver;
+        epochObserver.m_localLevelName = "campaign/station/lobby";
+        epochObserver.m_localWorldEpoch = 6;
+        StoryEventPacket scanA = scanner.sent.front();
+        scanA.worldEpoch = 6;
+        scanA.eventId = 101;
+        std::string detail;
+        assert(epochObserver.ApplyStoryEventMutation(scanA, detail));
+        assert(epochObserver.m_pendingCoralQuestScans == 1);
+        assert(epochObserver.m_pendingCoralQuestScansEpoch == 6);
+
+        // Zero or mismatched worldEpoch is rejected directly by ApplyStoryEventMutation.
+        StoryEventPacket staleScan = scanA;
+        staleScan.worldEpoch = 0;
+        assert(!epochObserver.ApplyStoryEventMutation(staleScan, detail));
+        assert(detail == "stale_coral_quest_scan_world_epoch");
+        staleScan.worldEpoch = 5;
+        assert(!epochObserver.ApplyStoryEventMutation(staleScan, detail));
+        assert(detail == "stale_coral_quest_scan_world_epoch");
+        assert(epochObserver.m_pendingCoralQuestScans == 1 && epochObserver.m_pendingCoralQuestScansEpoch == 6);
+
+        // Advancing m_localWorldEpoch discards stale pending scans without pulsing.
+        const int pulsesBefore = nativeCoralPulses;
+        epochObserver.m_localWorldEpoch = 7;
+        epochObserver.m_localLevelName = "campaign/station/exterior";
+        epochObserver.ApplyPendingCoralQuestScans();
+        assert(epochObserver.m_pendingCoralQuestScans == 0);
+        assert(epochObserver.m_pendingCoralQuestScansEpoch == 0);
+        assert(nativeCoralPulses == pulsesBefore);
+
+        // Recording a scan for a newer epoch clears any leftover bits from an older epoch.
+        epochObserver.m_localLevelName = "campaign/station/lobby";
+        epochObserver.m_pendingCoralQuestScans = 1;
+        epochObserver.m_pendingCoralQuestScansEpoch = 6;
+        StoryEventPacket scanB = scanA;
+        scanB.targetId = b;
+        scanB.worldEpoch = 7;
+        assert(epochObserver.ApplyStoryEventMutation(scanB, detail));
+        assert(epochObserver.m_pendingCoralQuestScans == 2);
+        assert(epochObserver.m_pendingCoralQuestScansEpoch == 7);
+
+        // Successful level transition preserves pending scans; failed load clears them.
+        epochObserver.m_arkLevelTransitionLoadActive = true;
+        epochObserver.ResetCoralQuestScans(&epochObserver.objective);
+        assert(epochObserver.m_pendingCoralQuestScans == 2 && epochObserver.m_pendingCoralQuestScansEpoch == 7);
+        epochObserver.EndCoopLoadGuardCoralCleanup(/*loadFailed=*/false);
+        assert(epochObserver.m_pendingCoralQuestScans == 2 && epochObserver.m_pendingCoralQuestScansEpoch == 7);
+        epochObserver.EndCoopLoadGuardCoralCleanup(/*loadFailed=*/true);
+        assert(epochObserver.m_pendingCoralQuestScans == 0 && epochObserver.m_pendingCoralQuestScansEpoch == 0);
+
+        // Non-transition objective reset also clears pending scans.
+        assert(epochObserver.ApplyStoryEventMutation(scanB, detail));
+        assert(epochObserver.m_pendingCoralQuestScans == 2 && epochObserver.m_pendingCoralQuestScansEpoch == 7);
+        epochObserver.m_arkLevelTransitionLoadActive = false;
+        epochObserver.ResetCoralQuestScans(&epochObserver.objective);
+        assert(epochObserver.m_pendingCoralQuestScans == 0 && epochObserver.m_pendingCoralQuestScansEpoch == 0);
+    }
+
+    // IsCoralQuestOutput verifies the ArkPlayer:AlienScanEvent ResearchTopic input matches Coral.
+    {
+        IFlowGraph graph;
+        graph.inputPorts = {
+            {"Enable"},
+            {"researchTopic_ResearchTopic"},
+            {nullptr},
+        };
+        graph.inputValues = {
+            {"1", true},
+            {"3149325216948275658", true},
+        };
+        const SFlowAddress goodOut{73, kCoralScanCompletedPort, true};
+        assert(IsCoralQuestOutput(graph, goodOut));
+
+        // Unrelated AlienScanEvent research topic must not match.
+        graph.inputValues[1].value = "999999999999999999";
+        assert(!IsCoralQuestOutput(graph, goodOut));
+
+        // Non-numeric or unconvertible topic must not match.
+        graph.inputValues[1].value = "not-a-topic";
+        assert(!IsCoralQuestOutput(graph, goodOut));
+        graph.inputValues[1].value = "3149325216948275658";
+        graph.inputValues[1].convertible = false;
+        assert(!IsCoralQuestOutput(graph, goodOut));
+        graph.inputValues[1].convertible = true;
+
+        // Alternate "ResearchTopic" port name also matches.
+        graph.inputPorts[1].name = "ResearchTopic";
+        assert(IsCoralQuestOutput(graph, goodOut));
+
+        // Wrong port, input address, node type, or non-GlobalAction graph must not match.
+        assert(!IsCoralQuestOutput(graph, SFlowAddress{73, 2, true}));
+        assert(!IsCoralQuestOutput(graph, SFlowAddress{73, kCoralScanCompletedPort, false}));
+        graph.nodeTypeName = "Ark:RemoteEvent";
+        assert(!IsCoralQuestOutput(graph, goodOut));
+        graph.nodeTypeName = "ArkPlayer:AlienScanEvent";
+        graph.type = IFlowGraph::eFGT_Default;
+        assert(!IsCoralQuestOutput(graph, goodOut));
+    }
 
     // Both roles can author and receive journal progress during native Continue.
     // A parked player in another area must not get those native setters.
