@@ -474,6 +474,59 @@ int main()
     successor.areaAuthority = true;
     successor.TickScriptedCorpseRoots(29);
     assert(successor.sent.size() == 2 && "taking ownership of a settled corpse does not restart publication");
+
+    // Antipodal quaternions (-q) represent the same rotation and must not wake/re-send.
+    assert(!RotationChangedEnough(Quat(0.6f, 0.8f, 0.0f, 0.0f), Quat(-0.6f, -0.8f, 0.0f, 0.0f), 0.00004f));
+    assert(RotationChangedEnough(Quat(0.6f, 0.8f, 0.0f, 0.0f), Quat(0.8f, 0.6f, 0.0f, 0.0f), 0.00004f));
+
+    IEntity nullClassSpawner(0x123456789ac, "NullClassSpawner", nullptr);
+    EmitSpawn(areaOwner, nullClassSpawner, 9);
+    assert(areaOwner.m_scriptedCorpseKeys.find(9) == areaOwner.m_scriptedCorpseKeys.end());
+
+    ModMain quatHost(CoopNetworkMode::Host, 50), quatClient(CoopNetworkMode::Client, 51);
+    IEntity quatHostCorpse(0, "ArkHuman30", "ArkHuman");
+    IEntity quatClientCorpse(0, "ArkHuman31", "ArkHuman");
+    quatHostCorpse.id = 30;
+    quatClientCorpse.id = 31;
+    entities.entities.emplace(30, &quatHostCorpse);
+    entities.entities.emplace(31, &quatClientCorpse);
+    EmitSpawn(quatHost, spawner, 30);
+    EmitSpawn(quatClient, spawner, 31);
+    quatHost.m_remotePeers.emplace(quatClient.account, ModMain::RemotePeerSession{true, 1, 2, quatClient.m_localLevelName});
+
+    quatHostCorpse.physics.root = {Vec3(4, 5, 6), Quat(0.6f, 0.8f, 0.0f, 0.0f)};
+    quatHostCorpse.physics.awake = true;
+    quatHost.NoteScriptedCorpseImpulse(quatHostCorpse);
+    quatHost.TickScriptedCorpseRoots(30.0f);
+    assert(quatHost.sent.size() == 1);
+    quatHostCorpse.physics.root.q = Quat(-0.6f, -0.8f, 0.0f, 0.0f);
+    quatHost.TickScriptedCorpseRoots(30.1f);
+    assert(quatHost.sent.size() == 1 && "antipodal -q while awake must not trigger redundant re-sends");
+
+    quatHostCorpse.physics.awake = false;
+    quatHost.TickScriptedCorpseRoots(30.2f);
+    assert(quatHost.sent.size() == 2);
+    const auto settledQuatPacket = quatHost.sent.back();
+
+    // Zero-length and near-zero quaternions must be rejected before Normalize() and without consuming sequence.
+    auto zeroQuat = settledQuatPacket;
+    zeroQuat.qw = zeroQuat.qx = zeroQuat.qy = zeroQuat.qz = 0.0f;
+    quatClient.ReceiveScriptedCorpseRoot(zeroQuat);
+    assert(quatClient.m_livePropSequencesBySource.empty() && !quatClient.m_scriptedCorpseRoots.at(key).receiving);
+    auto tinyQuat = settledQuatPacket;
+    tinyQuat.qw = 1e-4f;
+    tinyQuat.qx = tinyQuat.qy = tinyQuat.qz = 0.0f;
+    quatClient.ReceiveScriptedCorpseRoot(tinyQuat);
+    assert(quatClient.m_livePropSequencesBySource.empty() && !quatClient.m_scriptedCorpseRoots.at(key).receiving);
+
+    // Observer already at exact antipodal -q of settled root must not wake/write/sleep thrash.
+    quatClientCorpse.physics.root = {Vec3(4, 5, 6), Quat(0.6f, 0.8f, 0.0f, 0.0f)};
+    quatClientCorpse.physics.awake = false;
+    quatClient.ReceiveScriptedCorpseRoot(settledQuatPacket);
+    quatClient.TickScriptedCorpseRoots(31.0f);
+    assert(quatClientCorpse.writes == 0 && quatClientCorpse.physics.sleeps == 0 &&
+        !quatClient.m_scriptedCorpseRoots.at(key).receiving &&
+        "antipodal -q on settled observer must not wake or rewrite the corpse");
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-scripted-corpse-root-") as directory:

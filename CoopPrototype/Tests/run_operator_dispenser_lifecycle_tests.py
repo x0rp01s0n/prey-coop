@@ -242,6 +242,26 @@ static void TestMovementExit()
     callback(Movement::failed);
     assert(dispenser.movementCalls == 3 && mod.IsNativeOperatorDispensing(operatorId));
 
+    // When a later operator dispenses in another slot, an earlier failed slot must not be re-trapped.
+    dispenser.m_spawnedOperators[0] = {otherId, true, false};
+    mod.m_nativeDispensingOperators[otherId] = {kDispenserEntityId, 0};
+    assert(!mod.IsNativeOperatorDispensing(otherId) && "slotIndex must match m_spawningIndex");
+    assert(mod.IsNativeOperatorDispensing(operatorId));
+    dispenser.m_spawnedOperators[0] = {otherId, true, true};
+
+    // When failed egress clears m_spawningIndex (or exits Processing), clean up m_nativeDispensingOperators.
+    s_hookArkOperatorDispenserMovementDesireCallback.next = [](ArkOperatorDispenser& target) {
+        target.m_spawningIndex = -1;
+        target.m_state = State::Error;
+    };
+    callback(Movement::failed);
+    assert(dispenser.movementCalls == 4 && !mod.m_nativeDispensingOperators.count(operatorId));
+    assert(!mod.IsNativeOperatorDispensing(operatorId));
+
+    dispenser.m_state = State::Processing;
+    dispenser.m_spawningIndex = 1;
+    dispenser.m_spawnedOperators[1] = {operatorId, true, false};
+    mod.m_nativeDispensingOperators[operatorId] = {kDispenserEntityId, 1};
     dispenser.m_state = State::Overridden;
     assert(!mod.IsNativeOperatorDispensing(operatorId));
     dispenser.m_state = State::Processing;
@@ -254,7 +274,7 @@ static void TestMovementExit()
         target.m_spawnedOperators[1] = {otherId, true, true};
     };
     callback(Movement::fulfilled);
-    assert(dispenser.movementCalls == 4 && mod.m_nativeDispensingOperators.size() == 2);
+    assert(dispenser.movementCalls == 5 && mod.m_nativeDispensingOperators.size() == 2);
     assert(!mod.IsNativeOperatorDispensing(operatorId));
 }
 
