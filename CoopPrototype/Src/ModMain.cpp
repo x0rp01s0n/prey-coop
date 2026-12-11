@@ -37463,7 +37463,7 @@ void ModMain::OnNativeWrenchFinisherPost(
     if (m_applyingRemoteEnemyDeathCommit ||
         m_networkMode == CoopNetworkMode::Off ||
         !m_damageSyncEnabled ||
-        !IsSessionGameplayReady() ||
+        !IsEnemyReplicationGameplayReady() ||
         !gEnv ||
         !gEnv->pEntitySystem)
     {
@@ -58786,7 +58786,7 @@ bool ModMain::EnsureEnemyRosterAnnounced(EnemyAuthorityState& state, const char*
     if (!localAreaAuthority ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
-        !IsSessionGameplayReady() ||
+        !IsEnemyReplicationGameplayReady() ||
         state.netId == 0 ||
         state.stableEnemyId == 0 ||
         state.archetypeId == 0)
@@ -60374,6 +60374,12 @@ bool ModMain::DecodeTestMimicStateDatagram(
 
 bool ModMain::SendEnemyRosterTo(const CoopProtocol::EnemyRosterPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix)
 {
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !ResolveSessionHostEndpoint(address, port))
+    {
+        return false;
+    }
+
     if (!SendReliablePayloadTo(
             static_cast<uint16_t>(CoopProtocol::PacketType::EnemyRoster),
             &packet,
@@ -60419,6 +60425,12 @@ bool ModMain::SendEnemyDeathPresentationTo(
     uint16_t port,
     const char* failurePrefix)
 {
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !ResolveSessionHostEndpoint(address, port))
+    {
+        return false;
+    }
+
     if (!SendReliablePayloadTo(
             static_cast<uint16_t>(CoopProtocol::PacketType::EnemyDeathPresentation),
             &packet,
@@ -70125,7 +70137,8 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::EnemyDeathPresentation:
     {
-        if (payloadSize != sizeof(CoopProtocol::EnemyDeathPresentationPacket) || !IsSessionGameplayReady())
+        if (payloadSize != sizeof(CoopProtocol::EnemyDeathPresentationPacket) ||
+            !IsEnemyReplicationGameplayReady())
             return;
 
         CoopProtocol::EnemyDeathPresentationPacket packet = {};
@@ -73525,7 +73538,8 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
     CoopSerialSequence::Observe(packet.sequence, m_lastMimicStateSequence);
     ++m_receivedMimicStatePackets;
 
-    if (packet.authorityOwnerAccountToken == GetLocalAccountToken())
+    if (packet.authorityOwnerAccountToken == GetLocalAccountToken() &&
+        (packet.flags & CoopProtocol::kTestMimicStateFlagDead) == 0)
     {
         // The grant was sequenced by the area authority. Our first owner
         // snapshot must be newer than that grant on every observer.
@@ -73544,7 +73558,16 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
             (authorityState->entityId != INVALID_ENTITYID &&
                 m_remoteEnemyPhysicsSnapshots.find(authorityState->entityId) != m_remoteEnemyPhysicsSnapshots.end());
         if (authorityChanged)
+        {
+            if (authorityState->authorityOwnerAccountToken != 0 &&
+                authorityState->authorityEpoch != 0 &&
+                CoopSerialSequence::IsAfter(packet.authorityEpoch, authorityState->authorityEpoch))
+            {
+                authorityState->previousAuthorityOwnerAccountToken = authorityState->authorityOwnerAccountToken;
+                authorityState->previousAuthorityEpoch = authorityState->authorityEpoch;
+            }
             ResetEnemySemanticReplicationState(*authorityState);
+        }
         authorityState->authorityOwnerAccountToken = packet.authorityOwnerAccountToken;
         authorityState->authorityEpoch = packet.authorityEpoch;
         authorityState->authorityAttentionLevel = packet.authorityAttentionLevel;
@@ -73586,6 +73609,14 @@ void ModMain::HandleTestMimicState(const CoopProtocol::TestMimicStatePacket& pac
 
     if (authorityState)
     {
+        if (authorityChanged &&
+            authorityState->authorityOwnerAccountToken != 0 &&
+            authorityState->authorityEpoch != 0 &&
+            CoopSerialSequence::IsAfter(packet.authorityEpoch, authorityState->authorityEpoch))
+        {
+            authorityState->previousAuthorityOwnerAccountToken = authorityState->authorityOwnerAccountToken;
+            authorityState->previousAuthorityEpoch = authorityState->authorityEpoch;
+        }
         if (authorityChanged && gEnv && gEnv->pEntitySystem &&
             authorityState->entityId != INVALID_ENTITYID)
         {
@@ -73858,11 +73889,31 @@ void ModMain::HandleEnemyDeathPresentation(
     const uint64_t archetypeId = state && state->archetypeId != 0
         ? state->archetypeId
         : (rosterIt != m_enemyRosterByNetId.end() ? rosterIt->second.archetypeId : 0);
-    if (!state ||
-        stableEnemyId != packet.stableEnemyId ||
+    const bool localAreaAuthority =
+        m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive();
+    const bool matchesCurrentOwner = state &&
+        state->authorityOwnerAccountToken == packet.authorityOwnerAccountToken &&
+        state->authorityEpoch == packet.authorityEpoch;
+    const bool matchesOutgoingOwner = state &&
+        !matchesCurrentOwner &&
+        state->previousAuthorityOwnerAccountToken != 0 &&
+        state->previousAuthorityOwnerAccountToken == packet.authorityOwnerAccountToken &&
+        state->previousAuthorityEpoch != 0 &&
+        state->previousAuthorityEpoch == packet.authorityEpoch &&
+        CoopSerialSequence::Next(state->previousAuthorityEpoch) == state->authorityEpoch &&
+        m_enemyDeathPresentations.find(packet.enemyNetId) == m_enemyDeathPresentations.end() &&
+        state->localDeathPresentationEpochSent != state->authorityEpoch &&
+        !state->sentDeadState &&
+        ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0 ||
+            m_pendingEnemyDeathCommits.find(packet.enemyNetId) != m_pendingEnemyDeathCommits.end() ||
+            !localAreaAuthority);
+    const bool matchesUnboundClientRoster = !localAreaAuthority &&
+        (!state || state->authorityOwnerAccountToken == 0) &&
+        rosterIt != m_enemyRosterByNetId.end() &&
+        rosterIt->second.areaId == m_localLevelId;
+    if (stableEnemyId != packet.stableEnemyId ||
         archetypeId != packet.enemyArchetypeId ||
-        state->authorityOwnerAccountToken != packet.authorityOwnerAccountToken ||
-        state->authorityEpoch != packet.authorityEpoch)
+        (!matchesCurrentOwner && !matchesOutgoingOwner && !matchesUnboundClientRoster))
     {
         ++m_droppedEnemyDeathPresentationPackets;
         m_lastEnemyDeathPresentationEvent =
@@ -73881,6 +73932,21 @@ void ModMain::HandleEnemyDeathPresentation(
     }
     CoopSerialSequence::Observe(packet.sequence, lastSequence);
     m_enemyDeathPresentations[packet.enemyNetId] = packet;
+    if (localAreaAuthority && matchesOutgoingOwner && state)
+    {
+        if ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0)
+        {
+            state->rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
+            ++state->rosterVersion;
+            state->rosterAnnouncedVersion = 0;
+        }
+        state->authorityOwnerAccountToken = GetLocalAccountToken();
+        state->remoteLocomotionAuthority = false;
+        state->remoteAuthorityHasAttention = false;
+        state->remoteAuthorityBlocked = false;
+        state->remoteTargetAccountToken = 0;
+        EnsureEnemyRosterAnnounced(*state, "outgoing owner death presentation roster failed");
+    }
 
     const Vec3 position(packet.entityX, packet.entityY, packet.entityZ);
     Quat rotation(packet.entityQw, packet.entityQx, packet.entityQy, packet.entityQz);
@@ -73898,6 +73964,15 @@ void ModMain::HandleEnemyDeathPresentation(
         &rotation,
         nullptr,
         "authority-confirmed native death presentation");
+    if (matchesUnboundClientRoster)
+    {
+        if (EnemyAuthorityState* boundState = FindEnemyAuthorityByNetId(packet.enemyNetId);
+            boundState && boundState->authorityOwnerAccountToken == 0)
+        {
+            boundState->authorityOwnerAccountToken = packet.authorityOwnerAccountToken;
+            boundState->authorityEpoch = packet.authorityEpoch;
+        }
+    }
     if (applied)
     {
         ++m_appliedEnemyDeathPresentationPackets;
@@ -90554,7 +90629,7 @@ bool ModMain::QueueLocalEnemyWrenchFinisherPresentation(
     const char* reason)
 {
     if (m_networkMode == CoopNetworkMode::Off ||
-        !IsSessionGameplayReady() ||
+        !IsEnemyReplicationGameplayReady() ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
         m_applyingRemoteEnemyDeathCommit ||
@@ -90653,7 +90728,7 @@ bool ModMain::QueueLocalEnemyDeathPresentation(
     const char* rejectReason = nullptr;
     if (m_networkMode == CoopNetworkMode::Off)
         rejectReason = "network_off";
-    else if (!IsSessionGameplayReady())
+    else if (!IsEnemyReplicationGameplayReady())
         rejectReason = "session_not_ready";
     else if (m_socket == kInvalidNetworkSocket)
         rejectReason = "socket_invalid";
@@ -91068,27 +91143,30 @@ void ModMain::OnNativeEnemyCombatDeath(EntityId entityId)
 
     IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
     const ArkNpc* npc = entity ? EntityUtils::GetArkNpc(entity) : nullptr;
-    if (!npc || !npc->IsDead() || !IsEnemyRuntimeControlCandidate(*entity) ||
-        npc->m_lastDamagingPackageId == 0 || npc->m_lastDamagingHitInfo.shooterId == 0)
+    if (!npc || !npc->IsDead() || !IsEnemyRuntimeControlCandidate(*entity))
     {
         return;
     }
 
     // OnHit can finish before OnKill. Replay its package only if it is the
-    // lethal hit recorded by Vanilla; otherwise send the outcome, not a hit.
+    // lethal hit recorded by Vanilla; otherwise (including environmental,
+    // hazard, fall, crush, or shooterId == 0 deaths) send the outcome, not a hit.
     bool published = false;
-    if (const auto recentHit = m_pendingEnemyDamageSignals.find(entityId);
-        recentHit != m_pendingEnemyDamageSignals.end())
+    if (npc->m_lastDamagingPackageId != 0 && npc->m_lastDamagingHitInfo.shooterId != 0)
     {
-        const PendingEnemyDamageSignal& hit = recentHit->second;
-        if (hit.hasHitInfo && hit.expiresAt >= GetNowSeconds() &&
-            hit.packageId == npc->m_lastDamagingPackageId &&
-            hit.hitInfo.shooterId == npc->m_lastDamagingHitInfo.shooterId &&
-            hit.hitInfo.uniqueId == npc->m_lastDamagingHitInfo.uniqueId)
+        if (const auto recentHit = m_pendingEnemyDamageSignals.find(entityId);
+            recentHit != m_pendingEnemyDamageSignals.end())
         {
-            published = QueueLocalEnemyDeathPresentation(
-                *state, *entity, hit.hitInfo, "native OnKill", hit.packageId, hit.scale,
-                hit.targetHealthBeforeHit);
+            const PendingEnemyDamageSignal& hit = recentHit->second;
+            if (hit.hasHitInfo && hit.expiresAt >= GetNowSeconds() &&
+                hit.packageId == npc->m_lastDamagingPackageId &&
+                hit.hitInfo.shooterId == npc->m_lastDamagingHitInfo.shooterId &&
+                hit.hitInfo.uniqueId == npc->m_lastDamagingHitInfo.uniqueId)
+            {
+                published = QueueLocalEnemyDeathPresentation(
+                    *state, *entity, hit.hitInfo, "native OnKill", hit.packageId, hit.scale,
+                    hit.targetHealthBeforeHit);
+            }
         }
     }
     if (!published)

@@ -1167,6 +1167,9 @@ private:
         uint64_t authorityOwnerAccountToken = 0;
         uint32_t authorityEpoch = 1;
         uint32_t remoteAuthorityLastSequence = 0;
+        uint64_t previousAuthorityOwnerAccountToken = 0;
+        uint32_t previousAuthorityEpoch = 0;
+        uint32_t previousAuthorityLastSequence = 0;
         std::unordered_map<uint64_t, AttentionCandidateState> attentionCandidates;
         bool remoteTransformNeedsAuthoritySnap = false;
         bool localNativeMannequinResolved = false;
@@ -2791,7 +2794,8 @@ private:
         const Vec3& position,
         const Quat& rotation,
         uint64_t sourceGuid,
-        EnemyBindMode mode);
+        EnemyBindMode mode,
+        bool allowCommittedDeathBind = false);
     IEntity* SpawnDebugEnemyAt(uint64_t archetypeId, const Vec3& position, const Quat& rotation, const char* name);
     void SyncRemoteEnemyMovementDesire(
         IEntity& entity,

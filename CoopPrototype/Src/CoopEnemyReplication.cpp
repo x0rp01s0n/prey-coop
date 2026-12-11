@@ -5022,7 +5022,9 @@ bool ModMain::HasCommittedEnemyDeath(uint64_t netId, uint64_t stableEnemyId, uin
     return authority != m_enemyAuthorities.end() &&
         authority->second.stableEnemyId == stableEnemyId &&
         authority->second.archetypeId == archetypeId &&
-        (authority->second.sentDeadState || authority->second.localDeathPresentationEpochSent != 0 ||
+        (authority->second.sentDeadState ||
+            (authority->second.localDeathPresentationEpochSent != 0 &&
+                authority->second.localDeathPresentationEpochSent == authority->second.authorityEpoch) ||
             (authority->second.rosterFlags != 0 &&
                 (authority->second.rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) == 0));
 }
@@ -5033,6 +5035,37 @@ bool ModMain::SuppressLivingEnemyStateAfterDeath(const CoopProtocol::TestMimicSt
         !HasCommittedEnemyDeath(packet.enemyNetId, packet.entityGuid, packet.archetypeId))
     {
         return false;
+    }
+
+    // On a non-area-authority Client, an unconfirmed local death presentation
+    // for an older epoch must not permanently deafen the Client if the Area
+    // Authority moved on to a newer living epoch without committing that death.
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !IsClientAreaAuthorityActive() &&
+        packet.authorityEpoch != 0)
+    {
+        const auto roster = m_enemyRosterByNetId.find(packet.enemyNetId);
+        const bool rosterDead = roster != m_enemyRosterByNetId.end() &&
+            roster->second.stableEnemyId == packet.entityGuid &&
+            roster->second.archetypeId == packet.archetypeId &&
+            (roster->second.flags & CoopProtocol::kEnemyRosterFlagAlive) == 0;
+        const auto presentation = m_enemyDeathPresentations.find(packet.enemyNetId);
+        const bool hasPresentation = presentation != m_enemyDeathPresentations.end() &&
+            presentation->second.stableEnemyId == packet.entityGuid &&
+            presentation->second.enemyArchetypeId == packet.archetypeId;
+        const auto authority = m_enemyAuthorities.find(packet.enemyNetId);
+        const bool authorityConfirmedDead = authority != m_enemyAuthorities.end() &&
+            authority->second.stableEnemyId == packet.entityGuid &&
+            authority->second.archetypeId == packet.archetypeId &&
+            (authority->second.sentDeadState ||
+                (authority->second.rosterFlags != 0 &&
+                    (authority->second.rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) == 0));
+        if (!rosterDead && !hasPresentation && !authorityConfirmedDead &&
+            authority != m_enemyAuthorities.end() &&
+            CoopSerialSequence::IsAfter(packet.authorityEpoch, authority->second.authorityEpoch))
+        {
+            return false;
+        }
     }
 
     if ((packet.sourceFlags & CoopProtocol::kEnemyStateSourceFlagAuthorityClaim) != 0)
@@ -5049,7 +5082,8 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     const Vec3& position,
     const Quat& rotation,
     uint64_t sourceGuid,
-    EnemyBindMode mode)
+    EnemyBindMode mode,
+    bool allowCommittedDeathBind)
 {
     if ((m_networkMode != CoopNetworkMode::Client && m_networkMode != CoopNetworkMode::Host) ||
         enemyNetId == 0 ||
@@ -5064,7 +5098,9 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     if (const auto rosterIt = m_enemyRosterByNetId.find(enemyNetId); rosterIt != m_enemyRosterByNetId.end())
         rosterRecord = &rosterIt->second;
     const uint64_t stableEnemyId = rosterRecord && rosterRecord->stableEnemyId != 0 ? rosterRecord->stableEnemyId : sourceGuid;
-    if (HasCommittedEnemyDeath(enemyNetId, stableEnemyId, archetypeId))
+    if (allowCommittedDeathBind && (mode != EnemyBindMode::NativeRoster || stableEnemyId == 0 || sourceGuid == 0))
+        return nullptr;
+    if (!allowCommittedDeathBind && HasCommittedEnemyDeath(enemyNetId, stableEnemyId, archetypeId))
         return nullptr;
 
     // Let the dispenser finish native movement before binding or creating a network body.
@@ -5132,7 +5168,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     auto entityMatchesSourceGuid = [&](IEntity& entity) -> bool
     {
         if (sourceGuid == 0)
-            return true;
+            return !allowCommittedDeathBind;
 
         uint64_t localGuid = 0;
         TryGuardedCall(
@@ -5181,7 +5217,7 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         // peers. Treat the remote GUID as a strong exact-match hint first, but
         // fall back to nearest same-archetype binding for spawned Coop test
         // bodies instead of creating an extra replica.
-        return !storyCritical && entityCanUseLooseRuntimeGuidMatch(entity);
+        return !storyCritical && !allowCommittedDeathBind && entityCanUseLooseRuntimeGuidMatch(entity);
     };
 
     auto isLiveEnemyOfArchetype = [&](IEntity* entity) -> bool
@@ -5589,14 +5625,17 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
         }
     }
 
-    if (sourceGuid != 0)
+    const uint64_t lookupGuid = rosterRecord && rosterRecord->entityGuid != 0
+        ? rosterRecord->entityGuid
+        : sourceGuid;
+    if (lookupGuid != 0)
     {
         EntityId guidEntityId = INVALID_ENTITYID;
         const bool guidOk = TryGuardedCall(
             "enemy locomotion bind FindEntityByGuid",
-            [sourceGuid]() -> EntityId
+            [lookupGuid]() -> EntityId
             {
-                return gEnv->pEntitySystem->FindEntityByGuid(static_cast<EntityGUID>(sourceGuid));
+                return gEnv->pEntitySystem->FindEntityByGuid(static_cast<EntityGUID>(lookupGuid));
             },
             guidEntityId,
             nullptr);
@@ -7285,6 +7324,13 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
         state.remoteSemanticSequence = packet.semanticSequence;
         state.remoteSemanticVariant = packet.semanticVariant;
     }
+    if (state.authorityOwnerAccountToken != 0 &&
+        state.authorityEpoch != 0 &&
+        CoopSerialSequence::IsAfter(packet.authorityEpoch, state.authorityEpoch))
+    {
+        state.previousAuthorityOwnerAccountToken = state.authorityOwnerAccountToken;
+        state.previousAuthorityEpoch = state.authorityEpoch;
+    }
     state.authorityOwnerAccountToken = packet.authorityOwnerAccountToken;
     state.authorityEpoch = packet.authorityEpoch;
     SyncRemoteEnemyPresentationTarget(
@@ -7521,9 +7567,9 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
 }
 
 static bool ShouldFinishMirroredEnemyDeath(
-    bool stillAlive, bool hasScheduledDeath, uint64_t damageSource, uint64_t localAccount)
+    bool stillAlive, bool hasScheduledDeath, bool hitAttemptedOrInapplicable)
 {
-    return stillAlive && !hasScheduledDeath && damageSource != localAccount;
+    return stillAlive && !hasScheduledDeath && hitAttemptedOrInapplicable;
 }
 
 bool ModMain::ApplyEnemyDeathCommitToLocal(
@@ -7560,6 +7606,28 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
             [enemyNetId](const auto& entry) { return entry.second == enemyNetId; });
         if (bindingIt != m_enemyNetIdsByEntity.end())
             entity = gEnv->pEntitySystem->GetEntity(bindingIt->first);
+    }
+    if (!entity)
+    {
+        const auto rosterIt = m_enemyRosterByNetId.find(enemyNetId);
+        if (rosterIt != m_enemyRosterByNetId.end() &&
+            rosterIt->second.areaId == m_localLevelId &&
+            rosterIt->second.archetypeId == archetypeId &&
+            rosterIt->second.stableEnemyId != 0 &&
+            (rosterIt->second.flags & CoopProtocol::kEnemyRosterFlagRemoved) == 0)
+        {
+            const Vec3 bindPos = position ? *position : rosterIt->second.spawnPosition;
+            const Quat bindRot = rotation ? *rotation : Quat::CreateIdentity();
+            entity = TryBindClientLocalEnemyForLocomotion(
+                enemyNetId,
+                archetypeId,
+                bindPos,
+                bindRot,
+                rosterIt->second.stableEnemyId,
+                EnemyBindMode::NativeRoster,
+                true);
+            state = FindEnemyAuthorityByNetId(enemyNetId);
+        }
     }
     if (!entity)
     {
@@ -7705,24 +7773,35 @@ bool ModMain::ApplyEnemyDeathCommitToLocal(
             if (gEnv->pEntitySystem->GetEntity(entityId) != entity || EntityUtils::GetArkNpc(entity) != npc)
                 return false;
             state = FindEnemyAuthorityByNetId(enemyNetId);
-            if (nativeHitAttempted && state)
+            if (state)
             {
-                state->remoteDeathPresentationSignalAppliedSequence =
-                    presentation.sequence;
+                if (nativeHitAttempted)
+                {
+                    state->remoteDeathPresentationSignalAppliedSequence =
+                        presentation.sequence;
+                }
                 const auto binding = m_enemyNetIdsByEntity.find(entityId);
                 float health = 0.0f, maxHealth = 0.0f;
                 const bool stillAlive = ReadEntityHealth(entityId, health, maxHealth) && health > 0.0f && !npc->IsDead();
-                // The exact hit may be nonlethal on the mirror. Let the native
-                // actor finish the owner's death without issuing another hit.
+                // The exact hit may be nonlethal or inapplicable on the mirror
+                // (for example, local attacker hit parity drift or unmapped
+                // shooter). Let the native actor finish the owner's death
+                // without issuing another hit, while still respecting scheduled
+                // delayed deaths (such as Q-Beam / DoT).
                 if (!nativeKill && state->entityId == entityId && state->stableEnemyId == presentation.stableEnemyId &&
                     binding != m_enemyNetIdsByEntity.end() && binding->second == enemyNetId &&
-                    ShouldFinishMirroredEnemyDeath(stillAlive, npc->m_bHasTimeToDeath,
-                        presentation.damageSourceAccountToken, GetLocalAccountToken()))
+                    ShouldFinishMirroredEnemyDeath(stillAlive, npc->m_bHasTimeToDeath, true))
                 {
-                    ReplayNativeScriptedEnemyKill(entityId);
+                    const bool finished = ReplayNativeScriptedEnemyKill(entityId);
                     if (gEnv->pEntitySystem->GetEntity(entityId) != entity || EntityUtils::GetArkNpc(entity) != npc)
                         return false;
                     state = FindEnemyAuthorityByNetId(enemyNetId);
+                    if (finished)
+                    {
+                        nativeHitAttempted = true;
+                        if (state)
+                            state->remoteDeathPresentationSignalAppliedSequence = presentation.sequence;
+                    }
                 }
             }
         }
@@ -9971,7 +10050,11 @@ bool ModMain::ApplyEnemyAttentionAuthorityDecisionOnAreaAuthority(
         return levelChanged;
 
     ResetEnemySemanticReplicationState(state);
-    state.authorityEpoch = CoopSerialSequence::Next(std::max<uint32_t>(1, state.authorityEpoch));
+    const uint32_t previousEpoch = std::max<uint32_t>(1, state.authorityEpoch);
+    state.previousAuthorityOwnerAccountToken = previousOwner;
+    state.previousAuthorityEpoch = previousEpoch;
+    state.previousAuthorityLastSequence = state.remoteAuthorityLastSequence;
+    state.authorityEpoch = CoopSerialSequence::Next(previousEpoch);
     state.remoteAuthorityLastSequence = winnerIt != state.attentionCandidates.end()
         ? winnerIt->second.lastSequence
         : 0;
@@ -10138,28 +10221,58 @@ void ModMain::HandleRemoteEnemyAuthorityStateOnAreaAuthority(
     // pose can arrive out of order and must not commit a new roster death.
     if ((packet.flags & CoopProtocol::kTestMimicStateFlagDead) != 0)
     {
+        const bool matchesCurrentOwner =
+            state->authorityOwnerAccountToken == sourceAccountToken &&
+            state->authorityEpoch == packet.authorityEpoch;
+        const auto existingPresentation = m_enemyDeathPresentations.find(enemyNetId);
+        const bool outgoingPresentationMatches =
+            existingPresentation != m_enemyDeathPresentations.end() &&
+            existingPresentation->second.authorityOwnerAccountToken == sourceAccountToken &&
+            existingPresentation->second.authorityEpoch == packet.authorityEpoch;
+        const bool matchesOutgoingOwner =
+            !matchesCurrentOwner &&
+            ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0 || outgoingPresentationMatches) &&
+            state->previousAuthorityOwnerAccountToken != 0 &&
+            state->previousAuthorityOwnerAccountToken == sourceAccountToken &&
+            state->previousAuthorityEpoch != 0 &&
+            state->previousAuthorityEpoch == packet.authorityEpoch &&
+            CoopSerialSequence::Next(state->previousAuthorityEpoch) == state->authorityEpoch;
+        uint32_t& expectedSequence = matchesOutgoingOwner
+            ? state->previousAuthorityLastSequence
+            : state->remoteAuthorityLastSequence;
         if (!reliable ||
             packet.entityGuid != state->stableEnemyId || packet.archetypeId != state->archetypeId ||
-            state->authorityOwnerAccountToken != sourceAccountToken ||
-            state->authorityEpoch != packet.authorityEpoch ||
-            CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, state->remoteAuthorityLastSequence))
+            (!matchesCurrentOwner && !matchesOutgoingOwner) ||
+            CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, expectedSequence))
         {
             return;
         }
 
-        CoopSerialSequence::Observe(packet.sequence, state->remoteAuthorityLastSequence);
+        CoopSerialSequence::Observe(packet.sequence, expectedSequence);
         if ((state->rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) != 0)
         {
             state->rosterFlags &= ~CoopProtocol::kEnemyRosterFlagAlive;
             ++state->rosterVersion;
             state->rosterAnnouncedVersion = 0;
         }
+        CoopProtocol::TestMimicStatePacket committedPacket = packet;
+        if (matchesOutgoingOwner)
+        {
+            committedPacket.authorityEpoch = state->authorityEpoch;
+            committedPacket.authorityOwnerAccountToken = areaAuthorityAccountToken;
+            state->authorityOwnerAccountToken = areaAuthorityAccountToken;
+            state->remoteLocomotionAuthority = false;
+            state->remoteAuthorityHasAttention = false;
+            state->remoteAuthorityBlocked = false;
+            state->remoteTargetAccountToken = 0;
+        }
         EnsureEnemyRosterAnnounced(*state, "remote authority death roster failed");
-        ApplyEnemyLocomotionStateToLocal(packet);
+        ApplyEnemyLocomotionStateToLocal(committedPacket);
         SendTestMimicStateTo(
-            packet, m_remoteAddress, m_remotePort, "enemy owner death relay failed", sourceAccountToken);
-        AppendEnemySyncTrace("death", "accepted owner death net=" + std::to_string(enemyNetId) +
-            " epoch=" + std::to_string(packet.authorityEpoch));
+            committedPacket, m_remoteAddress, m_remotePort, "enemy owner death relay failed", sourceAccountToken);
+        AppendEnemySyncTrace("death", std::string(matchesOutgoingOwner
+            ? "accepted outgoing owner death net=" : "accepted owner death net=") +
+            std::to_string(enemyNetId) + " epoch=" + std::to_string(committedPacket.authorityEpoch));
         return;
     }
 
@@ -11509,6 +11622,13 @@ void ModMain::TickLocalEnemyAreaAuthoritySync(float frameTime)
         const CoopEvents::Route route = RouteCoopEvent(routeContext);
         if (m_enemyLocomotionSyncEnabled && !m_syncTestMimicSpawn)
         {
+            if (state.rosterVersion != 0 &&
+                state.rosterAnnouncedVersion != state.rosterVersion &&
+                (state.rosterFlags & CoopProtocol::kEnemyRosterFlagAlive) == 0)
+            {
+                EnsureEnemyRosterAnnounced(state, "enemy death roster retry failed");
+            }
+
             if (state.remoteLocomotionAuthority)
                 continue;
 
@@ -11600,7 +11720,8 @@ void ModMain::TickLocalEnemyAreaAuthoritySync(float frameTime)
             ++sentStates;
         }
 
-        if (entityGone && state.deathCommitRepeatsRemaining == 0 && state.sentDeadState)
+        if (entityGone && state.deathCommitRepeatsRemaining == 0 && state.sentDeadState &&
+            (state.rosterVersion == 0 || state.rosterAnnouncedVersion == state.rosterVersion))
             staleNetIds.push_back(entry.first);
     }
 
