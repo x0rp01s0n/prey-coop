@@ -538,6 +538,26 @@ int main()
     StoryEventPacket description = {};
     description.eventKind = kStoryEventObjectiveDescription;
     assert(!IsSupersedableStoryPacket(description));
+
+    {
+        ModMain hostInLobby;
+        hostInLobby.m_networkMode = CoopNetworkMode::Host;
+        hostInLobby.sameAreaReady = true;
+        hostInLobby.m_localLevelId = 101;
+        hostInLobby.m_localLevelName = "campaign/lobby";
+        StoryEventPacket liveExam = {};
+        liveExam.eventId = 999;
+        liveExam.eventKind = kStoryEventLiveExamEntered;
+        liveExam.targetId = 0x492643BCF6871AE4ULL;
+        liveExam.count = 1;
+        liveExam.worldEpoch = hostInLobby.m_localWorldEpoch;
+        liveExam.levelId = 202; // Psychotronics
+        liveExam.hostSaveKeyHash = hostInLobby.save;
+        hostInLobby.HandleStoryEvent(liveExam);
+        assert(hostInLobby.m_droppedStoryEventPackets == 0 &&
+            hostInLobby.nativeApply.empty() &&
+            hostInLobby.m_lastStoryEvent == "skip_live_exam_entered_other_area");
+    }
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:

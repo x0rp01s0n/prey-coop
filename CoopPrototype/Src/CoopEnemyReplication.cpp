@@ -5576,11 +5576,13 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
 
     EntityId bestEntityId = INVALID_ENTITYID;
     float bestDistanceSq = kEnemyLocomotionBindDistanceMeters * kEnemyLocomotionBindDistanceMeters;
+    const bool localAreaAuthority =
+        m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive();
 
     // Generated names may differ after a native load. Infer identity only
-    // when the named archetype is unique on both sides.
+    // when the story-critical archetype is unique on both sides.
     const bool uniqueNamedRoster =
-        m_networkMode == CoopNetworkMode::Client && nativeWithoutGuid &&
+        !localAreaAuthority && nativeWithoutGuid &&
         rosterRecord->areaId == m_localLevelId && rosterRecord->archetypeId == archetypeId &&
         sourceGuid != 0 && sourceGuid == rosterRecord->stableEnemyId &&
         (rosterRecord->flags & CoopProtocol::kEnemyRosterFlagAlive) != 0 &&
@@ -5634,18 +5636,23 @@ IEntity* ModMain::TryBindClientLocalEnemyForLocomotion(
     }
     iterator->Release();
 
-    if (bestEntityId == INVALID_ENTITYID && uniqueNative && !ambiguousNative)
+    if (bestEntityId == INVALID_ENTITYID && uniqueNamedRoster && uniqueNative && !ambiguousNative)
     {
         const EntityId entityId = uniqueNative->GetId();
-        const char* archetypeName = uniqueNative->GetArchetype()->GetName();
-        if (archetypeName && std::string_view(archetypeName).find("\\Named.") != std::string_view::npos &&
-            uniqueNative->GetGuid() == 0 &&
-            (!rosterOnly || (uniqueNative->GetWorldPos() - position).GetLengthSquared() < bestDistanceSq) &&
+        uint64_t uniqueGuid = 0;
+        const bool guidReadOk = TryGuardedCall(
+            "enemy locomotion unique native GetGuid",
+            [uniqueNative]() -> uint64_t { return uniqueNative->GetGuid(); },
+            uniqueGuid,
+            nullptr);
+        if (guidReadOk &&
+            uniqueGuid == 0 &&
+            (BuildEnemyRosterFlags(*uniqueNative) & CoopProtocol::kEnemyRosterFlagStoryCritical) != 0 &&
             m_enemyNetIdsByEntity.count(entityId) == 0 &&
             m_enemyStableSpawnIdsByEntity.count(entityId) == 0)
         {
             ++m_enemyLocomotionBinds;
-            return bindEntity(*uniqueNative, "bound unique native named enemy");
+            return bindEntity(*uniqueNative, "bound unique native story-critical enemy");
         }
     }
 
