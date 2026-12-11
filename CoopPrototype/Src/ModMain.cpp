@@ -414,6 +414,10 @@ constexpr uint64_t kLiveExamTriggerGuid = 0x492643BCF6871AE4ULL;
 constexpr uint64_t kLiveExamSpawnerGuid = 0x418C1753456051E0ULL;
 constexpr const char* kLiveExamWeaverName = "SpawnedArkNpcs.Overseers.Weaver.CoopLiveExamination";
 constexpr uint64_t kWeaverArchetypeId = 754;
+constexpr int kGatheringEchoesPercentToken = 1023170492;
+static constexpr uint64_t kDeepStorageVoiceUnlockEventId = 14667999412559947061ULL;
+static constexpr char kDeepStorageEntranceLevel[] = "campaign/executive/arboretum";
+
 constexpr char kCargoBayLevel[] = "campaign/engineering/cargobay";
 constexpr uint64_t kCargoBayShippingObjective = 844024417256800186ULL;
 constexpr uint64_t kCargoBayFindSarahTask = 4349723564878623606ULL;
@@ -3452,10 +3456,37 @@ int CoralScanBit(uint64_t markerGuid)
     return 0;
 }
 
+// All 11 Danielle voice-sample conversations in global_hackingdeepstorage.xml (+10%/+20%)
+// plus the CrewFacilities pool-window RemoteEvent (+30%).
+constexpr uint64_t kGatheringEchoesPoolSampleEventId = 844024417289974893ULL;
+constexpr std::array<uint64_t, 12> kGatheringEchoesVoiceSamples{
+    844024417291200561ULL,
+    844024417282819063ULL,
+    844024417291201054ULL,
+    13680621263394292694ULL,
+    844024417293801325ULL,
+    844024417287749500ULL,
+    844024417298533992ULL,
+    844024417278848140ULL,
+    844024417278848244ULL,
+    844024417294586548ULL,
+    13680621263377264382ULL,
+    kGatheringEchoesPoolSampleEventId,
+};
+
+int GatheringEchoesSampleBit(uint64_t sampleId)
+{
+    for (size_t i = 0; i < kGatheringEchoesVoiceSamples.size(); ++i)
+        if (kGatheringEchoesVoiceSamples[i] == sampleId)
+            return 1 << i;
+    return 0;
+}
+
 bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count)
 {
     return IsSharedAccessGrant(eventKind, targetId, count) ||
-        (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId));
+        (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId)) ||
+        (eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && count == 1 && GatheringEchoesSampleBit(targetId));
 }
 
 bool IsStoryJournalUpdate(uint16_t kind)
@@ -3554,9 +3585,16 @@ bool IsCargoBayJournalPrerequisite(uint16_t kind, uint64_t targetId, uint64_t le
         levelId == HashNormalizedLevelName(kCargoBayLevel);
 }
 
+bool IsDeepStorageVoiceUnlock(uint16_t kind, uint64_t targetId, uint64_t levelId)
+{
+    return kind == CoopProtocol::kStoryEventRemoteEvent && targetId == kDeepStorageVoiceUnlockEventId &&
+        levelId == HashNormalizedLevelName(kDeepStorageEntranceLevel);
+}
+
 bool IsAreaStoryUpdate(uint16_t kind, uint64_t targetId, uint64_t levelId)
 {
-    return IsStoryJournalUpdate(kind) || IsCargoBayJournalPrerequisite(kind, targetId, levelId);
+    return IsStoryJournalUpdate(kind) || IsCargoBayJournalPrerequisite(kind, targetId, levelId) ||
+        IsDeepStorageVoiceUnlock(kind, targetId, levelId);
 }
 
 bool IsCargoBayEarlyExitStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
@@ -23650,7 +23688,14 @@ struct StoryRemoteEventWhitelistEntry
     const char* name = "";
 };
 
+static bool IsDeepStorageVoiceBoxActivation(uint16_t eventKind, uint64_t guid)
+{
+    return eventKind == CoopProtocol::kAreaObjectEventInteractiveObjectActive &&
+        guid == 0x402B53E2A7465E1CULL;
+}
+
 static constexpr StoryRemoteEventWhitelistEntry kStoryRemoteEventWhitelist[] = {
+    { kDeepStorageVoiceUnlockEventId, "" },
     { 5345056487424285856ull, "woot" },
     { 12889009725016286236ull, "PlayerUsedMedicalStation" },
     { 844024417286454381ull, "CoralNodeScanned" },
@@ -23980,27 +24025,327 @@ void AlienScanEvent_Hook(uint64_t topic, EntityId target, bool researchCompleted
     s_localCoralScanMarker = previous;
 }
 
+static bool ReadStoryRemoteEventNodeId(IFlowGraph& graph, TFlowNodeId node, uint64_t& id)
+{
+    bool matched = false;
+    uint64_t parsedId = 0;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "story read RemoteEvent node id",
+            [&graph, node, &parsedId]()
+            {
+                const char* type = graph.GetNodeTypeName(node);
+                if (!type || std::strcmp(type, "Ark:RemoteEvent") != 0)
+                    return false;
+
+                const TFlowInputData* input = graph.GetInputValue(node, 0);
+                string serializedId;
+                return input && input->GetValueWithConversion(serializedId) &&
+                    TryParseUint64(serializedId.c_str(), parsedId);
+            },
+            matched,
+            &guardReason) ||
+        !matched)
+    {
+        return false;
+    }
+    id = parsedId;
+    return true;
+}
+
+static bool ReadGatheringEchoesConversationOutput(IFlowGraph& graph, SFlowAddress address, uint64_t& sampleId)
+{
+    if (!address.isOutput)
+        return false;
+
+    bool matched = false;
+    uint64_t parsedId = 0;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "gathering echoes conversation output check",
+            [&graph, address, &parsedId]()
+            {
+                if (graph.GetType() != IFlowGraph::eFGT_GlobalAction)
+                    return false;
+                const char* type = graph.GetNodeTypeName(address.node);
+                if (!type || std::strcmp(type, "Ark:Dialog:ConversationEvent") != 0)
+                    return false;
+
+                SFlowNodeConfig config{};
+                graph.GetNodeConfiguration(address.node, config);
+                if (!config.pInputPorts || !config.pOutputPorts)
+                    return false;
+
+                bool isCompletionPort = false;
+                for (uint16_t port = 0; port < 64; ++port)
+                {
+                    const char* outName = config.pOutputPorts[port].name;
+                    if (!outName)
+                        break;
+                    if (port == address.port)
+                    {
+                        const std::string lowerOut = ToLowerAscii(outName);
+                        isCompletionPort = (lowerOut == "oncomplete" || lowerOut == "oninterrupt");
+                        break;
+                    }
+                }
+                if (!isCompletionPort)
+                    return false;
+
+                for (uint16_t port = 0; port < 64; ++port)
+                {
+                    const char* inName = config.pInputPorts[port].name;
+                    if (!inName)
+                        break;
+                    const std::string lowerIn = ToLowerAscii(inName);
+                    if (lowerIn != "conversation_conversation" && lowerIn != "conversation")
+                        continue;
+
+                    const TFlowInputData* input = graph.GetInputValue(address.node, static_cast<TFlowPortId>(port));
+                    string serializedId;
+                    uint64_t conversationId = 0;
+                    if (input &&
+                        input->GetValueWithConversion(serializedId) &&
+                        TryParseUint64(serializedId.c_str(), conversationId) &&
+                        conversationId != kGatheringEchoesPoolSampleEventId &&
+                        GatheringEchoesSampleBit(conversationId) != 0)
+                    {
+                        parsedId = conversationId;
+                        return true;
+                    }
+                    return false;
+                }
+                return false;
+            },
+            matched,
+            &guardReason) ||
+        !matched)
+    {
+        return false;
+    }
+    sampleId = parsedId;
+    return true;
+}
+
+bool ActivateGatheringEchoesSampleOutput(uint64_t sampleId)
+{
+    if (!GatheringEchoesSampleBit(sampleId))
+        return false;
+
+    IFlowSystem* flowSystem = nullptr;
+    std::string guardReason;
+    if (!gEnv || !gEnv->pSystem ||
+        !TryGuardedCall(
+            "gathering echoes GetIFlowSystem",
+            []() { return gEnv->pSystem->GetIFlowSystem(); },
+            flowSystem,
+            &guardReason) ||
+        !flowSystem)
+    {
+        return false;
+    }
+
+    std::vector<const IArkGlobalAction*> actions;
+    if (!TryGuardedCall(
+            "gathering echoes GetActions",
+            [flowSystem]() { return flowSystem->GetIArkGlobalActionManager().GetActions(); },
+            actions,
+            &guardReason))
+    {
+        return false;
+    }
+
+    for (const IArkGlobalAction* action : actions)
+    {
+        if (!action)
+            continue;
+
+        string fileName;
+        if (!TryGuardedCall(
+                "gathering echoes action GetFileName",
+                [action]() { return action->GetFileName(); },
+                fileName,
+                &guardReason))
+        {
+            continue;
+        }
+
+        const std::string path = ToLowerAscii(fileName.c_str());
+        const size_t slash = path.find_last_of("/\\");
+        const std::string_view name = slash == std::string::npos
+            ? std::string_view(path)
+            : std::string_view(path).substr(slash + 1);
+        if (name != "global_hackingdeepstorage.xml" && name != "global_hackingdeepstorage")
+            continue;
+
+        _smart_ptr<IFlowGraph> graph;
+        if (!TryGuardedCall(
+                "gathering echoes action GetFlowGraph",
+                [action]() { return action->GetFlowGraph(); },
+                graph,
+                &guardReason) ||
+            !graph)
+        {
+            continue;
+        }
+
+        _smart_ptr<IFlowNodeIterator> nodes;
+        if (!TryGuardedCall(
+                "gathering echoes graph CreateNodeIterator",
+                [&graph]() { return graph->CreateNodeIterator(); },
+                nodes,
+                &guardReason) ||
+            !nodes)
+        {
+            continue;
+        }
+
+        TFlowNodeId node = InvalidFlowNodeId;
+        while (true)
+        {
+            bool hasNext = false;
+            if (!TryGuardedCall(
+                    "gathering echoes node iterator Next",
+                    [&nodes, &node]() { return nodes->Next(node); },
+                    hasNext,
+                    &guardReason) ||
+                !hasNext)
+            {
+                break;
+            }
+
+            if (sampleId == kGatheringEchoesPoolSampleEventId)
+            {
+                uint64_t remoteId = 0;
+                if (!ReadStoryRemoteEventNodeId(*graph, node, remoteId) ||
+                    remoteId != kGatheringEchoesPoolSampleEventId)
+                {
+                    continue;
+                }
+                const SFlowAddress output(node, 0, true);
+                if (TryGuardedVoidCall(
+                        "gathering echoes pool ActivatePort",
+                        [&graph, output]() { graph->ActivatePort(output, SFlowSystemVoid()); },
+                        &guardReason))
+                {
+                    return true;
+                }
+                continue;
+            }
+
+            bool matchedNode = false;
+            TFlowPortId onCompletePort = 0;
+            if (!TryGuardedCall(
+                    "gathering echoes match ConversationEvent node",
+                    [&graph, node, sampleId, &onCompletePort]()
+                    {
+                        const char* type = graph->GetNodeTypeName(node);
+                        if (!type || std::strcmp(type, "Ark:Dialog:ConversationEvent") != 0)
+                            return false;
+
+                        SFlowNodeConfig config{};
+                        graph->GetNodeConfiguration(node, config);
+                        if (!config.pInputPorts || !config.pOutputPorts)
+                            return false;
+
+                        bool conversationMatches = false;
+                        for (uint16_t port = 0; port < 64; ++port)
+                        {
+                            const char* inName = config.pInputPorts[port].name;
+                            if (!inName)
+                                break;
+                            const std::string lowerIn = ToLowerAscii(inName);
+                            if (lowerIn != "conversation_conversation" && lowerIn != "conversation")
+                                continue;
+
+                            const TFlowInputData* input = graph->GetInputValue(node, static_cast<TFlowPortId>(port));
+                            string serializedId;
+                            uint64_t conversationId = 0;
+                            conversationMatches = input &&
+                                input->GetValueWithConversion(serializedId) &&
+                                TryParseUint64(serializedId.c_str(), conversationId) &&
+                                conversationId == sampleId;
+                            break;
+                        }
+                        if (!conversationMatches)
+                            return false;
+
+                        for (uint16_t port = 0; port < 64; ++port)
+                        {
+                            const char* outName = config.pOutputPorts[port].name;
+                            if (!outName)
+                                break;
+                            if (ToLowerAscii(outName) == "oncomplete")
+                            {
+                                onCompletePort = static_cast<TFlowPortId>(port);
+                                return true;
+                            }
+                        }
+                        return false;
+                    },
+                    matchedNode,
+                    &guardReason) ||
+                !matchedNode)
+            {
+                continue;
+            }
+
+            const SFlowAddress output(node, onCompletePort, true);
+            if (TryGuardedVoidCall(
+                    "gathering echoes conversation ActivatePort",
+                    [&graph, output]() { graph->ActivatePort(output, SFlowSystemVoid()); },
+                    &guardReason))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void FlowVoidOutput_Hook(IFlowGraph* graph, SFlowAddress address,
     const NFlowSystemUtils::Wrapper<SFlowSystemVoid>& value)
 {
     if (gMod && graph && s_localCoralScanMarker && IsCoralQuestOutput(*graph, address) &&
         !gMod->RecordCoralQuestScan(s_localCoralScanMarker, false))
         return;
+
+    uint64_t gatheringEchoesSampleId = 0;
+    if (gMod && graph && ReadGatheringEchoesConversationOutput(*graph, address, gatheringEchoesSampleId) &&
+        !gMod->RecordGatheringEchoesSample(gatheringEchoesSampleId, false))
+        return;
+
+    uint64_t eventId = 0;
+    const bool remoteEventOutput = gMod && graph && address.isOutput && address.port == 0 &&
+        ReadStoryRemoteEventNodeId(*graph, address.node, eventId);
+    if (remoteEventOutput && eventId == kGatheringEchoesPoolSampleEventId &&
+        !gMod->RecordGatheringEchoesSample(kGatheringEchoesPoolSampleEventId, false))
+        return;
+
+    const bool voiceAccepted = remoteEventOutput && eventId == kDeepStorageVoiceUnlockEventId;
     s_hookFlowVoidOutput.InvokeOrig(graph, address, value);
+    if (voiceAccepted && gMod)
+        gMod->OnLocalStoryRemoteEventTriggered(eventId, "Deep Storage voice accepted");
 }
 
 void ArkObjectiveComponent_Serialize_Hook(ArkObjectiveComponent* component, TSerialize serializer)
 {
     s_hookArkObjectiveComponentSerialize.InvokeOrig(component, serializer);
     if (gMod)
+    {
         gMod->SerializeCoralQuestScans(component, serializer);
+        gMod->SerializeGatheringEchoesSamples(component, serializer);
+    }
 }
 
 void ArkObjectiveComponent_Reset_Hook(ArkObjectiveComponent* component)
 {
     s_hookArkObjectiveComponentReset.InvokeOrig(component);
     if (gMod)
+    {
         gMod->ResetCoralQuestScans(component);
+        gMod->ResetGatheringEchoesSamples(component);
+    }
 }
 }
 
@@ -24083,20 +24428,45 @@ static bool ActivateRegisteredStoryRemoteEventById(
     std::string& reason)
 {
     CArkFlowGraphManager* manager = GetStoryFlowGraphManagerForCoop();
-    IFlowSystem* flowSystem =
-        gEnv && gEnv->pSystem ? gEnv->pSystem->GetIFlowSystem() : nullptr;
+    IFlowSystem* flowSystem = nullptr;
+    std::string guardReason;
+    if (gEnv && gEnv->pSystem)
+    {
+        TryGuardedCall(
+            "story remote event GetIFlowSystem",
+            []() { return gEnv->pSystem->GetIFlowSystem(); },
+            flowSystem,
+            &guardReason);
+    }
     if (!manager || !flowSystem)
     {
         reason = manager ? "missing_flow_system" : "missing_flow_graph_manager";
         return false;
     }
 
+    std::vector<CArkFlowGraphManager::ConsoleEvent> registeredEvents;
+    if (!TryGuardedCall(
+            "story remote event snapshot registered events",
+            [manager]()
+            {
+                return std::vector<CArkFlowGraphManager::ConsoleEvent>(
+                    manager->m_remoteEvents.begin(),
+                    manager->m_remoteEvents.end());
+            },
+            registeredEvents,
+            &guardReason))
+    {
+        reason = guardReason.empty()
+            ? "remote_event_snapshot_failed"
+            : guardReason;
+        return false;
+    }
+
     uint32_t activatedCount = 0;
-    for (const CArkFlowGraphManager::ConsoleEvent& registered : manager->m_remoteEvents)
+    for (const CArkFlowGraphManager::ConsoleEvent& registered : registeredEvents)
     {
         IFlowGraph* graph = nullptr;
         uint64_t registeredEventId = 0;
-        std::string guardReason;
         bool resolved = false;
         const bool matched = TryGuardedCall(
             "story resolve registered RemoteEvent",
@@ -25256,6 +25626,10 @@ static void ArkGlobalFacts_OnGameTokenEvent_Hook(
     {
         return;
     }
+
+    // Both peers already advance this counter through vanilla recording playback.
+    if (tokenId == kGatheringEchoesPercentToken)
+        return;
 
     if (IsWhitelistedStoryGlobalBoolTokenId(tokenId))
     {
@@ -27734,6 +28108,8 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     if (!loadFailed && !arkLevelTransitionComplete)
     {
         m_pendingStoryEvents.clear();
+        m_activePendingStoryRetryCount = 0;
+        m_storyRemoteEventCounts.erase(kDeepStorageVoiceUnlockEventId);
         m_cargoBayExitReplayEpoch = 0;
         // A native save load starts a different save timeline. Never export
         // entity transforms or durable object outcomes captured from the
@@ -54300,6 +54676,7 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
     m_pendingStoryEvents.clear();
+    m_activePendingStoryRetryCount = 0;
     m_pendingCoralQuestScans = 0;
     m_pendingCoralQuestScansEpoch = 0;
     m_cargoBayExitReplayEpoch = 0;
@@ -61558,6 +61935,44 @@ void ModMain::ApplyPendingCoralQuestScans()
     m_applyingRemoteStoryEvent = wasApplying;
 }
 
+void ModMain::SerializeGatheringEchoesSamples(ArkObjectiveComponent* component, TSerialize serializer)
+{
+    if (IsLocalStoryObjectiveComponent(component) && serializer.GetSerializationTarget() == eST_SaveGame)
+        serializer.ValueWithDefault("CoopGatheringEchoesSamples", m_gatheringEchoesSamples, 0);
+}
+
+void ModMain::ResetGatheringEchoesSamples(ArkObjectiveComponent* component)
+{
+    if (IsLocalStoryObjectiveComponent(component))
+        m_gatheringEchoesSamples = 0;
+}
+
+bool ModMain::RecordGatheringEchoesSample(uint64_t sampleId, bool remote)
+{
+    const int bit = GatheringEchoesSampleBit(sampleId);
+    if (!bit)
+        return false;
+    if (!remote && m_applyingRemoteStoryEvent)
+        return true;
+    if ((m_gatheringEchoesSamples & bit) != 0)
+        return false;
+    if (!remote)
+    {
+        m_gatheringEchoesSamples |= bit;
+        QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGatheringEchoesSample,
+            sampleId,
+            1,
+            0,
+            "native Gathering Echoes voice sample");
+        return true;
+    }
+    if (!ActivateGatheringEchoesSampleOutput(sampleId))
+        return false;
+    m_gatheringEchoesSamples |= bit;
+    return true;
+}
+
 bool ModMain::PreserveCompletedCargoArrivalTask(
     const ArkObjectiveComponent* component, uint64_t taskId, int state) const
 {
@@ -62050,6 +62465,14 @@ void ModMain::OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason)
     if (m_applyingRemoteStoryEvent)
         return;
 
+    if (id == kDeepStorageVoiceUnlockEventId)
+    {
+        if (!IsKnownSameLevel(m_localLevelName, kDeepStorageEntranceLevel))
+            return;
+        if (m_storyRemoteEventCounts[id] != 0)
+            return;
+    }
+
     if (!FindStoryRemoteEventById(id))
     {
         m_lastStoryEvent =
@@ -62057,13 +62480,15 @@ void ModMain::OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason)
         return;
     }
 
-    const uint32_t count = ++m_storyRemoteEventCounts[id];
-    QueueLocalStoryEventForHook(
+    const uint32_t nextCount = m_storyRemoteEventCounts[id] + 1u;
+    const bool queued = QueueLocalStoryEventForHook(
         CoopProtocol::kStoryEventRemoteEvent,
         id,
-        static_cast<int32_t>(std::min<uint32_t>(count, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))),
+        static_cast<int32_t>(std::min<uint32_t>(nextCount, static_cast<uint32_t>(std::numeric_limits<int32_t>::max()))),
         0,
         reason);
+    if (id != kDeepStorageVoiceUnlockEventId || queued)
+        m_storyRemoteEventCounts[id] = nextCount;
 }
 
 bool ModMain::OnLocalMainLiftOutageRemoteEvent(uint64_t id, const char* name)
@@ -62356,7 +62781,7 @@ bool ModMain::QueueLocalStoryEventForHook(
 
     const bool classifiedStoryKind =
         eventKind >= CoopProtocol::kStoryEventGrantKeycard &&
-        eventKind <= CoopProtocol::kStoryEventCoralQuestScan;
+        eventKind <= CoopProtocol::kStoryEventGatheringEchoesSample;
     const std::string coverageStoryDetail = reason && reason[0]
         ? std::string(reason)
         : "story_kind_" + std::to_string(eventKind);
@@ -62995,6 +63420,10 @@ void ModMain::OnLocalAreaObjectInteractiveObjectStateChanged(
             "_reason_" + StatusToken(guardReason.empty() ? std::string("-") : guardReason);
         return;
     }
+    // Replaying the press would run another player's local proximity check.
+    if (IsDeepStorageVoiceBoxActivation(eventKind, guid))
+        return;
+
     if (CoopPtrHygiene::Enabled())
     {
         char extra[96];
@@ -65826,6 +66255,12 @@ bool ModMain::ApplyAreaObjectWorldItemRemoved(uint64_t targetGuid, std::string& 
 
 bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail, uint64_t* doorOpenConfirmationGuid)
 {
+    if (IsDeepStorageVoiceBoxActivation(packet.eventKind, packet.targetGuid))
+    {
+        detail = "local_only_deep_storage_voice_box";
+        return true;
+    }
+
     if (packet.eventKind == CoopProtocol::kAreaObjectEventNpcPerformedNotice)
     {
         if (packet.value > 1 || !gEnv || !gEnv->pEntitySystem)
@@ -68505,6 +68940,28 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
         return true;
     }
 
+    if (packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample)
+    {
+        const int bit = GatheringEchoesSampleBit(packet.targetId);
+        if (!bit || packet.count != 1)
+        {
+            detail = "invalid_gathering_echoes_sample_" + std::to_string(packet.targetId);
+            return false;
+        }
+        if ((m_gatheringEchoesSamples & bit) != 0)
+        {
+            detail = "already_gathering_echoes_sample";
+            return true;
+        }
+        if (!RecordGatheringEchoesSample(packet.targetId, true))
+        {
+            detail = "gathering_echoes_graph_not_ready";
+            return false;
+        }
+        detail = "applied_gathering_echoes_sample";
+        return true;
+    }
+
     ArkPlayer* player = ArkPlayer::GetInstancePtr();
     if (!player)
     {
@@ -69256,11 +69713,28 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
 
     if (packet.eventKind == CoopProtocol::kStoryEventRemoteEvent)
     {
+        if (packet.targetId == kDeepStorageVoiceUnlockEventId &&
+            (packet.levelId != m_localLevelId || !IsKnownSameLevel(m_localLevelName, kDeepStorageEntranceLevel)))
+        {
+            detail = "deep_storage_voice_unlock_wrong_level";
+            return false;
+        }
+
         const StoryRemoteEventWhitelistEntry* entry = FindStoryRemoteEventById(packet.targetId);
         if (!entry)
         {
             detail = "remote_event_not_whitelisted_" + std::to_string(packet.targetId);
             return false;
+        }
+
+        const uint32_t requestedCount = packet.count > 0
+            ? static_cast<uint32_t>(packet.count)
+            : 1u;
+        const uint32_t beforeCount = m_storyRemoteEventCounts[packet.targetId];
+        if (packet.targetId == kDeepStorageVoiceUnlockEventId && beforeCount != 0)
+        {
+            detail = "already_applied_deep_storage_voice_unlock";
+            return true;
         }
 
         CArkFlowGraphManager* manager = GetStoryFlowGraphManagerForCoop();
@@ -69269,11 +69743,6 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
             detail = "missing_flowgraph_manager";
             return false;
         }
-
-        const uint32_t requestedCount = packet.count > 0
-            ? static_cast<uint32_t>(packet.count)
-            : 1u;
-        const uint32_t beforeCount = m_storyRemoteEventCounts[packet.targetId];
         std::string reason;
         bool ok = false;
         if (entry->name && *entry->name)
@@ -69879,9 +70348,16 @@ void ModMain::FlushPendingStoryEvents()
     for (const auto& pending : std::exchange(m_pendingStoryEvents, {}))
     {
         if (waitingForArea(pending))
+        {
             m_pendingStoryEvents.push_back(pending);
+        }
         else
+        {
+            const uint16_t previousRetryCount = m_activePendingStoryRetryCount;
+            m_activePendingStoryRetryCount = pending.retryCount;
             HandleStoryEvent(pending.packet);
+            m_activePendingStoryRetryCount = previousRetryCount;
+        }
     }
 }
 
@@ -69967,13 +70443,14 @@ void ModMain::HandleStoryEvent(
         return pending.packet.levelId == packet.levelId && pending.packet.worldEpoch == packet.worldEpoch;
     };
     const bool cargoArrivalSeed = IsCargoArrivalCatchup(packet);
-    // Once an area has catch-up work, keep its subsequent native journal writes in order.
-    const bool keepUntilArea = journalUpdate && (cargoArrivalSeed ||
-        IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId) ||
-        std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
-        {
-            return pending.keepUntilArea && sameAreaAndWorld(pending);
-        }));
+    // Keep Cargo's subsequent native journal writes in order once its catch-up starts.
+    const bool keepUntilArea = IsDeepStorageVoiceUnlock(packet.eventKind, packet.targetId, packet.levelId) ||
+        (journalUpdate && packet.levelId == HashNormalizedLevelName(kCargoBayLevel) && (cargoArrivalSeed ||
+            IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId) ||
+            std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
+            {
+                return pending.keepUntilArea && sameAreaAndWorld(pending);
+            })));
     if (journalUpdate && !loading && otherArea && !keepUntilArea)
     {
         // Ignore locally without preventing the host from relaying to a
@@ -69990,8 +70467,10 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    const bool defer = ((sharedAccessGrant || cargoBayEarlyExit || journalUpdate) && loading) ||
-        ((journalUpdate || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
+    const bool gatheringEchoesSample =
+        packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
+    const bool defer = ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || journalUpdate) && loading) ||
+        ((journalUpdate || gatheringEchoesSample || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
     if (defer && keepUntilArea)
     {
         const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
@@ -70012,8 +70491,9 @@ void ModMain::HandleStoryEvent(
             m_pendingStoryEvents.end());
     if (defer)
     {
-        m_pendingStoryEvents.push_back({packet, keepUntilArea});
+        m_pendingStoryEvents.push_back({packet, keepUntilArea, 0});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
+            gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
             cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
@@ -70085,6 +70565,55 @@ void ModMain::HandleStoryEvent(
 
     if (!applied)
     {
+        static constexpr uint16_t kMaxPendingStoryApplyRetries = 300;
+        const bool retryableDeepStorageVoiceUnlock =
+            IsDeepStorageVoiceUnlock(packet.eventKind, packet.targetId, packet.levelId) &&
+            packet.levelId == m_localLevelId &&
+            packet.worldEpoch == m_localWorldEpoch &&
+            (detail == "missing_flowgraph_manager" ||
+             detail.find("registered_story_remote_event_not_found") != std::string::npos ||
+             detail.find("missing_flow_system") != std::string::npos ||
+             detail.find("missing_flow_graph_manager") != std::string::npos);
+        const bool retryableGatheringEchoesSample =
+            gatheringEchoesSample &&
+            packet.worldEpoch == m_localWorldEpoch &&
+            detail == "gathering_echoes_graph_not_ready";
+        if ((retryableDeepStorageVoiceUnlock || retryableGatheringEchoesSample) &&
+            m_activePendingStoryRetryCount < kMaxPendingStoryApplyRetries)
+        {
+            const auto alreadyPending = std::find_if(
+                m_pendingStoryEvents.begin(),
+                m_pendingStoryEvents.end(),
+                [&packet](const PendingStoryEvent& pending)
+                {
+                    return pending.packet.worldEpoch == packet.worldEpoch &&
+                        ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
+                         (pending.packet.eventKind == packet.eventKind &&
+                          pending.packet.targetId == packet.targetId &&
+                          pending.packet.levelId == packet.levelId));
+                });
+            if (alreadyPending == m_pendingStoryEvents.end())
+            {
+                m_pendingStoryEvents.push_back({
+                    packet,
+                    keepUntilArea,
+                    static_cast<uint16_t>(m_activePendingStoryRetryCount + 1u)});
+            }
+            m_lastStoryEvent =
+                "deferred_story_event_retry_" +
+                std::to_string(packet.eventId) +
+                "_kind_" +
+                std::to_string(packet.eventKind) +
+                "_target_" +
+                std::to_string(packet.targetId) +
+                "_attempt_" +
+                std::to_string(m_activePendingStoryRetryCount + 1u) +
+                "_detail_" + StatusToken(detail);
+            if (m_activePendingStoryRetryCount == 0)
+                LogCoop(m_lastStoryEvent);
+            return;
+        }
+
         const bool missingDialogueSpeaker =
             packet.eventKind ==
                 CoopProtocol::kStoryEventResponseRuleUsed &&

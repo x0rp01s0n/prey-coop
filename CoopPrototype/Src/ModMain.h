@@ -1712,6 +1712,9 @@ public:
     void SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer);
     void ResetCoralQuestScans(ArkObjectiveComponent* component);
     bool RecordCoralQuestScan(uint64_t markerGuid, bool remote);
+    void SerializeGatheringEchoesSamples(ArkObjectiveComponent* component, TSerialize serializer);
+    void ResetGatheringEchoesSamples(ArkObjectiveComponent* component);
+    bool RecordGatheringEchoesSample(uint64_t sampleId, bool remote);
     bool OnLocalMainLiftOutageRemoteEvent(uint64_t id, const char* name);
     void OnLocalStoryUtilityStateChanged(ArkUtilityComponent* component, uint16_t eventKind, uint64_t id, bool value, bool changed, const char* reason);
     void OnLocalStoryReadableCollected(void* component, uint16_t eventKind, uint64_t id, bool changed, const char* reason);
@@ -3537,12 +3540,15 @@ private:
     struct PendingStoryEvent
     {
         CoopProtocol::StoryEventPacket packet;
-        bool keepUntilArea;
+        bool keepUntilArea = false;
+        uint16_t retryCount = 0;
     };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
+    uint16_t m_activePendingStoryRetryCount = 0;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;
+    int m_gatheringEchoesSamples = 0;
     uint32_t m_cargoBayExitReplayEpoch = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
