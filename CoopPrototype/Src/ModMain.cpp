@@ -15177,8 +15177,27 @@ static bool ArkPsiThermalBlast_TriggerExplosion_Hook(CArkPsiThermalBlast* blast,
 static void PhysicsActionImpulseFlow_ProcessEvent_Hook(
     IFlowNode* node, IFlowNode::EFlowEvent event, IFlowNode::SActivationInfo* info)
 {
-    if (gMod && event == IFlowNode::eFE_Activate && info && info->pEntity && IsPortActive(info, 0))
-        gMod->NoteScriptedCorpseImpulse(*info->pEntity);
+    if (gMod && event == IFlowNode::eFE_Activate && info)
+    {
+        IEntity* targetEntity = nullptr;
+        bool activatePort = false;
+        if (TryGuardedCall(
+                "PhysicsActionImpulseFlow ProcessEvent activate check",
+                [info, &targetEntity]()
+                {
+                    if (!info->pEntity || !info->pInputPorts)
+                        return false;
+                    targetEntity = info->pEntity;
+                    return IsPortActive(info, 0);
+                },
+                activatePort,
+                nullptr) &&
+            activatePort &&
+            targetEntity)
+        {
+            gMod->NoteScriptedCorpseImpulse(*targetEntity);
+        }
+    }
     s_hookPhysicsActionImpulseFlow.InvokeOrig(node, event, info);
 }
 
@@ -15758,11 +15777,28 @@ static void ArkNpcAbilityManager_RemoveAbility_TransitionGuard_Hook(
 static void ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook(void* manager, ArkNpc* npc)
 {
     // Native unregister treats the second registry's end marker as an owner when both lookups miss.
-    if (gMod && gMod->ShouldGuardArkNpcAbilityOwnerRemoval() &&
-        !s_funcArkNpcAbilityManagerFindRegisteredNpc(manager, npc))
+    if (gMod && gMod->ShouldGuardArkNpcAbilityOwnerRemoval())
     {
-        LogCoop("skipped native NPC ability-owner unregister: NPC not registered");
-        return;
+        void* registeredNpc = nullptr;
+        std::string guardReason;
+        const bool lookupOk =
+            manager &&
+            TryGuardedCall(
+                "ArkNpcAbilityManager::FindRegisteredNpc transition guard",
+                [manager, npc]()
+                {
+                    return s_funcArkNpcAbilityManagerFindRegisteredNpc(manager, npc);
+                },
+                registeredNpc,
+                &guardReason);
+        if (!lookupOk || !registeredNpc)
+        {
+            const char* reason = !manager
+                ? "manager_missing"
+                : (!lookupOk ? guardReason.c_str() : "npc_not_registered");
+            gMod->RecordSkippedArkNpcAbilityOwnerUnregister(manager, npc, reason);
+            return;
+        }
     }
 
     s_hookArkNpcAbilityManagerUnregisterNpc.InvokeOrig(manager, npc);
@@ -21771,10 +21807,18 @@ static void ArkOperatorDispenser_SetState_Hook(ArkOperatorDispenser* dispenser, 
     // Let SetLocked notify the flowgraph and change the lock. Vanilla selects the
     // idle state after egress; changing it now would cancel the movement callbacks.
     if (dispenser && dispenser == s_applyingRemoteDispenserLock &&
-        dispenser->m_state == EArkDispenserState::Processing &&
         (state == EArkDispenserState::Locked || state == EArkDispenserState::Unlocked))
     {
-        return;
+        EArkDispenserState currentState = EArkDispenserState::Invalid;
+        if (TryReadArkOperatorDispenserState(
+                dispenser,
+                currentState,
+                "area object operator dispenser remote lock state check",
+                nullptr) &&
+            currentState == EArkDispenserState::Processing)
+        {
+            return;
+        }
     }
 
     if (IsLocalOperatorDispenserState(state))
@@ -21817,9 +21861,22 @@ static void ArkOperatorDispenser_MovementDesireCallback_Hook(
 {
     const bool fulfilled = event == EArkNpcMovementDesireCallbackEvent::fulfilled;
     const bool failed = event == EArkNpcMovementDesireCallbackEvent::failed;
-    const int index = dispenser && (fulfilled || failed) ? dispenser->m_spawningIndex : -1;
-    const EntityId operatorId = index >= 0 && static_cast<size_t>(index) < dispenser->m_spawnedOperators.size()
-        ? dispenser->m_spawnedOperators[index].m_operatorId : INVALID_ENTITYID;
+    int index = -1;
+    EntityId operatorId = INVALID_ENTITYID;
+    if (dispenser && (fulfilled || failed))
+    {
+        TryGuardedCall(
+            "operator dispenser movement callback pre-read",
+            [dispenser, &index]()
+            {
+                index = dispenser->m_spawningIndex;
+                return index >= 0 && static_cast<size_t>(index) < dispenser->m_spawnedOperators.size()
+                    ? dispenser->m_spawnedOperators[index].m_operatorId
+                    : INVALID_ENTITYID;
+            },
+            operatorId,
+            nullptr);
+    }
     const bool trace = operatorId != INVALID_ENTITYID && gMod && gMod->ShouldTraceNativeNpcSpawn() &&
         gEnv && gEnv->pEntitySystem;
     if (trace)
@@ -21829,16 +21886,41 @@ static void ArkOperatorDispenser_MovementDesireCallback_Hook(
     s_hookArkOperatorDispenserMovementDesireCallback.InvokeOrig(dispenser, event);
 
     // The first fulfilled waypoint can just align the operator inside the dispenser.
-    if (gMod && fulfilled && operatorId != INVALID_ENTITYID &&
-        static_cast<size_t>(index) < dispenser->m_spawnedOperators.size())
+    if (gMod && dispenser && (fulfilled || failed) && operatorId != INVALID_ENTITYID && index >= 0)
     {
-        const auto& slot = dispenser->m_spawnedOperators[index];
-        if (slot.m_operatorId == operatorId && slot.m_bExited)
+        bool exitCompleted = false;
+        bool failedCleared = false;
+        TryGuardedCall(
+            "operator dispenser movement callback post-read",
+            [dispenser, index, operatorId, fulfilled, failed, &failedCleared]()
+            {
+                if (fulfilled && static_cast<size_t>(index) < dispenser->m_spawnedOperators.size())
+                {
+                    const auto& slot = dispenser->m_spawnedOperators[index];
+                    if (slot.m_operatorId == operatorId && slot.m_bExited)
+                        return true;
+                }
+                if (failed)
+                {
+                    const bool slotCleared =
+                        dispenser->m_spawningIndex != index ||
+                        dispenser->m_state != EArkDispenserState::Processing ||
+                        static_cast<size_t>(index) >= dispenser->m_spawnedOperators.size() ||
+                        dispenser->m_spawnedOperators[index].m_operatorId != operatorId ||
+                        dispenser->m_spawnedOperators[index].m_bExited;
+                    if (slotCleared)
+                        failedCleared = true;
+                }
+                return false;
+            },
+            exitCompleted,
+            nullptr);
+        if (exitCompleted || failedCleared)
         {
             gMod->OnOperatorDispenserExitCompletedForHook(operatorId);
             if (trace)
                 gMod->RecordNativeNpcSpawnTrace("ArkOperatorDispenser::ExitCompleted",
-                    gEnv->pEntitySystem->GetEntity(operatorId), "slot_exited");
+                    gEnv->pEntitySystem->GetEntity(operatorId), exitCompleted ? "slot_exited" : "failed_cleared");
         }
     }
 }
@@ -26537,6 +26619,7 @@ void ModMain::ResetRuntimeWorldRefsForLoad(const char* reason)
     m_enemyNetIdsByEntity.clear();
     m_enemyStableSpawnIdsByEntity.clear();
     m_nativeDispensingOperators.clear();
+    m_liveExamEntered = false;
     m_enemyRaisedFromCorpseSourcesByEntity.clear();
     m_enemyEthericDoppelgangerSourcesByEntity.clear();
     m_enemyEthericDoppelgangerGenerationsByEntity.clear();
@@ -31627,6 +31710,24 @@ void ModMain::RecordSkippedArkNpcAbilityOwnerRemoval(
         << " manager=" << PointerHex(manager)
         << " owner=0x" << std::hex << std::uppercase << ownerKey
         << " ability=" << PointerHex(ability)
+        << " reason=" << (reason && reason[0] ? reason : "unknown");
+    m_lastArkNpcAbilityOwnerRemovalGuardEvent = out.str();
+    LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
+}
+
+void ModMain::RecordSkippedArkNpcAbilityOwnerUnregister(
+    const void* manager,
+    const void* npc,
+    const char* reason)
+{
+    ++m_arkNpcAbilityOwnerRemovalGuardSkips;
+    std::ostringstream out;
+    out
+        << "skipped ArkNpcAbilityManager::UnregisterNpc during transition"
+        << " count=" << m_arkNpcAbilityOwnerRemovalGuardSkips
+        << " checks=" << m_arkNpcAbilityOwnerRemovalGuardChecks
+        << " manager=" << PointerHex(manager)
+        << " npc=" << PointerHex(npc)
         << " reason=" << (reason && reason[0] ? reason : "unknown");
     m_lastArkNpcAbilityOwnerRemovalGuardEvent = out.str();
     LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
@@ -38062,12 +38163,16 @@ bool ModMain::TryAutoReengageAfterLoadingScreen()
         gEnv->pGame->GetIGameFramework()->PauseGame(false, true, 0, false);
     if (gEnv && gEnv->pGame)
         gEnv->pGame->RequestPause(false);
-    if (m_autoSkipAfterLoadingScreenRequested)
     {
-        // Autoskip bypasses the native menu exit that normally disables this preset.
+        // Direct continue bypasses the native menu exit that normally disables this preset.
         constexpr uint64_t kMenuPauseEffectId = 9805661808544907835ull;
         if (auto* postEffects = g_pGame->m_pArkPostEffectManager.get())
-            postEffects->DisableEffect(kMenuPauseEffectId, false);
+        {
+            TryGuardedVoidCall(
+                "auto loading screen skip DisableEffect",
+                [postEffects]() { postEffects->DisableEffect(kMenuPauseEffectId, false); },
+                nullptr);
+        }
     }
     if (ArkPlayer::GetInstancePtr())
     {
@@ -53536,6 +53641,7 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
     m_applyingRemoteStoryEvent = false;
+    m_liveExamEntered = false;
 }
 
 void ModMain::ResetAreaObjectEventState(const char* lastEvent, bool preserveAreaDrops)
@@ -54724,6 +54830,7 @@ void ModMain::StopNetwork()
     ResetRemoteEnemyMirrorPhysics("network stop");
     m_enemyNetIdsByEntity.clear();
     m_enemyStableSpawnIdsByEntity.clear();
+    m_nativeDispensingOperators.clear();
     m_enemyRaisedFromCorpseSourcesByEntity.clear();
     m_enemyEthericDoppelgangerSourcesByEntity.clear();
     m_enemyEthericDoppelgangerGenerationsByEntity.clear();
@@ -61323,35 +61430,114 @@ void ModMain::OnLocalStoryRosterStateChanged(
 
 void ModMain::RestoreLiveExamWeaverBinding()
 {
-    if (!gEnv || !gEnv->pEntitySystem)
-        return;
-    auto* child = gEnv->pEntitySystem->FindEntityByName(kLiveExamWeaverName);
-    const auto* archetype = child ? child->GetArchetype() : nullptr;
-    if (!archetype || archetype->GetId() != kWeaverArchetypeId)
+    if (m_networkMode == CoopNetworkMode::Off || !gEnv || !gEnv->pEntitySystem)
         return;
 
-    m_enemyStableSpawnIdsByEntity[child->GetId()] = kLiveExamSpawnerGuid;
+    IEntity* child = nullptr;
+    if (!TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding FindEntityByName",
+            []() { return gEnv->pEntitySystem->FindEntityByName(kLiveExamWeaverName); },
+            child,
+            nullptr) ||
+        !child)
+    {
+        return;
+    }
+
+    const IEntityArchetype* archetype = nullptr;
+    uint64_t archetypeId = 0;
+    if (!TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding GetArchetype",
+            [child]() { return child->GetArchetype(); },
+            archetype,
+            nullptr) ||
+        !archetype ||
+        !TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding archetype GetId",
+            [archetype]() { return archetype->GetId(); },
+            archetypeId,
+            nullptr) ||
+        archetypeId != kWeaverArchetypeId)
+    {
+        return;
+    }
+
+    EntityId childId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "Live Examination RestoreLiveExamWeaverBinding GetId",
+            [child]() { return child->GetId(); },
+            childId,
+            nullptr) ||
+        childId == INVALID_ENTITYID)
+    {
+        return;
+    }
+
+    m_enemyStableSpawnIdsByEntity[childId] = kLiveExamSpawnerGuid;
     m_liveExamEntered = true;
 }
 
 void ModMain::OnLiveExamWeaverSpawned(IEntity& entity, const Vec3& spawnPosition)
 {
-    if (!gEnv || !gEnv->pEntitySystem)
+    if (m_networkMode == CoopNetworkMode::Off || !gEnv || !gEnv->pEntitySystem)
         return;
+
     auto* entities = gEnv->pEntitySystem;
-    auto* spawner = entities->GetEntity(entities->FindEntityByGuid(kLiveExamSpawnerGuid));
-    if (!spawner || (spawner->GetWorldPos() - spawnPosition).GetLengthSquared() > 0.01f)
+    IEntity* spawner = nullptr;
+    if (!TryGuardedCall(
+            "Live Examination OnLiveExamWeaverSpawned FindSpawner",
+            [entities]() -> IEntity*
+            {
+                const EntityId spawnerId = entities->FindEntityByGuid(static_cast<EntityGUID>(kLiveExamSpawnerGuid));
+                return spawnerId != INVALID_ENTITYID ? entities->GetEntity(spawnerId) : nullptr;
+            },
+            spawner,
+            nullptr) ||
+        !spawner)
+    {
         return;
+    }
+
+    Vec3 spawnerPos(ZERO);
+    if (!TryGuardedCall(
+            "Live Examination OnLiveExamWeaverSpawned spawner GetWorldPos",
+            [spawner]() { return spawner->GetWorldPos(); },
+            spawnerPos,
+            nullptr) ||
+        (spawnerPos - spawnPosition).GetLengthSquared() > 0.01f)
+    {
+        return;
+    }
+
+    EntityId entityId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "Live Examination OnLiveExamWeaverSpawned entity GetId",
+            [&entity]() { return entity.GetId(); },
+            entityId,
+            nullptr) ||
+        entityId == INVALID_ENTITYID)
+    {
+        return;
+    }
 
     // The graph binds the Weaver by entity ID. Its name survives a native
     // save/load even though the spawner's runtime child ID does not.
-    entity.SetName(kLiveExamWeaverName);
-    m_enemyStableSpawnIdsByEntity[entity.GetId()] = kLiveExamSpawnerGuid;
+    TryGuardedVoidCall(
+        "Live Examination OnLiveExamWeaverSpawned entity SetName",
+        [&entity]() { entity.SetName(kLiveExamWeaverName); },
+        nullptr);
+    m_enemyStableSpawnIdsByEntity[entityId] = kLiveExamSpawnerGuid;
     if (m_liveExamEntered)
         return;
-    m_liveExamEntered = true;
-    QueueLocalStoryEventForHook(
-        CoopProtocol::kStoryEventLiveExamEntered, kLiveExamTriggerGuid, 1, 0, "native Live Examination entry");
+    if (QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventLiveExamEntered,
+            kLiveExamTriggerGuid,
+            1,
+            0,
+            "native Live Examination entry"))
+    {
+        m_liveExamEntered = true;
+    }
 }
 
 bool ModMain::QueueLocalStoryEventForHook(
@@ -64010,14 +64196,41 @@ bool ModMain::IsNativeOperatorDispensing(EntityId operatorId) const
         return false;
 
     const auto& binding = pending->second;
-    ArkOperatorDispenser* dispenser = GetArkOperatorDispenserExtensionFromEntity(
-        gEnv->pEntitySystem->GetEntity(binding.dispenserId));
-    if (!dispenser || dispenser->m_state != EArkDispenserState::Processing ||
-        binding.slotIndex >= dispenser->m_spawnedOperators.size())
+    ArkOperatorDispenser* dispenser = nullptr;
+    if (!TryGuardedCall(
+            "operator dispenser dispensing lookup",
+            [&binding]()
+            {
+                return GetArkOperatorDispenserExtensionFromEntity(
+                    gEnv->pEntitySystem->GetEntity(binding.dispenserId));
+            },
+            dispenser,
+            nullptr) ||
+        !dispenser)
+    {
         return false;
+    }
 
-    const auto& slot = dispenser->m_spawnedOperators[binding.slotIndex];
-    return slot.m_operatorId == operatorId && slot.m_bDispensed && !slot.m_bExited;
+    bool dispensing = false;
+    if (!TryGuardedCall(
+            "operator dispenser dispensing state read",
+            [dispenser, &binding, operatorId]()
+            {
+                if (dispenser->m_state != EArkDispenserState::Processing ||
+                    dispenser->m_spawningIndex != static_cast<int>(binding.slotIndex) ||
+                    binding.slotIndex >= dispenser->m_spawnedOperators.size())
+                {
+                    return false;
+                }
+                const auto& slot = dispenser->m_spawnedOperators[binding.slotIndex];
+                return slot.m_operatorId == operatorId && slot.m_bDispensed && !slot.m_bExited;
+            },
+            dispensing,
+            nullptr))
+    {
+        return false;
+    }
+    return dispensing;
 }
 
 void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
@@ -64029,16 +64242,31 @@ void ModMain::RegisterOperatorDispenserAssignedOperatorForHook(
     if (!dispenser || operatorId == INVALID_ENTITYID || slotIndex < 0 || !gEnv || !gEnv->pEntitySystem)
         return;
 
-    if (static_cast<size_t>(slotIndex) < dispenser->m_spawnedOperators.size())
+    bool slotMatchesOperator = false;
+    bool slotDispensing = false;
+    EntityId dispenserEntityId = INVALID_ENTITYID;
+    if (TryGuardedCall(
+            "operator dispenser assigned slot read",
+            [dispenser, operatorId, slotIndex, &slotDispensing, &dispenserEntityId]()
+            {
+                if (static_cast<size_t>(slotIndex) >= dispenser->m_spawnedOperators.size())
+                    return false;
+                const auto& slot = dispenser->m_spawnedOperators[slotIndex];
+                if (slot.m_operatorId != operatorId)
+                    return false;
+                slotDispensing = slot.m_bDispensed && !slot.m_bExited;
+                if (slotDispensing)
+                    dispenserEntityId = dispenser->GetEntityId();
+                return true;
+            },
+            slotMatchesOperator,
+            nullptr) &&
+        slotMatchesOperator)
     {
-        const auto& slot = dispenser->m_spawnedOperators[slotIndex];
-        if (slot.m_operatorId == operatorId)
-        {
-            if (slot.m_bDispensed && !slot.m_bExited)
-                m_nativeDispensingOperators[operatorId] = {dispenser->GetEntityId(), static_cast<size_t>(slotIndex)};
-            else
-                m_nativeDispensingOperators.erase(operatorId);
-        }
+        if (slotDispensing && dispenserEntityId != INVALID_ENTITYID)
+            m_nativeDispensingOperators[operatorId] = {dispenserEntityId, static_cast<size_t>(slotIndex)};
+        else
+            m_nativeDispensingOperators.erase(operatorId);
     }
 
     std::string stableDetail;
@@ -67978,8 +68206,25 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
         }
 
         auto* entities = gEnv->pEntitySystem;
-        auto* trigger = entities->GetEntity(entities->FindEntityByGuid(kLiveExamTriggerGuid));
-        auto* script = trigger ? trigger->GetScriptTable() : nullptr;
+        IEntity* trigger = nullptr;
+        IScriptTable* script = nullptr;
+        TryGuardedCall(
+            "Live Examination trigger lookup",
+            [entities]() -> IEntity*
+            {
+                const EntityId triggerId = entities->FindEntityByGuid(static_cast<EntityGUID>(kLiveExamTriggerGuid));
+                return triggerId != INVALID_ENTITYID ? entities->GetEntity(triggerId) : nullptr;
+            },
+            trigger,
+            nullptr);
+        if (trigger)
+        {
+            TryGuardedCall(
+                "Live Examination trigger GetScriptTable",
+                [trigger]() { return trigger->GetScriptTable(); },
+                script,
+                nullptr);
+        }
         if (!script)
         {
             detail = "missing_live_exam_trigger";
@@ -68721,6 +68966,14 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
+    if (packet.eventKind == CoopProtocol::kStoryEventLiveExamEntered && otherArea)
+    {
+        // Ignore locally without incrementing m_droppedStoryEventPackets so the
+        // Host still relays to same-area peers in Psychotronics.
+        m_lastStoryEvent = "skip_live_exam_entered_other_area";
+        return;
+    }
+
     if ((travelSafeStory && loading) ||
         (journalUpdate && !IsGameReady()) || (otherArea && keepUntilArea))
     {
@@ -68886,7 +69139,13 @@ void ModMain::FinalizeAppliedAreaObjectEvent(
 {
     if (packet.eventId != 0)
         m_appliedAreaObjectEventIds.insert(packet.eventId);
-    m_areaObjectJournal.Record(m_localLevelName, packet);
+    const bool skipJournalRecord =
+        packet.eventKind == CoopProtocol::kAreaObjectEventOperatorDispenserState &&
+        (IsLocalOperatorDispenserState(static_cast<EArkDispenserState>(packet.value)) ||
+            detail.rfind("ignored_local_operator_dispenser_state_", 0) == 0 ||
+            detail.rfind("kept_local_operator_dispenser_spawn_guid_", 0) == 0);
+    if (!skipJournalRecord)
+        m_areaObjectJournal.Record(m_localLevelName, packet);
     m_areaObjectRevision = std::max(
         m_areaObjectRevision,
         packet.postVersion != 0 ? packet.postVersion : m_areaObjectRevision + 1);
@@ -89987,6 +90246,25 @@ void ModMain::TickClientAreaAuthority(float frameTime)
                 BeginAreaJournalTransfer("client area authority handoff to returning host", m_localLevelName);
             }
 
+            ClearAllRemoteEnemyMovementDesires("client area authority handoff");
+            if (!m_saveLoadGuardActive && !m_arkLevelTransitionLoadActive && !m_runtimeTransitionCleanupPrepared)
+                ResetRemoteEnemyMirrorPhysics("client area authority handoff");
+            m_enemyPuppets.clear();
+            m_enemyNetIdsByEntity.clear();
+            for (auto it = m_enemyStableSpawnIdsByEntity.begin(); it != m_enemyStableSpawnIdsByEntity.end(); )
+            {
+                const bool preserve =
+                    it->second == kLiveExamSpawnerGuid ||
+                    m_nativeDispensingOperators.count(it->first) != 0;
+                if (preserve)
+                    ++it;
+                else
+                    it = m_enemyStableSpawnIdsByEntity.erase(it);
+            }
+            m_enemyAuthorities.clear();
+            m_enemyRosterByNetId.clear();
+            m_enemyLocomotionLastSequences.clear();
+
             m_clientAreaAuthorityActive = false;
             m_clientLocalAreaEnteredByTransitionLevel.clear();
             m_lastAreaAuthorityEvent = "client local area authority inactive";
@@ -90323,6 +90601,9 @@ void ModMain::CullClientLocalEnemies()
 
         const auto stable = m_enemyStableSpawnIdsByEntity.find(entityId);
         if (stable != m_enemyStableSpawnIdsByEntity.end() && stable->second == kLiveExamSpawnerGuid)
+            continue;
+
+        if (IsNativeOperatorDispensing(entityId))
             continue;
 
         entitiesToRemove.push_back(entityId);

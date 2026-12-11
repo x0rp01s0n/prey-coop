@@ -314,6 +314,10 @@ public:
         uint64_t ownerKey,
         const void* ability,
         const char* reason);
+    void RecordSkippedArkNpcAbilityOwnerUnregister(
+        const void* manager,
+        const void* npc,
+        const char* reason);
     bool IsPostLoadNativeQuarantineActive() const;
     bool ShouldBypassArkNpcAbilityPerformHook() const;
     bool IsRuntimeTransitionCleanupPrepared() const { return m_runtimeTransitionCleanupPrepared; }

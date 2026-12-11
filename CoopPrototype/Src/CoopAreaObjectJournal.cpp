@@ -307,7 +307,11 @@ bool CoopAreaObjectJournal::ReplayLevelJsonl(
         }
         ++stats.applied;
         stats.last = detail.empty() ? "applied" : detail;
-        Record(rowLevel, packet);
+        if (detail.rfind("ignored_local_operator_dispenser_state_", 0) != 0 &&
+            detail.rfind("kept_local_operator_dispenser_spawn_guid_", 0) != 0)
+        {
+            Record(rowLevel, packet);
+        }
     }
     return input.eof() && stats.rejected == 0;
 }
