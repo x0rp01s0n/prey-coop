@@ -268,6 +268,7 @@ constexpr uint16_t kStoryEventFlagShowHud = 1u << 1;
 constexpr uint16_t kStoryEventFlagResponseWriteback = 1u << 2;
 constexpr uint16_t kStoryEventFlagResponseConversation = 1u << 3;
 constexpr uint16_t kStoryEventFlagResponseComplete = 1u << 4;
+constexpr uint16_t kStoryEventFlagCargoBayEarlyExit = 1u << 7;
 constexpr uint16_t kAreaObjectEventDoorOpen = 1;
 constexpr uint16_t kAreaObjectEventDoorLocked = 2;
 constexpr uint16_t kAreaObjectEventDoorPowered = 3;

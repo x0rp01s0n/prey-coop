@@ -63,6 +63,12 @@ int main(int argc, char** argv)
     assert(replay.ReplayLevelJsonl(path, "hardware", check, stats));
     assert(stats.applied == 1 && stats.rejected == 0);
 
+    auto exportJsonl = [](const CoopAreaObjectJournal& source) {
+        std::ostringstream out;
+        assert(source.ExportLevelJsonl("hardware", out));
+        return out.str();
+    };
+
     auto newer = open;
     ++newer.eventId;
     ++newer.postVersion;
@@ -71,23 +77,72 @@ int main(int argc, char** argv)
     assert(replay.Record("hardware", newer));
     assert(replay.ReplayLevelJsonl(path, "hardware", [](const auto&, auto&) { return false; }, stats));
     assert(stats.duplicates == 1 && stats.applied == 0 && stats.rejected == 0);
-
-    // A different object, author, save, or world does not share the revision order.
-    for (auto outsideScope : { &AreaObjectEventPacket::targetGuid, &AreaObjectEventPacket::sourcePeerHash,
-        &AreaObjectEventPacket::hostSaveKeyHash })
     {
-        auto unrelated = newer;
-        ++(unrelated.*outsideScope);
+        const std::string jsonl = exportJsonl(replay);
+        assert(replay.GetEntryCount() == 1);
+        assert(jsonl.find("\"eventId\":" + std::to_string(newer.eventId) + ",") != std::string::npos);
+        assert(jsonl.find("\"postVersion\":" + std::to_string(newer.postVersion) + ",") != std::string::npos);
+        assert(jsonl.find("\"value\":0,") != std::string::npos);
+    }
+
+    // A newer live update from another peer shares the same Lamport postVersion
+    // clock in the same world and save, so neither replay nor Record may rewind.
+    auto newerOtherPeer = newer;
+    ++newerOtherPeer.sourcePeerHash;
+    ++newerOtherPeer.eventId;
+    replay.Reset();
+    assert(replay.Record("hardware", newerOtherPeer));
+    assert(replay.ReplayLevelJsonl(path, "hardware", [](const auto&, auto&) { return false; }, stats));
+    assert(stats.duplicates == 1 && stats.applied == 0 && stats.rejected == 0);
+    assert(replay.Record("hardware", open));
+    {
+        const std::string jsonl = exportJsonl(replay);
+        assert(replay.GetEntryCount() == 1);
+        assert(jsonl.find("\"eventId\":" + std::to_string(newerOtherPeer.eventId) + ",") != std::string::npos);
+        assert(jsonl.find("\"sourcePeerHash\":" + std::to_string(newerOtherPeer.sourcePeerHash) + ",") != std::string::npos);
+        assert(jsonl.find("\"postVersion\":" + std::to_string(newerOtherPeer.postVersion) + ",") != std::string::npos);
+        assert(jsonl.find("\"value\":0,") != std::string::npos);
+    }
+
+    // A different object, save, or world does not share the revision order, and
+    // replaying an accepted row must keep m_entries consistent with the world.
+    {
+        auto otherObject = newer;
+        ++otherObject.targetGuid;
         replay.Reset();
-        assert(replay.Record("hardware", unrelated));
+        assert(replay.Record("hardware", otherObject));
         assert(replay.ReplayLevelJsonl(path, "hardware", check, stats));
-        assert(stats.applied == 1 && stats.duplicates == 0);
+        assert(stats.applied == 1 && stats.duplicates == 0 && stats.rejected == 0);
+        const std::string jsonl = exportJsonl(replay);
+        assert(replay.GetEntryCount() == 2);
+        assert(jsonl.find("\"targetGuid\":" + std::to_string(open.targetGuid) + ",") != std::string::npos);
+        assert(jsonl.find("\"targetGuid\":" + std::to_string(otherObject.targetGuid) + ",") != std::string::npos);
+    }
+    {
+        auto otherSave = newer;
+        ++otherSave.hostSaveKeyHash;
+        replay.Reset();
+        assert(replay.Record("hardware", otherSave));
+        assert(replay.ReplayLevelJsonl(path, "hardware", check, stats));
+        assert(stats.applied == 1 && stats.duplicates == 0 && stats.rejected == 0);
+        const std::string jsonl = exportJsonl(replay);
+        assert(replay.GetEntryCount() == 1);
+        assert(jsonl.find("\"eventId\":" + std::to_string(open.eventId) + ",") != std::string::npos);
+        assert(jsonl.find("\"hostSaveKeyHash\":" + std::to_string(open.hostSaveKeyHash) + ",") != std::string::npos);
+        assert(jsonl.find("\"postVersion\":" + std::to_string(open.postVersion) + ",") != std::string::npos);
     }
     ++newer.worldEpoch;
     replay.Reset();
     assert(replay.Record("hardware", newer));
     assert(replay.ReplayLevelJsonl(path, "hardware", check, stats));
-    assert(stats.applied == 1 && stats.duplicates == 0);
+    assert(stats.applied == 1 && stats.duplicates == 0 && stats.rejected == 0);
+    {
+        const std::string jsonl = exportJsonl(replay);
+        assert(replay.GetEntryCount() == 1);
+        assert(jsonl.find("\"eventId\":" + std::to_string(open.eventId) + ",") != std::string::npos);
+        assert(jsonl.find("\"worldEpoch\":" + std::to_string(open.worldEpoch) + ",") != std::string::npos);
+        assert(jsonl.find("\"postVersion\":" + std::to_string(open.postVersion) + ",") != std::string::npos);
+    }
 
     // Even an input journal containing the live bit must not replay that proof.
     auto stale = stored.str();
