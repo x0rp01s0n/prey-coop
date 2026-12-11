@@ -3490,15 +3490,36 @@ bool SupersedesPendingCargoJournal(
 {
     if (newer.levelId != pending.levelId || newer.worldEpoch != pending.worldEpoch)
         return false;
-    if (!IsCargoArrivalCatchup(pending))
+    if (cargoBayEarlyExit)
     {
-        return cargoBayEarlyExit &&
-            ((newer.eventKind == CoopProtocol::kStoryEventTaskFailed &&
-                pending.eventKind == CoopProtocol::kStoryEventTaskActivated && newer.targetId == pending.targetId) ||
-             (newer.eventKind == CoopProtocol::kStoryEventObjectiveDescription &&
-                pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription &&
-                pending.targetId == kCargoBayShippingFinalTurretsDescription));
+        constexpr uint64_t cargoLevelId = HashNormalizedLevelName(kCargoBayLevel);
+        if (pending.levelId != cargoLevelId)
+            return false;
+        if (pending.eventKind == CoopProtocol::kStoryEventGlobalBool &&
+            pending.targetId == kCargoBayTurretsReadyToken)
+            return true;
+        if (pending.eventKind == CoopProtocol::kStoryEventObjectiveAssigned &&
+            pending.targetId == kCargoBayShippingObjective)
+            return true;
+        if ((pending.eventKind == CoopProtocol::kStoryEventTaskActivated ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskCompleted ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskFailed ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskDeactivated) &&
+            (pending.targetId == kCargoBayFindSarahTask ||
+             pending.targetId == kCargoBayOpenBayBTask))
+            return true;
+        if ((pending.eventKind == CoopProtocol::kStoryEventTaskActivated ||
+             pending.eventKind == CoopProtocol::kStoryEventTaskDeactivated) &&
+            pending.targetId == kCargoBayEliminateTyphonTask)
+            return true;
+        return pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription &&
+            (pending.targetId == kCargoBayShippingInitialDescription ||
+             pending.targetId == kCargoBayShippingDoorOpenDescription ||
+             pending.targetId == kCargoBayShippingSarahKilledDescription ||
+             pending.targetId == kCargoBayShippingFinalTurretsDescription);
     }
+    if (!IsCargoArrivalCatchup(pending))
+        return false;
     if (pending.eventKind == CoopProtocol::kStoryEventObjectiveDescription)
         return newer.eventKind == CoopProtocol::kStoryEventObjectiveDescription && IsLaterCargoShippingDescription(newer.targetId);
     if (newer.targetId != pending.targetId)
@@ -41938,32 +41959,117 @@ bool FlowInputMatches(
 bool QueueNativeCargoBayEarlyExit()
 {
     auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
-    if (!entities)
+    if (!entities || !IsLikelyRuntimeCppObject(entities))
         return false;
 
-    auto* entity = entities->GetEntity(entities->FindEntityByGuid(kCargoBayTransitionsGraph));
-    auto* proxy = entity ? static_cast<IEntityFlowGraphProxy*>(entity->GetProxy(ENTITY_PROXY_FLOWGRAPH)) : nullptr;
-    auto* graph = proxy ? proxy->GetFlowGraph() : nullptr;
-    const EntityId doorId = entities->FindEntityByGuid(kCargoBayLifeSupportDoor);
-    if (!graph || doorId == INVALID_ENTITYID)
+    EntityId graphEntityId = INVALID_ENTITYID;
+    EntityId doorId = INVALID_ENTITYID;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit graph guid",
+            [entities]() { return entities->FindEntityByGuid(kCargoBayTransitionsGraph); },
+            graphEntityId,
+            nullptr) ||
+        graphEntityId == INVALID_ENTITYID ||
+        !TryGuardedCall(
+            "Cargo Bay early exit door guid",
+            [entities]() { return entities->FindEntityByGuid(kCargoBayLifeSupportDoor); },
+            doorId,
+            nullptr) ||
+        doorId == INVALID_ENTITYID)
+    {
         return false;
+    }
+
+    IEntity* entity = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit graph entity",
+            [entities, graphEntityId]() { return entities->GetEntity(graphEntityId); },
+            entity,
+            nullptr) ||
+        !entity || !IsLikelyRuntimeCppObject(entity))
+    {
+        return false;
+    }
+
+    IEntityFlowGraphProxy* proxy = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit flowgraph proxy",
+            [entity]() { return static_cast<IEntityFlowGraphProxy*>(entity->GetProxy(ENTITY_PROXY_FLOWGRAPH)); },
+            proxy,
+            nullptr) ||
+        !proxy || !IsLikelyRuntimeCppObject(proxy))
+    {
+        return false;
+    }
+
+    IFlowGraph* graph = nullptr;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit flowgraph",
+            [proxy]() { return proxy->GetFlowGraph(); },
+            graph,
+            nullptr) ||
+        !graph || !IsLikelyRuntimeCppObject(graph))
+    {
+        return false;
+    }
 
     // Run the door's optional-fight consequence branch, not the travel branch.
-    auto edges = graph->CreateEdgeIterator();
-    IFlowEdgeIterator::Edge edge{};
-    while (edges && edges->Next(edge))
-    {
-        if (graph->GetEntityId(edge.fromNodeId) != doorId)
-            continue;
-        const char* type = graph->GetNodeTypeName(edge.toNodeId);
-        if (!type || std::strcmp(type, "Ark:Objectives:GetTaskState") != 0 ||
-            !FlowInputMatches(*graph, edge.toNodeId, "task_Task", std::to_string(kCargoBayEliminateTyphonTask)))
-            continue;
+    SFlowAddress targetPort{};
+    bool foundEdge = false;
+    if (!TryGuardedCall(
+            "Cargo Bay early exit find edge",
+            [graph, doorId, &targetPort]() -> bool
+            {
+                auto edges = graph->CreateEdgeIterator();
+                if (!edges)
+                    return false;
+                IFlowEdgeIterator::Edge edge{};
+                while (edges->Next(edge))
+                {
+                    if (graph->GetEntityId(edge.fromNodeId) != doorId)
+                        continue;
 
-        graph->ActivatePort(SFlowAddress(edge.toNodeId, edge.toPortId, false), SFlowSystemVoid());
-        return true;
+                    SFlowNodeConfig fromConfig{};
+                    graph->GetNodeConfiguration(edge.fromNodeId, fromConfig);
+                    bool confirmedOutput = false;
+                    if (fromConfig.pOutputPorts)
+                    {
+                        for (uint16_t port = 0; port < 64; ++port)
+                        {
+                            const char* portName = fromConfig.pOutputPorts[port].name;
+                            if (!portName)
+                                break;
+                            if (port == edge.fromPortId)
+                            {
+                                confirmedOutput = std::strcmp(portName, "Confirmed") == 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (!confirmedOutput)
+                        continue;
+
+                    const char* type = graph->GetNodeTypeName(edge.toNodeId);
+                    if (!type || std::strcmp(type, "Ark:Objectives:GetTaskState") != 0 ||
+                        !FlowInputMatches(*graph, edge.toNodeId, "task_Task", std::to_string(kCargoBayEliminateTyphonTask)))
+                        continue;
+
+                    targetPort = SFlowAddress(edge.toNodeId, edge.toPortId, false);
+                    return true;
+                }
+                return false;
+            },
+            foundEdge,
+            nullptr) ||
+        !foundEdge)
+    {
+        return false;
     }
-    return false;
+
+    return TryGuardedVoidCall(
+        "Cargo Bay early exit activate port",
+        [graph, targetPort]() { graph->ActivatePort(targetPort, SFlowSystemVoid()); },
+        nullptr);
 }
 
 bool FindAuthoredMissionTransitionEdge(
@@ -68836,17 +68942,16 @@ void ModMain::HandleStoryEvent(
 
     m_applyingRemoteStoryEvent = true;
     const bool inCargoBay = cargoBayEarlyExit && IsKnownSameLevel(m_localLevelName, kCargoBayLevel);
-    const bool cargoBayTaskFailure = cargoBayEarlyExit && packet.eventKind == CoopProtocol::kStoryEventTaskFailed;
     bool cargoBayDefenseAlreadyWon = false;
-    if (cargoBayTaskFailure || (cargoBayEarlyExit && packet.eventKind == CoopProtocol::kStoryEventObjectiveDescription))
+    if (cargoBayEarlyExit)
     {
         int taskState = -1;
         if (auto* component = GetStoryObjectiveComponent();
             component && TryReadStoryTaskState(component, kCargoBayEliminateTyphonTask, taskState, "Cargo Bay native exit task", nullptr))
         {
-            // The description can arrive before the failure. Neither may undo a win in this world.
+            // None of the early-exit packets may undo or race a completed Cargo Bay defense.
             cargoBayDefenseAlreadyWon = taskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED);
-            if (inCargoBay && cargoBayTaskFailure && m_cargoBayExitReplayEpoch != packet.worldEpoch &&
+            if (inCargoBay && !cargoBayDefenseAlreadyWon && m_cargoBayExitReplayEpoch != packet.worldEpoch &&
                 taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE) && QueueNativeCargoBayEarlyExit())
                 m_cargoBayExitReplayEpoch = packet.worldEpoch;
         }

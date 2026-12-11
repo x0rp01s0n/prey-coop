@@ -45,15 +45,33 @@ def main():
 using CoopProtocol::PacketType;
 using CoopProtocol::StoryEventPacket;
 enum class CoopNetworkMode { Off, Host, Client };
-enum class EArkObjectiveTaskState { ACTIVE = 1, COMPLETED = 2, FAILED = 3 };
+enum class EArkObjectiveTaskState { ACTIVE = 0, INACTIVE = 1, COMPLETED = 2, FAILED = 3 };
 enum class EArkObjectiveState { COMPLETED = 2 };
 struct ArkObjectiveComponent { EArkObjectiveTaskState taskState = EArkObjectiveTaskState::ACTIVE; };
 constexpr int kInvalidNetworkSocket = -1;
 bool gameReady = true;
+bool failGuardedCalls = false;
 bool IsGameReady() { return gameReady; }
 void LogCoop(const std::string&) {}
 std::string StatusToken(const std::string& value) { return value; }
 bool IsKnownSameLevel(const std::string& a, const std::string& b) { return a == b; }
+bool IsLikelyRuntimeCppObject(const void* ptr, size_t = sizeof(void*)) { return ptr != nullptr; }
+template <typename T, typename Func>
+bool TryGuardedCall(const char*, Func&& func, T& outValue, std::string* = nullptr)
+{
+    if (failGuardedCalls)
+        return false;
+    outValue = func();
+    return true;
+}
+template <typename Func>
+bool TryGuardedVoidCall(const char*, Func&& func, std::string* = nullptr)
+{
+    if (failGuardedCalls)
+        return false;
+    func();
+    return true;
+}
 bool TryReadStoryTaskState(const ArkObjectiveComponent* objectives, uint64_t, int& state, const char*, void*)
 {
     state = static_cast<int>(objectives->taskState);
@@ -63,10 +81,12 @@ bool TryReadStoryTaskState(const ArkObjectiveComponent* objectives, uint64_t, in
 using EntityId = int;
 constexpr EntityId INVALID_ENTITYID = 0;
 constexpr int ENTITY_PROXY_FLOWGRAPH = 1;
+struct SOutputPortConfig { const char* name; };
+struct SFlowNodeConfig { const SOutputPortConfig* pOutputPorts = nullptr; };
 struct IFlowEdgeIterator
 {
-    struct Edge { int fromNodeId; int toNodeId; int toPortId; };
-    const std::vector<Edge> edges{{1, 21, 0}, {2, 22, 0}, {2, 23, 3}, {2, 24, 4}};
+    struct Edge { uint16_t fromNodeId; uint8_t fromPortId; uint16_t toNodeId; uint8_t toPortId; };
+    const std::vector<Edge> edges{{1, 1, 21, 0}, {2, 1, 22, 0}, {2, 1, 23, 3}, {2, 0, 25, 2}, {2, 1, 24, 4}};
     size_t index = 0;
     bool Next(Edge& edge)
     {
@@ -78,17 +98,24 @@ struct IFlowEdgeIterator
 };
 struct SFlowAddress
 {
-    int nodeId, portId;
-    bool output;
+    int nodeId = 0, portId = 0;
+    bool output = false;
+    SFlowAddress() = default;
     SFlowAddress(int node, int port, bool isOutput) : nodeId(node), portId(port), output(isOutput) {}
 };
 struct SFlowSystemVoid {};
 struct IFlowGraph
 {
+    static constexpr SOutputPortConfig kDoorOutputs[] = {{"Cancelled"}, {"Confirmed"}, {nullptr}};
+    const SOutputPortConfig* doorOutputs = kDoorOutputs;
     IFlowEdgeIterator iterator;
     std::vector<SFlowAddress> activations;
     IFlowEdgeIterator* CreateEdgeIterator() { iterator.index = 0; return &iterator; }
     EntityId GetEntityId(int node) const { return node + 5; }
+    void GetNodeConfiguration(int node, SFlowNodeConfig& config) const
+    {
+        config.pOutputPorts = (node == 2) ? doorOutputs : nullptr;
+    }
     const char* GetNodeTypeName(int node) const
     {
         return node == 22 ? "Mission:LoadNextLevel" : "Ark:Objectives:GetTaskState";
@@ -105,12 +132,13 @@ struct IEntityFlowGraphProxy
     IFlowGraph* GetFlowGraph() { return graph; }
     IEntityFlowGraphProxy* GetProxy(int type) { return type == ENTITY_PROXY_FLOWGRAPH ? this : nullptr; }
 };
+using IEntity = IEntityFlowGraphProxy;
 IFlowGraph cargoGraph;
 struct EntitySystem
 {
     IEntityFlowGraphProxy proxy{&cargoGraph};
     EntityId FindEntityByGuid(uint64_t guid) { return guid == kCargoBayLifeSupportDoor ? 7 : guid == kCargoBayTransitionsGraph ? 8 : 0; }
-    IEntityFlowGraphProxy* GetEntity(EntityId id) { return id == 8 ? &proxy : nullptr; }
+    IEntity* GetEntity(EntityId id) { return id == 8 ? &proxy : nullptr; }
 } entities;
 struct GameEnvironment { EntitySystem* pEntitySystem; } environment{&entities};
 GameEnvironment* gEnv = &environment;
@@ -414,14 +442,18 @@ int main()
     staying.m_localLevelName = kCargoBayLevel;
     staying.m_localLevelId = departing.m_localLevelId;
     staying.save = departing.save + 1; // Live quicksave mismatch, not a loaded timeline.
+    // Packet 1 (EarlyExitDescription) -> Packet 2 (EliminateTyphon FAILED) -> Packet 3 (Shipping COMPLETED):
+    // triggers QueueNativeCargoBayEarlyExit() cleanly once on Packet 1 without premature direct mutation.
     for (const auto& event : departureEvents)
         staying.HandleStoryEvent(event);
     staying.HandleStoryEvent(departure);
-    assert(cargoGraph.activations.size() == 1 && staying.nativeApply.size() == 1);
-    assert(staying.nativeApply.front().targetId == kCargoBayEarlyExitDescription);
+    assert(cargoGraph.activations.size() == 1 && staying.nativeApply.empty());
     const auto& address = cargoGraph.activations.front();
+    // Must skip the earlier non-"Confirmed" edge (node 25) and activate only the "Confirmed" edge (node 24).
     assert(address.nodeId == 24 && address.portId == 4 && !address.output);
+    assert(!staying.QueueLocalStoryEventForHook(kStoryEventObjectiveDescription, kCargoBayEarlyExitDescription, 1, 0, "native replay echo"));
     assert(!staying.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kCargoBayEliminateTyphonTask, failed, 0, "native replay echo"));
+    assert(!staying.QueueLocalStoryEventForHook(kStoryEventObjectiveCompleted, kCargoBayShippingObjective, completed, 0, "native replay echo"));
 
     const RemotePeerSession sender{11, 1, 6, false, 0, 1, "cargobay"};
     staying.m_networkMode = CoopNetworkMode::Host;
@@ -438,45 +470,92 @@ int main()
     staying.RelaySharedAccessGrant(departureEnvelope, sender);
     assert(staying.queuedAddresses == std::vector<uint32_t>{12});
 
-    ModMain elsewhere;
-    elsewhere.m_localLevelId = exterior;
-    elsewhere.HandleStoryEvent(untagged);
-    assert(elsewhere.nativeApply.empty() && elsewhere.m_pendingStoryEvents.empty());
-    auto staleArrival = departure;
-    staleArrival.eventId = 100;
-    staleArrival.flags = 0;
-    staleArrival.eventKind = kStoryEventObjectiveDescription;
-    staleArrival.targetId = kCargoBayShippingDoorOpenDescription;
-    staleArrival.count = 1;
-    elsewhere.HandleStoryEvent(staleArrival);
-    auto staleDefense = staleArrival;
-    ++staleDefense.eventId;
-    staleDefense.targetId = kCargoBayShippingFinalTurretsDescription;
-    elsewhere.HandleStoryEvent(staleDefense);
-    ++staleDefense.eventId;
-    staleDefense.eventKind = kStoryEventTaskActivated;
-    staleDefense.targetId = kCargoBayEliminateTyphonTask;
-    staleDefense.count = static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE);
-    elsewhere.HandleStoryEvent(staleDefense);
-    assert(elsewhere.m_pendingStoryEvents.size() == 2 && elsewhere.m_pendingStoryEvents.front().keepUntilArea);
-    elsewhere.m_arkLevelTransitionLoadActive = true;
-    for (const auto& event : departureEvents)
-        elsewhere.HandleStoryEvent(event);
-    assert(elsewhere.nativeApply.empty() && elsewhere.m_pendingStoryEvents.size() == 3);
-    elsewhere.m_arkLevelTransitionLoadActive = false;
-    elsewhere.FlushPendingStoryEvents();
-    assert(elsewhere.nativeApply.size() == 3 && elsewhere.m_pendingStoryEvents.empty() && cargoGraph.activations.size() == 1);
-    elsewhere.m_localLevelId = departure.levelId;
-    elsewhere.m_localLevelName = kCargoBayLevel;
-    elsewhere.FlushPendingStoryEvents();
-    assert(elsewhere.nativeApply.size() == 3);
+    // Off-area peer with full Cargo Bay progression queued (FindSarah COMPLETED, TurretsReadyToken=1,
+    // OpenBayB COMPLETED, FinalTurretsDescription, EliminateTyphon ACTIVATED): early exit must purge
+    // ALL 5 pre-exit items (both while idle off-area and while loading) so late Cargo Bay entry never
+    // replays OpenBayBTask COMPLETED or TurretsReadyToken on top of the completed early exit.
+    for (const bool loadDuringExit : {false, true})
+    {
+        ModMain elsewhere;
+        elsewhere.m_localLevelId = exterior;
+        elsewhere.HandleStoryEvent(untagged);
+        assert(elsewhere.nativeApply.empty() && elsewhere.m_pendingStoryEvents.empty());
 
-    ModMain fallback;
-    fallback.m_localLevelName = kCargoBayLevel;
-    entities.proxy.graph = nullptr;
-    fallback.HandleStoryEvent(departure);
-    assert(fallback.nativeApply.size() == 1 && cargoGraph.activations.size() == 1);
-    entities.proxy.graph = &cargoGraph;
+        auto makeCargoPending = [&](uint64_t eventId, uint16_t kind, uint64_t targetId, int32_t count)
+        {
+            StoryEventPacket p = departure;
+            p.eventId = eventId;
+            p.flags = 0;
+            p.eventKind = kind;
+            p.targetId = targetId;
+            p.count = count;
+            return p;
+        };
+        elsewhere.HandleStoryEvent(makeCargoPending(100, kStoryEventTaskCompleted, kCargoBayFindSarahTask, 2));
+        elsewhere.HandleStoryEvent(makeCargoPending(101, kStoryEventTaskActivated, kCargoBayOpenBayBTask, static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE)));
+        elsewhere.HandleStoryEvent(makeCargoPending(102, kStoryEventObjectiveDescription, kCargoBayShippingDoorOpenDescription, 1));
+        elsewhere.HandleStoryEvent(makeCargoPending(103, kStoryEventGlobalBool, kCargoBayTurretsReadyToken, 1));
+        elsewhere.HandleStoryEvent(makeCargoPending(104, kStoryEventTaskCompleted, kCargoBayOpenBayBTask, 2));
+        elsewhere.HandleStoryEvent(makeCargoPending(105, kStoryEventObjectiveDescription, kCargoBayShippingFinalTurretsDescription, 1));
+        elsewhere.HandleStoryEvent(makeCargoPending(106, kStoryEventTaskActivated, kCargoBayEliminateTyphonTask, static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE)));
+        const auto unrelatedSideQuest = makeCargoPending(107, kStoryEventTaskCompleted, 999999999ULL, 2);
+        elsewhere.HandleStoryEvent(unrelatedSideQuest);
+        assert(elsewhere.m_pendingStoryEvents.size() == 6 && elsewhere.m_pendingStoryEvents.front().keepUntilArea);
+
+        elsewhere.m_arkLevelTransitionLoadActive = loadDuringExit;
+        for (const auto& event : departureEvents)
+            elsewhere.HandleStoryEvent(event);
+        if (loadDuringExit)
+        {
+            assert(elsewhere.nativeApply.empty() && elsewhere.m_pendingStoryEvents.size() == 4);
+            elsewhere.m_arkLevelTransitionLoadActive = false;
+            elsewhere.FlushPendingStoryEvents();
+        }
+        // Only the 3 early-exit events applied; the 5 stale Shipping-and-Receiving events were purged,
+        // while the unrelated Cargo Bay side quest remained pending until Cargo Bay entry.
+        assert(elsewhere.nativeApply.size() == 3 && elsewhere.m_pendingStoryEvents.size() == 1);
+        assert(elsewhere.m_pendingStoryEvents.front().packet.eventId == unrelatedSideQuest.eventId);
+        assert(cargoGraph.activations.size() == 1);
+        assert(!elsewhere.nativeTurretsReady && elsewhere.nativeBayCompletionDescriptions.empty());
+
+        elsewhere.m_localLevelId = departure.levelId;
+        elsewhere.m_localLevelName = kCargoBayLevel;
+        elsewhere.FlushPendingStoryEvents();
+        assert(elsewhere.m_pendingStoryEvents.empty());
+        assert(elsewhere.nativeApply.size() == 4 && elsewhere.nativeApply.back().eventId == unrelatedSideQuest.eventId);
+        assert(!elsewhere.nativeTurretsReady && elsewhere.nativeBayCompletionDescriptions.empty());
+    }
+
+    // Fallback when native graph is unavailable, output ports are missing, or guarded calls fail.
+    {
+        ModMain fallback;
+        fallback.m_localLevelName = kCargoBayLevel;
+        fallback.m_localLevelId = departing.m_localLevelId;
+        entities.proxy.graph = nullptr;
+        for (const auto& event : departureEvents)
+            fallback.HandleStoryEvent(event);
+        assert(fallback.nativeApply.size() == 3 && cargoGraph.activations.size() == 1);
+        entities.proxy.graph = &cargoGraph;
+
+        ModMain missingPortFallback;
+        missingPortFallback.m_localLevelName = kCargoBayLevel;
+        missingPortFallback.m_localLevelId = departing.m_localLevelId;
+        cargoGraph.doorOutputs = nullptr;
+        missingPortFallback.HandleStoryEvent(departureEvents[0]);
+        assert(missingPortFallback.nativeApply.size() == 1 && cargoGraph.activations.size() == 1);
+        cargoGraph.doorOutputs = IFlowGraph::kDoorOutputs;
+
+        ModMain guardFaultFallback;
+        guardFaultFallback.m_localLevelName = kCargoBayLevel;
+        guardFaultFallback.m_localLevelId = departing.m_localLevelId;
+        failGuardedCalls = true;
+        guardFaultFallback.HandleStoryEvent(departureEvents[0]);
+        assert(guardFaultFallback.nativeApply.size() == 1 && cargoGraph.activations.size() == 1);
+        failGuardedCalls = false;
+    }
+
+    // cargoBayDefenseAlreadyWon must block ALL 3 kStoryEventFlagCargoBayEarlyExit packets (including
+    // kCargoBayShippingObjective COMPLETED), while still allowing non-early-exit victory completion.
     for (const bool duringTravel : {false, true})
     {
         ModMain defenseWon;
@@ -494,8 +573,17 @@ int main()
             defenseWon.m_arkLevelTransitionLoadActive = false;
             defenseWon.FlushPendingStoryEvents();
         }
-        assert(defenseWon.nativeApply.size() == 1 && defenseWon.nativeApply.front().targetId == kCargoBayShippingObjective);
+        assert(defenseWon.nativeApply.empty());
         assert(defenseWon.m_pendingStoryEvents.empty() && cargoGraph.activations.size() == 1);
+
+        // Non-early-exit victory kCargoBayShippingObjective COMPLETED (flags == 0) must still apply.
+        StoryEventPacket victoryComplete = departureEvents[2];
+        victoryComplete.eventId = 9001;
+        victoryComplete.flags = 0;
+        defenseWon.m_localLevelName = kCargoBayLevel;
+        defenseWon.m_localLevelId = departure.levelId;
+        defenseWon.HandleStoryEvent(victoryComplete);
+        assert(defenseWon.nativeApply.size() == 1 && defenseWon.nativeApply.front().targetId == kCargoBayShippingObjective);
     }
 
     ModMain rewind;
