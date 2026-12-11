@@ -31018,9 +31018,12 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
     m_activeClientCoopSaveSlotDirectory = CoopFilesystem::ToUtf8(slotDirectory);
     m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(tempDirectory);
     m_activeClientCoopSaveTransferId = transferId;
-    m_clientCoopArkTempBridgeActive = false;
-    m_clientCoopArkTempBridgeNeedsCleanup = false;
-    m_clientCoopArkTempBridgePath.clear();
+    if (!m_clientCoopArkTempBridgeNeedsCleanup)
+    {
+        m_clientCoopArkTempBridgeActive = false;
+        m_clientCoopArkTempBridgeNeedsCleanup = false;
+        m_clientCoopArkTempBridgePath.clear();
+    }
 
     m_lastClientLevelStateBridgeEvent =
         "activated coop save slot transfer=" + std::to_string(transferId) +
@@ -59800,7 +59803,20 @@ std::string ModMain::GetScopedServerAreaStateRoot(uint64_t hostSaveKeyHash) cons
 
 void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retainPrevious)
 {
-    if (saveKey == m_currentHostSaveStateKey && retainPrevious)
+    std::filesystem::path scratchDirectory;
+    bool activeIsScratch = false;
+    if (retainPrevious && m_networkMode == CoopNetworkMode::Client &&
+        !m_activeClientCoopLevelStateDirectory.empty())
+    {
+        const std::filesystem::path scratchRoot = BuildCoopProcessTempRoot();
+        if (!scratchRoot.empty())
+        {
+            scratchDirectory = scratchRoot / "ClientLevelState";
+            activeIsScratch =
+                CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory) == scratchDirectory;
+        }
+    }
+    if (saveKey == m_currentHostSaveStateKey && retainPrevious && !activeIsScratch)
         return;
 
     const bool timelineChanged =
@@ -59834,21 +59850,37 @@ void ModMain::SetCurrentHostSaveStateKey(const std::string& saveKey, bool retain
         !m_activeClientCoopLevelStateDirectory.empty())
     {
         const uint64_t hostToken = GetSessionHostAccountToken();
+        const auto activeDirectory = CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory);
         const auto previous = BuildCoopClientLevelStateDirectory(
             hostToken, m_currentHostSaveStateKey, m_currentHostTimelineId);
         const auto next = BuildCoopClientLevelStateDirectory(hostToken, saveKey, m_currentHostTimelineId);
-        if (!previous.empty() && !next.empty() && previous != next &&
-            CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory) == previous)
+        const bool canMoveActive =
+            (!previous.empty() && activeDirectory == previous) || activeIsScratch;
+        if (canMoveActive && !next.empty() && activeDirectory != next)
         {
             // A save in the same live timeline does not start a new world.
             std::error_code error;
-            std::filesystem::create_directories(next.parent_path(), error);
-            if (!error)
-                std::filesystem::rename(previous, next, error);
-            if (!error)
-                m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(next);
-            else
+            const bool sourceExists = std::filesystem::exists(activeDirectory, error);
+            if (!error && sourceExists)
+            {
+                std::filesystem::create_directories(next.parent_path(), error);
+                if (!error)
+                {
+                    const bool targetExists = std::filesystem::exists(next, error);
+                    if (!error && targetExists)
+                        std::filesystem::remove_all(next, error);
+                }
+                if (!error)
+                    std::filesystem::rename(activeDirectory, next, error);
+                if (!error)
+                    m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(next);
+                else
+                    LogCoop("client levelstate bridge kept previous cache after checkpoint: " + error.message());
+            }
+            else if (error)
+            {
                 LogCoop("client levelstate bridge kept previous cache after checkpoint: " + error.message());
+            }
         }
     }
     m_currentHostSaveStateKey = saveKey;
