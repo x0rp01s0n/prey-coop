@@ -262,6 +262,7 @@ constexpr uint16_t kStoryEventCutsceneIntent = 34;
 constexpr uint16_t kStoryEventGlobalInt = 35;
 constexpr uint16_t kStoryEventGlobalString = 36;
 constexpr uint16_t kStoryEventLiveExamEntered = 37;
+constexpr uint16_t kStoryEventCoralQuestScan = 38;
 constexpr size_t kStoryTextValueCapacity = 32;
 constexpr uint16_t kStoryEventFlagUnlimited = 1u << 0;
 constexpr uint16_t kStoryEventFlagShowHud = 1u << 1;

@@ -26,6 +26,13 @@ def main():
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
     envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsTravelSafeStoryPayload", "    {\n")
     relay = section("    const bool travelSafeStory = IsTravelSafeStoryPayload(packet.payloadType", "\n}\n")
+    coral = section("void ModMain::SerializeCoralQuestScans(", "void ModMain::ApplyPendingCoralQuestScans(")
+    coral += section("void ModMain::ApplyPendingCoralQuestScans(", "\n}\n") + "\n}\n"
+    coral_receive = section("bool ModMain::ApplyStoryEventMutation(", "    ArkPlayer* player =")
+    coral_topic_filter = section("bool CoralScanNodeMatchesTopic(", "bool ActivateCoralQuestOutput(")
+    load_guard_coral_clear = section(
+        "    if (!arkLevelTransitionComplete)\n    {\n        m_pendingCoralQuestScans = 0;",
+        "    if (!loadFailed && !arkLevelTransitionComplete)")
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
@@ -33,7 +40,9 @@ def main():
     fixture = r"""
 #include "CoopProtocol.h"
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <cctype>
 #include <cstring>
 #include <set>
 #include <string>
@@ -44,10 +53,90 @@ def main():
 
 using CoopProtocol::PacketType;
 using CoopProtocol::StoryEventPacket;
+using string = std::string;
+using TFlowNodeId = uint16_t;
+using TFlowPortId = uint8_t;
 enum class CoopNetworkMode { Off, Host, Client };
 enum class EArkObjectiveTaskState { ACTIVE = 0, INACTIVE = 1, COMPLETED = 2, FAILED = 3 };
 enum class EArkObjectiveState { COMPLETED = 2 };
-struct ArkObjectiveComponent { EArkObjectiveTaskState taskState = EArkObjectiveTaskState::ACTIVE; };
+constexpr uint64_t kCoralResearchTopic = 3149325216948275658ull;
+constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
+constexpr TFlowPortId kCoralScanCompletedPort = 3;
+std::string ToLowerAscii(std::string value)
+{
+    for (char& ch : value)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return value;
+}
+bool TryParseUint64(std::string_view text, uint64_t& outValue)
+{
+    if (text.empty())
+        return false;
+    uint64_t value = 0;
+    for (const char ch : text)
+    {
+        if (ch < '0' || ch > '9')
+            return false;
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (value > (UINT64_MAX - digit) / 10ull)
+            return false;
+        value = value * 10ull + digit;
+    }
+    outValue = value;
+    return true;
+}
+struct TFlowInputData
+{
+    std::string value;
+    bool convertible = true;
+    bool GetValueWithConversion(string& out) const
+    {
+        if (!convertible)
+            return false;
+        out = value;
+        return true;
+    }
+};
+struct SInputPortConfig
+{
+    const char* name = nullptr;
+};
+constexpr int eST_SaveGame = 1;
+enum class SerializationMode { Read, Write };
+struct TSerialize
+{
+    int target;
+    SerializationMode mode;
+    int& data;
+    int GetSerializationTarget() const { return target; }
+    void ValueWithDefault(const char*, int& value, int)
+    {
+        if (mode == SerializationMode::Read)
+            value = data;
+        else
+            data = value;
+    }
+};
+struct ArkObjectiveComponent
+{
+    EArkObjectiveTaskState state = EArkObjectiveTaskState::ACTIVE;
+    EArkObjectiveTaskState taskState = EArkObjectiveTaskState::ACTIVE;
+    EArkObjectiveTaskState GetTaskState(uint64_t id) const
+    {
+        assert(id == kCoralExteriorTask);
+        return state;
+    }
+};
+bool graphReady = true;
+int nativeCoralPulses = 0;
+bool ActivateCoralQuestOutput()
+{
+    if (!graphReady)
+        return false;
+    ++nativeCoralPulses;
+    return true;
+}
+bool IsKnownSameLevel(const std::string&, const std::string&);
 constexpr int kInvalidNetworkSocket = -1;
 bool gameReady = true;
 bool failGuardedCalls = false;
@@ -82,7 +171,11 @@ using EntityId = int;
 constexpr EntityId INVALID_ENTITYID = 0;
 constexpr int ENTITY_PROXY_FLOWGRAPH = 1;
 struct SOutputPortConfig { const char* name; };
-struct SFlowNodeConfig { const SOutputPortConfig* pOutputPorts = nullptr; };
+struct SFlowNodeConfig
+{
+    const SInputPortConfig* pInputPorts = nullptr;
+    const SOutputPortConfig* pOutputPorts = nullptr;
+};
 struct IFlowEdgeIterator
 {
     struct Edge { uint16_t fromNodeId; uint8_t fromPortId; uint16_t toNodeId; uint8_t toPortId; };
@@ -98,27 +191,47 @@ struct IFlowEdgeIterator
 };
 struct SFlowAddress
 {
+    TFlowNodeId node = 0;
+    TFlowPortId port = 0;
+    bool isOutput = false;
     int nodeId = 0, portId = 0;
     bool output = false;
     SFlowAddress() = default;
-    SFlowAddress(int node, int port, bool isOutput) : nodeId(node), portId(port), output(isOutput) {}
+    SFlowAddress(int n, int p, bool out)
+        : node(static_cast<TFlowNodeId>(n)), port(static_cast<TFlowPortId>(p)), isOutput(out),
+          nodeId(n), portId(p), output(out) {}
 };
 struct SFlowSystemVoid {};
 struct IFlowGraph
 {
+    enum EFlowGraphType { eFGT_Default = 0, eFGT_GlobalAction = 1 };
     static constexpr SOutputPortConfig kDoorOutputs[] = {{"Cancelled"}, {"Confirmed"}, {nullptr}};
+    EFlowGraphType type = eFGT_GlobalAction;
+    const char* nodeTypeName = "ArkPlayer:AlienScanEvent";
+    std::vector<SInputPortConfig> inputPorts;
+    std::vector<TFlowInputData> inputValues;
     const SOutputPortConfig* doorOutputs = kDoorOutputs;
     IFlowEdgeIterator iterator;
     std::vector<SFlowAddress> activations;
+    EFlowGraphType GetType() const { return type; }
     IFlowEdgeIterator* CreateEdgeIterator() { iterator.index = 0; return &iterator; }
     EntityId GetEntityId(int node) const { return node + 5; }
     void GetNodeConfiguration(int node, SFlowNodeConfig& config) const
     {
+        config.pInputPorts = inputPorts.empty() ? nullptr : inputPorts.data();
         config.pOutputPorts = (node == 2) ? doorOutputs : nullptr;
     }
     const char* GetNodeTypeName(int node) const
     {
-        return node == 22 ? "Mission:LoadNextLevel" : "Ark:Objectives:GetTaskState";
+        if (node == 22)
+            return "Mission:LoadNextLevel";
+        if (node == 21 || node == 23 || node == 24 || node == 25)
+            return "Ark:Objectives:GetTaskState";
+        return nodeTypeName;
+    }
+    const TFlowInputData* GetInputValue(TFlowNodeId, TFlowPortId port) const
+    {
+        return port < inputValues.size() ? &inputValues[port] : nullptr;
     }
     void ActivatePort(SFlowAddress address, SFlowSystemVoid) { activations.push_back(address); }
 };
@@ -165,6 +278,7 @@ struct ModMain
     bool m_saveLoadGuardActive = false;
     bool m_pendingPostLoadResync = false;
     bool m_arkLevelTransitionLoadActive = false;
+    bool m_loadControlNetworkPumpActive = false;
     bool sameAreaReady = false;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
@@ -183,6 +297,10 @@ struct ModMain
     uint32_t m_enemyAuthorityCandidateRouteSends = 0;
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
+    ArkObjectiveComponent objective;
+    int m_coralQuestScans = 0;
+    int m_pendingCoralQuestScans = 0;
+    uint32_t m_pendingCoralQuestScansEpoch = 0;
     std::set<uint64_t> m_appliedStoryEventIds;
     struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea; };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
@@ -192,30 +310,21 @@ struct ModMain
     std::vector<uint64_t> nativeBayCompletionDescriptions;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
     std::vector<uint32_t> queuedAddresses;
-    ArkObjectiveComponent objectives;
+    ArkObjectiveComponent& objectives = objective;
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
 
     bool IsReplayingRemoteDialogue() const { return false; }
+    ArkObjectiveComponent* GetStoryObjectiveComponent() { return &objective; }
+    bool IsLocalStoryObjectiveComponent(ArkObjectiveComponent* component) { return component == &objective; }
+    void SerializeCoralQuestScans(ArkObjectiveComponent*, TSerialize);
+    void ResetCoralQuestScans(ArkObjectiveComponent*);
+    bool RecordCoralQuestScan(uint64_t, bool);
+    void ApplyPendingCoralQuestScans();
+    bool ApplyStoryEventMutation(const StoryEventPacket&, std::string&);
     bool IsClientAreaAuthorityActive() const { return false; }
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
     uint64_t GetLocalAccountToken() const { return 42; }
-    ArkObjectiveComponent* GetStoryObjectiveComponent() { return &objectives; }
-    bool ApplyStoryEventMutation(const StoryEventPacket& packet, std::string& detail)
-    {
-        assert(m_applyingRemoteStoryEvent);
-        if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
-            nativeTurretsReady = packet.count != 0;
-        if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
-        {
-            // The native callback chooses the description before the next packet applies.
-            nativeBayCompletionDescriptions.push_back(nativeTurretsReady
-                ? kCargoBayShippingFinalTurretsDescription : kCargoBayEarlyExitDescription);
-        }
-        nativeApply.push_back(packet);
-        detail = "applied_story";
-        return true;
-    }
     bool BuildStoryEventPacket(StoryEventPacket& p, uint16_t kind, uint64_t id, int32_t count,
         uint16_t flags, const char*, const char* text)
     {
@@ -251,12 +360,27 @@ struct ModMain
     bool RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket&) const;
     void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
     void FlushPendingStoryEvents();
+    void EndCoopLoadGuardCoralCleanup(bool loadFailed);
 };
-""" + send + broadcast + receive + r"""
+""" + coral_topic_filter + send + coral + broadcast + coral_receive + r"""
+    assert(m_applyingRemoteStoryEvent);
+    if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
+        nativeTurretsReady = packet.count != 0;
+    if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
+    {
+        // Model the native completion callback's GameTokenCheck, before the next packet applies.
+        nativeBayCompletionDescriptions.push_back(nativeTurretsReady
+            ? kCargoBayShippingFinalTurretsDescription : kCargoBayEarlyExitDescription);
+    }
+    nativeApply.push_back(packet);
+    detail = "applied_story";
+    return true;
+}
+""" + receive + r"""
     std::string detail;
 """ + apply + r"""
-    assert(applied);
-    m_appliedStoryEventIds.insert(packet.eventId);
+    if (applied)
+        m_appliedStoryEventIds.insert(packet.eventId);
 }
 
 void ModMain::DispatchStoryEvent(PacketType type, const uint8_t* payload, uint16_t payloadSize)
@@ -291,6 +415,12 @@ void ModMain::RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&
     const bool areaScoped = false;
     const bool remoteEnemyAuthorityCandidate = false;
 """ + relay + r"""
+}
+
+void ModMain::EndCoopLoadGuardCoralCleanup(bool loadFailed)
+{
+    const bool arkLevelTransitionComplete = !loadFailed && m_arkLevelTransitionLoadActive;
+""" + load_guard_coral_clear + r"""
 }
 
 """ + flush + coalescing + r"""
@@ -397,6 +527,161 @@ int main()
     unrelatedEnvelope.payloadSize = sizeof(unrelated);
     std::memcpy(unrelatedEnvelope.payload, &unrelated, sizeof(unrelated));
     assert(mod.RetireDuringLoad(unrelatedEnvelope));
+
+    ModMain scanner;
+    ModMain observer;
+    const uint64_t a = kCoralExteriorMarkers[0];
+    const uint64_t b = kCoralExteriorMarkers[1];
+    assert(scanner.RecordCoralQuestScan(a, false));
+    assert(!scanner.RecordCoralQuestScan(a, false));
+    assert(scanner.sent.size() == 1);
+    assert(IsTravelSafeStoryPayload(wireKind, &scanner.sent.back(), sizeof(StoryEventPacket)));
+    auto invalidCoral = scanner.sent.back();
+    invalidCoral.targetId = 123;
+    assert(!IsTravelSafeStoryPayload(wireKind, &invalidCoral, sizeof(invalidCoral)));
+    invalidCoral.targetId = a;
+    invalidCoral.count = 2;
+    assert(!IsTravelSafeStoryPayload(wireKind, &invalidCoral, sizeof(invalidCoral)));
+    observer.m_localLevelName = "campaign/station/lobby";
+    observer.m_saveLoadGuardActive = true;
+    observer.HandleStoryEvent(scanner.sent.back());
+    assert(observer.m_pendingCoralQuestScans == 0 && observer.m_pendingStoryEvents.empty());
+    observer.m_arkLevelTransitionLoadActive = true;
+    observer.HandleStoryEvent(scanner.sent.back());
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && observer.m_pendingStoryEvents.empty() && nativeCoralPulses == 0);
+    observer.m_saveLoadGuardActive = false;
+    observer.m_arkLevelTransitionLoadActive = false;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && nativeCoralPulses == 0);
+    observer.m_localLevelName = "campaign/station/exterior";
+    graphReady = false;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 1 && observer.m_coralQuestScans == 0);
+    graphReady = true;
+    observer.ApplyPendingCoralQuestScans();
+    assert(observer.m_pendingCoralQuestScans == 0 && nativeCoralPulses == 1);
+    assert(!observer.RecordCoralQuestScan(a, false));
+    assert(observer.RecordCoralQuestScan(b, false));
+    assert(observer.sent.size() == 1);
+    observer.sent.back().eventId = 2;
+    int olderSave = 0;
+    scanner.SerializeCoralQuestScans(&scanner.objective, {eST_SaveGame, SerializationMode::Write, olderSave});
+    assert(olderSave == 1);
+    scanner.m_localLevelName = observer.m_localLevelName;
+    scanner.HandleStoryEvent(observer.sent.back());
+    scanner.ApplyPendingCoralQuestScans();
+    assert(scanner.m_coralQuestScans == 3 && observer.m_coralQuestScans == 3 && nativeCoralPulses == 2);
+
+    scanner.ResetCoralQuestScans(&scanner.objective);
+    scanner.SerializeCoralQuestScans(&scanner.objective, {eST_SaveGame, SerializationMode::Read, olderSave});
+    ++scanner.m_localWorldEpoch;
+    scanner.HandleStoryEvent(observer.sent.back());
+    scanner.ApplyPendingCoralQuestScans();
+    assert(scanner.m_coralQuestScans == 1 && nativeCoralPulses == 2);
+    assert(!scanner.RecordCoralQuestScan(a, false));
+    assert(scanner.RecordCoralQuestScan(b, false));
+
+    // Pending Coral scans carry their worldEpoch and are discarded on epoch mismatch or failed load.
+    {
+        ModMain epochObserver;
+        epochObserver.m_localLevelName = "campaign/station/lobby";
+        epochObserver.m_localWorldEpoch = 6;
+        StoryEventPacket scanA = scanner.sent.front();
+        scanA.worldEpoch = 6;
+        scanA.eventId = 101;
+        std::string detail;
+        assert(epochObserver.ApplyStoryEventMutation(scanA, detail));
+        assert(epochObserver.m_pendingCoralQuestScans == 1);
+        assert(epochObserver.m_pendingCoralQuestScansEpoch == 6);
+
+        // Zero or mismatched worldEpoch is rejected directly by ApplyStoryEventMutation.
+        StoryEventPacket staleScan = scanA;
+        staleScan.worldEpoch = 0;
+        assert(!epochObserver.ApplyStoryEventMutation(staleScan, detail));
+        assert(detail == "stale_coral_quest_scan_world_epoch");
+        staleScan.worldEpoch = 5;
+        assert(!epochObserver.ApplyStoryEventMutation(staleScan, detail));
+        assert(detail == "stale_coral_quest_scan_world_epoch");
+        assert(epochObserver.m_pendingCoralQuestScans == 1 && epochObserver.m_pendingCoralQuestScansEpoch == 6);
+
+        // Advancing m_localWorldEpoch discards stale pending scans without pulsing.
+        const int pulsesBefore = nativeCoralPulses;
+        epochObserver.m_localWorldEpoch = 7;
+        epochObserver.m_localLevelName = "campaign/station/exterior";
+        epochObserver.ApplyPendingCoralQuestScans();
+        assert(epochObserver.m_pendingCoralQuestScans == 0);
+        assert(epochObserver.m_pendingCoralQuestScansEpoch == 0);
+        assert(nativeCoralPulses == pulsesBefore);
+
+        // Recording a scan for a newer epoch clears any leftover bits from an older epoch.
+        epochObserver.m_localLevelName = "campaign/station/lobby";
+        epochObserver.m_pendingCoralQuestScans = 1;
+        epochObserver.m_pendingCoralQuestScansEpoch = 6;
+        StoryEventPacket scanB = scanA;
+        scanB.targetId = b;
+        scanB.worldEpoch = 7;
+        assert(epochObserver.ApplyStoryEventMutation(scanB, detail));
+        assert(epochObserver.m_pendingCoralQuestScans == 2);
+        assert(epochObserver.m_pendingCoralQuestScansEpoch == 7);
+
+        // Successful level transition preserves pending scans; failed load clears them.
+        epochObserver.m_arkLevelTransitionLoadActive = true;
+        epochObserver.ResetCoralQuestScans(&epochObserver.objective);
+        assert(epochObserver.m_pendingCoralQuestScans == 2 && epochObserver.m_pendingCoralQuestScansEpoch == 7);
+        epochObserver.EndCoopLoadGuardCoralCleanup(/*loadFailed=*/false);
+        assert(epochObserver.m_pendingCoralQuestScans == 2 && epochObserver.m_pendingCoralQuestScansEpoch == 7);
+        epochObserver.EndCoopLoadGuardCoralCleanup(/*loadFailed=*/true);
+        assert(epochObserver.m_pendingCoralQuestScans == 0 && epochObserver.m_pendingCoralQuestScansEpoch == 0);
+
+        // Non-transition objective reset also clears pending scans.
+        assert(epochObserver.ApplyStoryEventMutation(scanB, detail));
+        assert(epochObserver.m_pendingCoralQuestScans == 2 && epochObserver.m_pendingCoralQuestScansEpoch == 7);
+        epochObserver.m_arkLevelTransitionLoadActive = false;
+        epochObserver.ResetCoralQuestScans(&epochObserver.objective);
+        assert(epochObserver.m_pendingCoralQuestScans == 0 && epochObserver.m_pendingCoralQuestScansEpoch == 0);
+    }
+
+    // IsCoralQuestOutput verifies the ArkPlayer:AlienScanEvent ResearchTopic input matches Coral.
+    {
+        IFlowGraph graph;
+        graph.inputPorts = {
+            {"Enable"},
+            {"researchTopic_ResearchTopic"},
+            {nullptr},
+        };
+        graph.inputValues = {
+            {"1", true},
+            {"3149325216948275658", true},
+        };
+        const SFlowAddress goodOut{73, kCoralScanCompletedPort, true};
+        assert(IsCoralQuestOutput(graph, goodOut));
+
+        // Unrelated AlienScanEvent research topic must not match.
+        graph.inputValues[1].value = "999999999999999999";
+        assert(!IsCoralQuestOutput(graph, goodOut));
+
+        // Non-numeric or unconvertible topic must not match.
+        graph.inputValues[1].value = "not-a-topic";
+        assert(!IsCoralQuestOutput(graph, goodOut));
+        graph.inputValues[1].value = "3149325216948275658";
+        graph.inputValues[1].convertible = false;
+        assert(!IsCoralQuestOutput(graph, goodOut));
+        graph.inputValues[1].convertible = true;
+
+        // Alternate "ResearchTopic" port name also matches.
+        graph.inputPorts[1].name = "ResearchTopic";
+        assert(IsCoralQuestOutput(graph, goodOut));
+
+        // Wrong port, input address, node type, or non-GlobalAction graph must not match.
+        assert(!IsCoralQuestOutput(graph, SFlowAddress{73, 2, true}));
+        assert(!IsCoralQuestOutput(graph, SFlowAddress{73, kCoralScanCompletedPort, false}));
+        graph.nodeTypeName = "Ark:RemoteEvent";
+        assert(!IsCoralQuestOutput(graph, goodOut));
+        graph.nodeTypeName = "ArkPlayer:AlienScanEvent";
+        graph.type = IFlowGraph::eFGT_Default;
+        assert(!IsCoralQuestOutput(graph, goodOut));
+    }
 
     // Only the native Life Support departure gets permission to update a different area.
     ModMain departing;
@@ -872,7 +1157,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, Cargo arrival and early exit, and rewind passed")
+    print("Story routing: shared access, native travel, Cargo arrival and early exit, unique Coral scans and rewind passed")
 
 
 if __name__ == "__main__":

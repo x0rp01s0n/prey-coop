@@ -87,6 +87,7 @@
 #include <Prey/CryAction/ILevelSystem.h>
 #include <Prey/CryAction/IGameObject.h>
 #include <Prey/CryAction/ark/ArkSaveLoadSystem.h>
+#include <Prey/CryAction/ark/IArkGlobalActionManager.h>
 #include <Prey/CryAction/ark/IArkSaveLoadSystem.h>
 #include <Prey/ArkEnums.h>
 #include <Prey/CryEntitySystem/Entity.h>
@@ -3439,6 +3440,24 @@ bool IsSharedAccessGrant(const CoopProtocol::StoryEventPacket& packet)
     return IsSharedAccessGrant(packet.eventKind, packet.targetId, packet.count);
 }
 
+constexpr std::array<uint64_t, 2> kCoralExteriorMarkers{
+    0x49F26AC34795C8A9ull, 0x4C24A48ED6D3ACC5ull,
+};
+
+int CoralScanBit(uint64_t markerGuid)
+{
+    for (size_t i = 0; i < kCoralExteriorMarkers.size(); ++i)
+        if (kCoralExteriorMarkers[i] == markerGuid)
+            return 1 << i;
+    return 0;
+}
+
+bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count)
+{
+    return IsSharedAccessGrant(eventKind, targetId, count) ||
+        (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId));
+}
+
 bool IsStoryJournalUpdate(uint16_t kind)
 {
     switch (kind)
@@ -3565,7 +3584,8 @@ bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_
         return false;
     CoopProtocol::StoryEventPacket packet = {};
     std::memcpy(&packet, payload, sizeof(packet));
-    return IsSharedAccessGrant(packet) ||
+    return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count) ||
+        IsCargoBayEarlyExitStoryEvent(packet) ||
         (packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId));
 }
 
@@ -8297,6 +8317,14 @@ static auto s_hookArkSpeakerBaseSetEntity = ArkSpeakerBase::FSetEntity.MakeHook(
 static auto s_hookArkConversationOnComplete = ArkConversation::FOnComplete.MakeHook();
 static auto s_hookArkResponseManagerSetConversationStatus = ArkResponseManager::FSetConversationStatus.MakeHook();
 static auto s_hookArkGlobalFactsOnGameTokenEvent = ArkGlobalFacts::FOnGameTokenEvent.MakeHook();
+static auto s_hookArkObjectiveComponentSerialize = ArkObjectiveComponent::FSerialize.MakeHook();
+static auto s_hookArkObjectiveComponentReset = ArkObjectiveComponent::FReset.MakeHook();
+// ArkPlayer:AlienScanEvent dispatch and its native void output.
+static PreyFunction<void(uint64_t, EntityId, bool)> s_nativeAlienScanEvent(0x14AB2A0);
+static auto s_hookAlienScanEvent = s_nativeAlienScanEvent.MakeHook();
+static PreyFunction<void(IFlowGraph*, SFlowAddress, const NFlowSystemUtils::Wrapper<SFlowSystemVoid>&)>
+    s_nativeFlowVoidOutput(0x4107E0);
+static auto s_hookFlowVoidOutput = s_nativeFlowVoidOutput.MakeHook();
 static auto s_hookArkGameStateConditionManagerExecuteCondition = ArkGameStateConditionManager::FExecuteCondition.MakeHook();
 static auto s_hookArkGameStateConditionManagerSetConditionEnabled = ArkGameStateConditionManager::FSetConditionEnabled.MakeHook();
 static auto s_hookCArkFlowGraphManagerExecuteRemoteEvent = CArkFlowGraphManager::FExecuteRemoteEvent.MakeHook();
@@ -23686,6 +23714,296 @@ static CArkFlowGraphManager* GetStoryFlowGraphManagerForCoop()
     return g_pGame ? g_pGame->m_pArkFlowGraphManager.get() : nullptr;
 }
 
+namespace
+{
+constexpr uint64_t kCoralResearchTopic = 3149325216948275658ull;
+constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
+constexpr TFlowPortId kCoralScanCompletedPort = 3;
+thread_local uint64_t s_localCoralScanMarker = 0;
+
+uint64_t ResolveCoralScanMarker(EntityId scanTarget)
+{
+    IEntitySystem* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+    if (!entities || !scanTarget)
+        return 0;
+
+    IEntity* target = nullptr;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "coral scan GetEntity target",
+            [entities, scanTarget]() { return entities->GetEntity(scanTarget); },
+            target,
+            &guardReason) ||
+        !target)
+    {
+        return 0;
+    }
+
+    IEntityArchetype* archetype = nullptr;
+    if (!TryGuardedCall(
+            "coral scan target GetArchetype",
+            [target]() { return target->GetArchetype(); },
+            archetype,
+            &guardReason) ||
+        !archetype)
+    {
+        return 0;
+    }
+
+    uint64_t archetypeId = 0;
+    if (!TryGuardedCall(
+            "coral scan archetype GetId",
+            [archetype]() { return archetype->GetId(); },
+            archetypeId,
+            &guardReason) ||
+        archetypeId != 405) // ArkGameplayObjects.Markers.Marker_CoralNode
+    {
+        return 0;
+    }
+
+    Vec3 targetPos(ZERO);
+    if (!TryGuardedCall(
+            "coral scan target GetWorldPos",
+            [target]() { return target->GetWorldPos(); },
+            targetPos,
+            &guardReason))
+    {
+        return 0;
+    }
+
+    // The spawned target IDs are local, but the authored marker GUIDs survive reload.
+    for (const uint64_t guid : kCoralExteriorMarkers)
+    {
+        IEntity* marker = nullptr;
+        if (!TryGuardedCall(
+                "coral scan resolve marker entity",
+                [entities, guid]()
+                {
+                    const EntityId markerId = entities->FindEntityByGuid(guid);
+                    return markerId != INVALID_ENTITYID ? entities->GetEntity(markerId) : nullptr;
+                },
+                marker,
+                &guardReason) ||
+            !marker)
+        {
+            continue;
+        }
+
+        Vec3 markerPos(ZERO);
+        if (TryGuardedCall(
+                "coral scan marker GetWorldPos",
+                [marker]() { return marker->GetWorldPos(); },
+                markerPos,
+                &guardReason) &&
+            (targetPos - markerPos).GetLengthSquared() < 0.01f)
+        {
+            return guid;
+        }
+    }
+    return 0;
+}
+
+bool CoralScanNodeMatchesTopic(IFlowGraph& graph, TFlowNodeId node)
+{
+    bool matches = false;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "coral scan node ResearchTopic check",
+            [&graph, node]()
+            {
+                SFlowNodeConfig config{};
+                graph.GetNodeConfiguration(node, config);
+                if (!config.pInputPorts)
+                    return false;
+                for (uint16_t port = 0; port < 64; ++port)
+                {
+                    const char* name = config.pInputPorts[port].name;
+                    if (!name)
+                        break;
+                    const std::string lowerName = ToLowerAscii(name);
+                    if (lowerName != "researchtopic_researchtopic" && lowerName != "researchtopic")
+                        continue;
+
+                    const TFlowInputData* input = graph.GetInputValue(node, static_cast<TFlowPortId>(port));
+                    string value;
+                    uint64_t topicId = 0;
+                    return input &&
+                        input->GetValueWithConversion(value) &&
+                        TryParseUint64(value.c_str(), topicId) &&
+                        topicId == kCoralResearchTopic;
+                }
+                return false;
+            },
+            matches,
+            &guardReason))
+    {
+        return false;
+    }
+    return matches;
+}
+
+bool IsCoralQuestOutput(IFlowGraph& graph, SFlowAddress address)
+{
+    if (!address.isOutput || address.port != kCoralScanCompletedPort)
+        return false;
+
+    bool isAlienScanNode = false;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "coral scan node type check",
+            [&graph, address]()
+            {
+                if (graph.GetType() != IFlowGraph::eFGT_GlobalAction)
+                    return false;
+                const char* type = graph.GetNodeTypeName(address.node);
+                return type && std::strcmp(type, "ArkPlayer:AlienScanEvent") == 0;
+            },
+            isAlienScanNode,
+            &guardReason) ||
+        !isAlienScanNode)
+    {
+        return false;
+    }
+
+    return CoralScanNodeMatchesTopic(graph, address.node);
+}
+
+bool ActivateCoralQuestOutput()
+{
+    IFlowSystem* flowSystem = nullptr;
+    std::string guardReason;
+    if (!gEnv || !gEnv->pSystem ||
+        !TryGuardedCall(
+            "coral scan GetIFlowSystem",
+            []() { return gEnv->pSystem->GetIFlowSystem(); },
+            flowSystem,
+            &guardReason) ||
+        !flowSystem)
+    {
+        return false;
+    }
+
+    std::vector<const IArkGlobalAction*> actions;
+    if (!TryGuardedCall(
+            "coral scan GetActions",
+            [flowSystem]() { return flowSystem->GetIArkGlobalActionManager().GetActions(); },
+            actions,
+            &guardReason))
+    {
+        return false;
+    }
+
+    for (const IArkGlobalAction* action : actions)
+    {
+        if (!action)
+            continue;
+
+        string fileName;
+        if (!TryGuardedCall(
+                "coral scan action GetFileName",
+                [action]() { return action->GetFileName(); },
+                fileName,
+                &guardReason))
+        {
+            continue;
+        }
+
+        const std::string path = ToLowerAscii(fileName.c_str());
+        const size_t slash = path.find_last_of("/\\");
+        const std::string_view name = slash == std::string::npos
+            ? std::string_view(path)
+            : std::string_view(path).substr(slash + 1);
+        if (name != "global_scanningcoral.xml" && name != "global_scanningcoral")
+            continue;
+
+        _smart_ptr<IFlowGraph> graph;
+        if (!TryGuardedCall(
+                "coral scan action GetFlowGraph",
+                [action]() { return action->GetFlowGraph(); },
+                graph,
+                &guardReason) ||
+            !graph)
+        {
+            continue;
+        }
+
+        _smart_ptr<IFlowNodeIterator> nodes;
+        if (!TryGuardedCall(
+                "coral scan graph CreateNodeIterator",
+                [&graph]() { return graph->CreateNodeIterator(); },
+                nodes,
+                &guardReason) ||
+            !nodes)
+        {
+            continue;
+        }
+
+        TFlowNodeId node = InvalidFlowNodeId;
+        while (true)
+        {
+            bool hasNext = false;
+            if (!TryGuardedCall(
+                    "coral scan node iterator Next",
+                    [&nodes, &node]() { return nodes->Next(node); },
+                    hasNext,
+                    &guardReason) ||
+                !hasNext)
+            {
+                break;
+            }
+
+            const SFlowAddress output(node, kCoralScanCompletedPort, true);
+            if (!IsCoralQuestOutput(*graph, output))
+                continue;
+
+            if (TryGuardedVoidCall(
+                    "coral scan ActivatePort",
+                    [&graph, output]() { graph->ActivatePort(output, SFlowSystemVoid()); },
+                    &guardReason))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void AlienScanEvent_Hook(uint64_t topic, EntityId target, bool researchCompleted)
+{
+    if (topic != kCoralResearchTopic)
+    {
+        s_hookAlienScanEvent.InvokeOrig(topic, target, researchCompleted);
+        return;
+    }
+    const auto previous = std::exchange(s_localCoralScanMarker, ResolveCoralScanMarker(target));
+    s_hookAlienScanEvent.InvokeOrig(topic, target, researchCompleted);
+    s_localCoralScanMarker = previous;
+}
+
+void FlowVoidOutput_Hook(IFlowGraph* graph, SFlowAddress address,
+    const NFlowSystemUtils::Wrapper<SFlowSystemVoid>& value)
+{
+    if (gMod && graph && s_localCoralScanMarker && IsCoralQuestOutput(*graph, address) &&
+        !gMod->RecordCoralQuestScan(s_localCoralScanMarker, false))
+        return;
+    s_hookFlowVoidOutput.InvokeOrig(graph, address, value);
+}
+
+void ArkObjectiveComponent_Serialize_Hook(ArkObjectiveComponent* component, TSerialize serializer)
+{
+    s_hookArkObjectiveComponentSerialize.InvokeOrig(component, serializer);
+    if (gMod)
+        gMod->SerializeCoralQuestScans(component, serializer);
+}
+
+void ArkObjectiveComponent_Reset_Hook(ArkObjectiveComponent* component)
+{
+    s_hookArkObjectiveComponentReset.InvokeOrig(component);
+    if (gMod)
+        gMod->ResetCoralQuestScans(component);
+}
+}
+
 static bool ActivateRegisteredMainLiftOutageRemoteEvent(std::string& reason)
 {
     CArkFlowGraphManager* manager = GetStoryFlowGraphManagerForCoop();
@@ -27408,6 +27726,11 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     // when it comes from the same peer that was active before the load.
     m_activeRemotePeerToken = 0;
     ResetReplicationSequenceGuardsForWorldChange("local load complete");
+    if (!arkLevelTransitionComplete)
+    {
+        m_pendingCoralQuestScans = 0;
+        m_pendingCoralQuestScansEpoch = 0;
+    }
     if (!loadFailed && !arkLevelTransitionComplete)
     {
         m_pendingStoryEvents.clear();
@@ -32864,6 +33187,10 @@ void ModMain::InitHooks()
         s_hookArkConversationOnComplete.SetHookFunc(&ArkConversation_OnComplete_Hook);
         s_hookArkResponseManagerSetConversationStatus.SetHookFunc(&ArkResponseManager_SetConversationStatus_Hook);
         s_hookArkGlobalFactsOnGameTokenEvent.SetHookFunc(&ArkGlobalFacts_OnGameTokenEvent_Hook);
+        s_hookArkObjectiveComponentSerialize.SetHookFunc(&ArkObjectiveComponent_Serialize_Hook);
+        s_hookArkObjectiveComponentReset.SetHookFunc(&ArkObjectiveComponent_Reset_Hook);
+        s_hookAlienScanEvent.SetHookFunc(&AlienScanEvent_Hook);
+        s_hookFlowVoidOutput.SetHookFunc(&FlowVoidOutput_Hook);
         s_hookArkGameStateConditionManagerExecuteCondition.SetHookFunc(&ArkGameStateConditionManager_ExecuteCondition_Hook);
         s_hookArkGameStateConditionManagerSetConditionEnabled.SetHookFunc(&ArkGameStateConditionManager_SetConditionEnabled_Hook);
         s_hookCArkFlowGraphManagerExecuteRemoteEvent.SetHookFunc(&CArkFlowGraphManager_ExecuteRemoteEvent_Hook);
@@ -53973,6 +54300,8 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
     m_pendingStoryEvents.clear();
+    m_pendingCoralQuestScans = 0;
+    m_pendingCoralQuestScansEpoch = 0;
     m_cargoBayExitReplayEpoch = 0;
     m_pendingDialogueWritebacks.clear();
     m_pendingDialogueWritebackRetrySeconds = 0.0f;
@@ -55514,6 +55843,7 @@ void ModMain::TickNetwork(float frameTime)
     m_localLevelId = HashLevelName(m_localLevelName);
 
     FlushPendingStoryEvents();
+    ApplyPendingCoralQuestScans();
 
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ? "host receive failed" : "client receive failed");
     if (m_networkMode == CoopNetworkMode::Off)
@@ -61143,6 +61473,91 @@ bool ModMain::IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* compon
     return component && GetStoryObjectiveComponent() == component;
 }
 
+void ModMain::SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer)
+{
+    if (IsLocalStoryObjectiveComponent(component) && serializer.GetSerializationTarget() == eST_SaveGame)
+        serializer.ValueWithDefault("CoopCoralExteriorScans", m_coralQuestScans, 0);
+}
+
+void ModMain::ResetCoralQuestScans(ArkObjectiveComponent* component)
+{
+    if (IsLocalStoryObjectiveComponent(component))
+    {
+        m_coralQuestScans = 0;
+        if (!m_arkLevelTransitionLoadActive)
+        {
+            m_pendingCoralQuestScans = 0;
+            m_pendingCoralQuestScansEpoch = 0;
+        }
+    }
+}
+
+bool ModMain::RecordCoralQuestScan(uint64_t markerGuid, bool remote)
+{
+    const int bit = CoralScanBit(markerGuid);
+    if (!bit)
+        return false;
+    auto* objective = GetStoryObjectiveComponent();
+    if (!objective)
+        return !remote;
+    const auto state = objective->GetTaskState(kCoralExteriorTask);
+    if (state == EArkObjectiveTaskState::COMPLETED && remote)
+    {
+        // The native quest update may arrive before the deferred scan.
+        m_coralQuestScans |= bit;
+        return true;
+    }
+    if (state != EArkObjectiveTaskState::ACTIVE)
+        return !remote;
+    if (m_coralQuestScans & bit)
+        return remote;
+
+    m_coralQuestScans |= bit;
+    if (remote && !ActivateCoralQuestOutput())
+    {
+        m_coralQuestScans &= ~bit;
+        return false;
+    }
+    if (!remote)
+        QueueLocalStoryEventForHook(CoopProtocol::kStoryEventCoralQuestScan, markerGuid, 1, 0, "native Coral scan");
+    return true;
+}
+
+void ModMain::ApplyPendingCoralQuestScans()
+{
+    if (!m_pendingCoralQuestScans)
+        return;
+    if (m_pendingCoralQuestScansEpoch != 0 &&
+        m_pendingCoralQuestScansEpoch != m_localWorldEpoch)
+    {
+        m_pendingCoralQuestScans = 0;
+        m_pendingCoralQuestScansEpoch = 0;
+        return;
+    }
+    // Keep pulses deferred until Exterior: global_scanningcoral.xml triggers
+    // quicksave on pulse 1 and disables Psychoscope + launches the fullscreen
+    // pausing TriggerApexVision cutscene (global_apexvisions.xml) on pulse 2.
+    if (m_saveLoadGuardActive || m_pendingPostLoadResync ||
+        m_arkLevelTransitionLoadActive || m_loadControlNetworkPumpActive ||
+        !IsKnownSameLevel(m_localLevelName, "campaign/station/exterior"))
+        return;
+
+    // Keep pulses pending until Exterior's graph can consume them, one per update.
+    const bool wasApplying = std::exchange(m_applyingRemoteStoryEvent, true);
+    for (const uint64_t marker : kCoralExteriorMarkers)
+    {
+        const int bit = CoralScanBit(marker);
+        if ((m_pendingCoralQuestScans & bit) && RecordCoralQuestScan(marker, true))
+        {
+            m_pendingCoralQuestScans &= ~bit;
+            if (!m_pendingCoralQuestScans)
+                m_pendingCoralQuestScansEpoch = 0;
+            break;
+        }
+    }
+    m_applyingRemoteStoryEvent = wasApplying;
+}
+
 bool ModMain::PreserveCompletedCargoArrivalTask(
     const ArkObjectiveComponent* component, uint64_t taskId, int state) const
 {
@@ -61925,11 +62340,11 @@ bool ModMain::QueueLocalStoryEventForHook(
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(eventKind, targetId, count, m_localLevelId);
     const bool nativeCargoBayExit = cargoBayEarlyExit && m_arkLevelTransitionLoadActive &&
         m_pendingArkTransitionLocationId == kLifeSupportLocation;
-    const bool sharedAccessGrant = IsSharedAccessGrant(eventKind, targetId, count);
+    const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count);
     const bool journalUpdate = IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
-    // Restoring an older save is not a new grant. Native area travel keeps the live world.
-    if ((sharedAccessGrant && loading && !m_arkLevelTransitionLoadActive) ||
+    // Restoring an older save is not a new event. Native area travel keeps the live world.
+    if ((crossAreaStory && loading && !m_arkLevelTransitionLoadActive) ||
         (journalUpdate && loading && !nativeCargoBayExit))
         return false;
 
@@ -61941,7 +62356,7 @@ bool ModMain::QueueLocalStoryEventForHook(
 
     const bool classifiedStoryKind =
         eventKind >= CoopProtocol::kStoryEventGrantKeycard &&
-        eventKind <= CoopProtocol::kStoryEventLiveExamEntered;
+        eventKind <= CoopProtocol::kStoryEventCoralQuestScan;
     const std::string coverageStoryDetail = reason && reason[0]
         ? std::string(reason)
         : "story_kind_" + std::to_string(eventKind);
@@ -61974,7 +62389,7 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
     }
 
-    const bool travelSafeStory = sharedAccessGrant ||
+    const bool travelSafeStory = crossAreaStory ||
         (journalUpdate && m_localLevelId != 0 && !m_localLevelName.empty() && m_localLevelName != "unknown");
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
@@ -68067,6 +68482,29 @@ bool ModMain::ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPa
 
 bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& packet, std::string& detail)
 {
+    if (packet.eventKind == CoopProtocol::kStoryEventCoralQuestScan)
+    {
+        const int bit = CoralScanBit(packet.targetId);
+        if (!bit || packet.count != 1)
+        {
+            detail = "invalid_coral_quest_scan";
+            return false;
+        }
+        if (packet.worldEpoch == 0 || packet.worldEpoch != m_localWorldEpoch)
+        {
+            detail = "stale_coral_quest_scan_world_epoch";
+            return false;
+        }
+        if (m_pendingCoralQuestScansEpoch != packet.worldEpoch)
+        {
+            m_pendingCoralQuestScans = 0;
+            m_pendingCoralQuestScansEpoch = packet.worldEpoch;
+        }
+        m_pendingCoralQuestScans |= bit;
+        detail = "queued_coral_quest_scan";
+        return true;
+    }
+
     ArkPlayer* player = ArkPlayer::GetInstancePtr();
     if (!player)
     {
@@ -69453,10 +69891,11 @@ void ModMain::HandleStoryEvent(
     ++m_receivedStoryEventPackets;
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
+    const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count);
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
     const bool journalUpdate = !cargoBayEarlyExit && packet.levelId != 0 &&
         IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
-    const bool travelSafeStory = sharedAccessGrant || cargoBayEarlyExit || journalUpdate;
+    const bool travelSafeStory = crossAreaStory || cargoBayEarlyExit || journalUpdate;
     if (!travelSafeStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
@@ -69517,7 +69956,8 @@ void ModMain::HandleStoryEvent(
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
-            cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" : "drop_journal_update_during_save_load";
+            cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
+            journalUpdate ? "drop_journal_update_during_save_load" : "drop_coral_quest_scan_during_save_load";
         return;
     }
 
@@ -69550,7 +69990,7 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    const bool defer = (travelSafeStory && loading) ||
+    const bool defer = ((sharedAccessGrant || cargoBayEarlyExit || journalUpdate) && loading) ||
         ((journalUpdate || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
     if (defer && keepUntilArea)
     {
