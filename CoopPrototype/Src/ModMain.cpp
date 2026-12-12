@@ -432,6 +432,67 @@ constexpr uint64_t kCargoBayTurretsReadyToken = 1965443384;
 constexpr uint64_t kLifeSupportLocation = 4349723564895209499ULL;
 constexpr uint64_t kCargoBayLifeSupportDoor = 0x4335CC75340305F8ULL;
 constexpr uint64_t kCargoBayTransitionsGraph = 0x4A897E55FC21B6ECULL;
+constexpr char kPowerPlantLevel[] = "campaign/engineering/powersource";
+constexpr char kLifeSupportLevel[] = "campaign/engineering/lifesupport";
+constexpr char kArboretumLevel[] = "campaign/executive/arboretum";
+constexpr char kHardwareLabsLevel[] = "campaign/research/prototype";
+constexpr char kPsychotronicsLevel[] = "campaign/research/psychotronics";
+constexpr char kShuttleBayLevel[] = "campaign/research/shuttlebay";
+constexpr char kExteriorLevel[] = "campaign/station/exterior";
+constexpr int kDeepStorageLockdownToken = 362247578;
+constexpr int kReactorRebootedToken = 1105212212;
+constexpr int kPowerPlantRebootedToken = 1781841433;
+constexpr int kApexIsHereToken = 659909599;
+constexpr int kAirlockSealedInternallyArboretumToken = 709172748;
+constexpr int kAirlockSealedInternallyHardwareLabsToken = 1780726777;
+constexpr int kAirlockSealedInternallyPowerSourceToken = 2123749992;
+constexpr int kAirlockSealedInternallyPsychotronicsToken = 445174779;
+constexpr int kAirlockSealedInternallyShuttleBayToken = 2040982964;
+constexpr int kPlayerHasPropulsionSystemToken = 27997929;
+constexpr uint64_t kRebootObjective = 844024417256800234ULL;
+constexpr uint64_t kRebootCompletionDescription = 844024417283684251ULL;
+constexpr uint64_t kRebootPlantTask = 6732635291219658328ULL;
+constexpr uint64_t kCompleteReactorSequenceTask = 11824555372645051382ULL;
+constexpr uint64_t kLifeSupportLobbyDoorGuid = 0x46D254B585B27E96ULL;
+constexpr uint64_t kArboretumLobbyDoorGuid = 0x428F61F3D2C967F1ULL;
+constexpr uint64_t kArboretumExteriorDoorGuid = 0x48493AC41D3EB947ULL;
+constexpr uint64_t kCargoBayExteriorDoorGuid = 0x494B91C030730ED9ULL;
+constexpr uint64_t kPowerPlantExteriorDoorGuid = 0x45339EC8931DC958ULL;
+constexpr uint64_t kHardwareLabsExteriorDoorGuid = 0x4AD78D8E1D5171EFULL;
+constexpr uint64_t kPsychotronicsExteriorDoorGuid = 0x46F4C7D2A9A401E0ULL;
+constexpr uint64_t kShuttleBayExteriorDoorGuid = 0x42DCBF6870F8B547ULL;
+constexpr uint64_t kExteriorShuttleBayDoorGuid = 0x4A9F6C6A2D57AE42ULL;
+constexpr uint64_t kExteriorPowerPlantDoorGuid = 0x488254907118E4E9ULL;
+constexpr uint64_t kExteriorArboretumDoorGuid = 0x46975DE156D221F9ULL;
+constexpr uint64_t kExteriorHardwareLabsDoorGuid = 0x41CF07E359E146E5ULL;
+constexpr uint64_t kExteriorPsychotronicsDoorGuid = 0x4B99A0EE24BB86BFULL;
+
+struct LockdownTransitionDoorSpec
+{
+    const char* levelName;
+    uint64_t doorGuid;
+    int blockedIfTrueTokenA;
+    int blockedIfTrueTokenB;
+    int requiredTrueToken;
+};
+
+// Every ArkLevelTransitionDoor made inaccessible by WorldState.AlexLockdownInEffect (362247578)
+// across the campaign, paired with its remaining native blocking/prerequisite tokens.
+constexpr LockdownTransitionDoorSpec kLockdownTransitionDoors[] = {
+    {kLifeSupportLevel, kLifeSupportLobbyDoorGuid, 0, 0, 0},
+    {kArboretumLevel, kArboretumLobbyDoorGuid, 0, 0, 0},
+    {kArboretumLevel, kArboretumExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyArboretumToken, 0},
+    {kCargoBayLevel, kCargoBayExteriorDoorGuid, 0, 0, 0},
+    {kPowerPlantLevel, kPowerPlantExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPowerSourceToken, 0},
+    {kHardwareLabsLevel, kHardwareLabsExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyHardwareLabsToken, kPlayerHasPropulsionSystemToken},
+    {kPsychotronicsLevel, kPsychotronicsExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPsychotronicsToken, 0},
+    {kShuttleBayLevel, kShuttleBayExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyShuttleBayToken, kPlayerHasPropulsionSystemToken},
+    {kExteriorLevel, kExteriorShuttleBayDoorGuid, kApexIsHereToken, kAirlockSealedInternallyShuttleBayToken, 0},
+    {kExteriorLevel, kExteriorPowerPlantDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPowerSourceToken, 0},
+    {kExteriorLevel, kExteriorArboretumDoorGuid, kApexIsHereToken, kAirlockSealedInternallyArboretumToken, 0},
+    {kExteriorLevel, kExteriorHardwareLabsDoorGuid, kApexIsHereToken, kAirlockSealedInternallyHardwareLabsToken, 0},
+    {kExteriorLevel, kExteriorPsychotronicsDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPsychotronicsToken, 0},
+};
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -3615,6 +3676,35 @@ bool IsCargoBayEarlyExitStoryEvent(const CoopProtocol::StoryEventPacket& packet)
         IsCargoBayEarlyExitStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
 }
 
+bool IsReactorCompletionStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId != HashNormalizedLevelName(kPowerPlantLevel))
+        return false;
+
+    // Breakers and reactor controls stay local. These changes resume station-wide progression.
+    switch (eventKind)
+    {
+    case CoopProtocol::kStoryEventGlobalBool:
+        return (targetId == kDeepStorageLockdownToken && count == 0) ||
+            ((targetId == kReactorRebootedToken || targetId == kPowerPlantRebootedToken) && count == 1);
+    case CoopProtocol::kStoryEventObjectiveCompleted:
+        return targetId == kRebootObjective &&
+            count == static_cast<int32_t>(EArkObjectiveState::COMPLETED);
+    case CoopProtocol::kStoryEventObjectiveDescription:
+        return targetId == kRebootCompletionDescription && count == 1;
+    case CoopProtocol::kStoryEventTaskCompleted:
+        return (targetId == kRebootPlantTask || targetId == kCompleteReactorSequenceTask) &&
+            count == static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED);
+    default:
+        return false;
+    }
+}
+
+bool IsReactorCompletionStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsReactorCompletionStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
+}
+
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
 {
     if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
@@ -3624,6 +3714,7 @@ bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_
     std::memcpy(&packet, payload, sizeof(packet));
     return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count) ||
         IsCargoBayEarlyExitStoryEvent(packet) ||
+        IsReactorCompletionStoryEvent(packet) ||
         (packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId));
 }
 
@@ -24653,8 +24744,8 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 857818615: // DahlTeamStatus.RedSquadDefeated
     case 1419223286: // DahlTeamStatus.GreenSquadDefeated
     case 1461992527: // DahlTeamStatus.YellowSquadDefeated
-    case 1105212212: // WorldState.ReactorRebooted
-    case 659909599: // WorldState.ApexIsHere
+    case kReactorRebootedToken: // WorldState.ReactorRebooted
+    case kApexIsHereToken: // WorldState.ApexIsHere
     case 386172703: // WorldState.TalosDestructionON
     case 80397968: // PlayerState.HaveAlexKey
     case 404116007: // CharacterFates.AlexDied
@@ -24683,11 +24774,11 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 873356940: // WorldState.PlayerPlacedNullWave
     case 139022354: // Prototype_States.PlayerRepairedSatellite
     // Asset-derived shared alarm, lockdown, power, gravity, airlock and oxygen routing.
-    case 709172748: // AirlockStates.AirlockSealedInternally_Arboretum
-    case 1780726777: // AirlockStates.AirlockSealedInternally_HardwareLabs
-    case 2123749992: // AirlockStates.AirlockSealedInternally_PowerSource
-    case 445174779: // AirlockStates.AirlockSealedInternally_Psychotronics
-    case 2040982964: // AirlockStates.AirlockSealedInternally_ShuttleBay
+    case kAirlockSealedInternallyArboretumToken: // AirlockStates.AirlockSealedInternally_Arboretum
+    case kAirlockSealedInternallyHardwareLabsToken: // AirlockStates.AirlockSealedInternally_HardwareLabs
+    case kAirlockSealedInternallyPowerSourceToken: // AirlockStates.AirlockSealedInternally_PowerSource
+    case kAirlockSealedInternallyPsychotronicsToken: // AirlockStates.AirlockSealedInternally_Psychotronics
+    case kAirlockSealedInternallyShuttleBayToken: // AirlockStates.AirlockSealedInternally_ShuttleBay
     case 358076143: // Arboretum.ZeroG_NoOxygen
     case 1487819434: // CargoBay.FabricatorPowerRestored
     case 1620705998: // CargoBay.SecurityTeamArmed
@@ -24715,7 +24806,7 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 496257776: // PowerSource_LevelProgression.PlayerHasMikhailasMeds
     case 924476825: // PowerSource_LevelProgression.PlayerPickedUpLanNguyensTranScribe
     case 575336119: // PowerSource_LevelProgression.PlyrGotMedsB4Talking2Mikhaila
-    case 1781841433: // PowerSource_LevelProgression.PowerPlantRebooted
+    case kPowerPlantRebootedToken: // PowerSource_LevelProgression.PowerPlantRebooted
     case 644271385: // PowerSource_LevelProgression.PowerRestoredToCave
     case 1067074476: // PowerSource_LevelProgression.ReactorLightsOff
     case 787778004: // PowerSource_LevelProgression.ReactorLightsOn
@@ -24729,7 +24820,7 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 767850722: // SimLab.ConferenceRoomPowerShortCircuited
     case 775804479: // SimLab.Volunteers_PowerOn
     case 1242406050: // Trauma.LowerPowerOn
-    case 362247578: // WorldState.AlexLockdownInEffect
+    case kDeepStorageLockdownToken: // WorldState.AlexLockdownInEffect
     case 1480792858: // WorldState.CargoBayOxygenFixedByNPC
     case 663093060: // WorldState.FreedEngineerSurvivedAfterMorganExitedPowerStation
     case 1474822829: // WorldState.GravityTurnedOffForSideQuest
@@ -29024,6 +29115,8 @@ void ModMain::OnActiveSaveWriteComplete(void* activeSave, const char* saveName, 
     {
         m_hostInternalSnapshotWriteCompleteReceived = true;
         m_hostInternalSnapshotWriteCompleteObserved = result;
+        if (result && !safeSaveName.empty())
+            m_hostInternalSnapshotObservedPath = safeSaveName;
         LogCoop(
             std::string("host snapshot write-complete observed result=") +
             (result ? "1" : "0") +
@@ -54613,7 +54706,9 @@ void ModMain::ResetSaveTransferState(const char* lastEvent)
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_lastSaveTransferEvent = lastEvent ? lastEvent : "-";
 }
 
@@ -62983,10 +63078,13 @@ bool ModMain::QueueLocalStoryEventForHook(
     const bool nativeCargoBayExit = cargoBayEarlyExit && m_arkLevelTransitionLoadActive &&
         m_pendingArkTransitionLocationId == kLifeSupportLocation;
     const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count);
-    const bool journalUpdate = IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
+    const bool reactorCompletion = IsReactorCompletionStoryEvent(eventKind, targetId, count, m_localLevelId);
+    const bool journalUpdate = !reactorCompletion && IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     // Restoring an older save is not a new event. Native area travel keeps the live world.
+    // Reactor reboot completion only happens interactively in Power Plant, never during any load.
     if ((crossAreaStory && loading && !m_arkLevelTransitionLoadActive) ||
+        (reactorCompletion && loading) ||
         (journalUpdate && loading && !nativeCargoBayExit))
         return false;
 
@@ -63031,7 +63129,7 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
     }
 
-    const bool travelSafeStory = crossAreaStory ||
+    const bool travelSafeStory = crossAreaStory || reactorCompletion ||
         (journalUpdate && m_localLevelId != 0 && !m_localLevelName.empty() && m_localLevelName != "unknown");
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
@@ -70580,6 +70678,112 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
     return false;
 }
 
+bool ModMain::TryReadLocalBoolGameToken(int tokenId, bool& value) const
+{
+    IGameTokenSystem* tokenSystem = GetStoryGameTokenSystem();
+    if (!tokenSystem || !IsLikelyRuntimeCppObject(tokenSystem))
+        return false;
+
+    IGameToken* token = nullptr;
+    if (!TryGuardedCall(
+            "story lockdown refresh FindToken",
+            [tokenSystem, tokenId]() { return tokenSystem->FindToken(tokenId); },
+            token,
+            nullptr) ||
+        !token || !IsLikelyRuntimeCppObject(token))
+    {
+        return false;
+    }
+
+    string raw;
+    if (!TryGuardedCall(
+            "story lockdown refresh GetValueAsString",
+            [token]() { return token->GetValueAsString(); },
+            raw,
+            nullptr))
+    {
+        return false;
+    }
+
+    return ParseStoryBoolTokenValue(std::string(raw.c_str()), value);
+}
+
+size_t ModMain::RefreshLockdownTransitionDoorsAfterReboot()
+{
+    auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+    if (!entities || !IsLikelyRuntimeCppObject(entities))
+        return 0;
+
+    size_t refreshedCount = 0;
+    for (const auto& spec : kLockdownTransitionDoors)
+    {
+        if (!IsKnownSameLevel(m_localLevelName, spec.levelName))
+            continue;
+
+        if (spec.blockedIfTrueTokenA != 0)
+        {
+            bool blocked = true;
+            if (!TryReadLocalBoolGameToken(spec.blockedIfTrueTokenA, blocked) || blocked)
+                continue;
+        }
+        if (spec.blockedIfTrueTokenB != 0)
+        {
+            bool blocked = true;
+            if (!TryReadLocalBoolGameToken(spec.blockedIfTrueTokenB, blocked) || blocked)
+                continue;
+        }
+        if (spec.requiredTrueToken != 0)
+        {
+            bool satisfied = false;
+            if (!TryReadLocalBoolGameToken(spec.requiredTrueToken, satisfied) || !satisfied)
+                continue;
+        }
+
+        EntityId entityId = INVALID_ENTITYID;
+        if (!TryGuardedCall(
+                "story lockdown refresh FindEntityByGuid",
+                [entities, guid = spec.doorGuid]() { return entities->FindEntityByGuid(guid); },
+                entityId,
+                nullptr) ||
+            entityId == INVALID_ENTITYID)
+        {
+            continue;
+        }
+
+        IEntity* entity = nullptr;
+        if (!TryGuardedCall(
+                "story lockdown refresh GetEntity",
+                [entities, entityId]() { return entities->GetEntity(entityId); },
+                entity,
+                nullptr) ||
+            !entity || !IsLikelyRuntimeCppObject(entity))
+        {
+            continue;
+        }
+
+        ArkLevelTransitionDoor* door = QueryLevelTransitionDoor(*entity);
+        if (!door)
+            continue;
+
+        bool inaccessible = false;
+        if (!TryReadRuntimeValue(&door->m_bInaccessible, inaccessible) || !inaccessible)
+            continue;
+
+        if (TryGuardedVoidCall(
+                "story lockdown refresh SetInaccessible",
+                [door]() { door->SetInaccessible(false); },
+                nullptr))
+        {
+            ++refreshedCount;
+            LogCoop(
+                "Reactor reboot: refreshed lockdown transition door guid=" +
+                std::to_string(spec.doorGuid) +
+                " level=" + m_localLevelName);
+        }
+    }
+    return refreshedCount;
+}
+
 void ModMain::FlushPendingStoryEvents()
 {
     if (m_pendingStoryEvents.empty() || m_saveLoadGuardActive || m_arkLevelTransitionLoadActive ||
@@ -70618,9 +70822,10 @@ void ModMain::HandleStoryEvent(
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
     const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count);
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
-    const bool journalUpdate = !cargoBayEarlyExit && packet.levelId != 0 &&
+    const bool reactorCompletion = IsReactorCompletionStoryEvent(packet);
+    const bool journalUpdate = !cargoBayEarlyExit && !reactorCompletion && packet.levelId != 0 &&
         IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
-    const bool travelSafeStory = crossAreaStory || cargoBayEarlyExit || journalUpdate;
+    const bool travelSafeStory = crossAreaStory || cargoBayEarlyExit || reactorCompletion || journalUpdate;
     if (!travelSafeStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
@@ -70676,12 +70881,16 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
+    const bool gatheringEchoesSample =
+        packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     if (travelSafeStory && loading && !m_arkLevelTransitionLoadActive)
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
             cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
+            reactorCompletion ? "drop_reactor_completion_during_save_load" :
+            gatheringEchoesSample ? "drop_gathering_echoes_sample_during_save_load" :
             journalUpdate ? "drop_journal_update_during_save_load" : "drop_coral_quest_scan_during_save_load";
         return;
     }
@@ -70716,10 +70925,10 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    const bool gatheringEchoesSample =
-        packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
-    const bool defer = ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || journalUpdate) && loading) ||
-        ((journalUpdate || gatheringEchoesSample || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
+    const bool defer =
+        ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || reactorCompletion || journalUpdate) && loading) ||
+        ((journalUpdate || gatheringEchoesSample || cargoBayEarlyExit || reactorCompletion) && !IsGameReady()) ||
+        (otherArea && keepUntilArea);
     if (defer && keepUntilArea)
     {
         const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
@@ -70744,6 +70953,7 @@ void ModMain::HandleStoryEvent(
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
             cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
+            reactorCompletion ? "deferred_reactor_completion_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
             LogCoop(m_lastStoryEvent);
@@ -70810,6 +71020,13 @@ void ModMain::HandleStoryEvent(
         detail = "already_completed_cargo_bay_defense";
     else if (nativeCargoBayExit)
         detail = "native_cargo_bay_early_exit_queued";
+    if (applied && reactorCompletion && packet.eventKind == CoopProtocol::kStoryEventGlobalBool &&
+        packet.targetId == kDeepStorageLockdownToken && packet.count == 0 && IsGameReady())
+    {
+        // Native entry graphs already ran while locked down. Refresh only lockdown-gated transition doors
+        // whose remaining native gates are clear, preserving any keycard locks.
+        RefreshLockdownTransitionDoorsAfterReboot();
+    }
     m_applyingRemoteStoryEvent = false;
 
     if (!applied)
@@ -78051,7 +78268,9 @@ bool ModMain::BeginHostSaveTransfer()
     m_saveTransferSnapshotPending = true;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78083,6 +78302,7 @@ bool ModMain::RequestHostSaveTransferSnapshot()
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_lastSaveTransferEvent = "host snapshot requested";
     LogCoop(m_lastSaveTransferEvent);
 
@@ -78190,7 +78410,9 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_saveTransferSnapshotPending = false;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78331,6 +78553,8 @@ void ModMain::TickSaveTransfer(float frameTime)
         }
 
         const bool foundSave =
+            (!m_hostInternalSnapshotObservedPath.empty() &&
+                ResolveReadableSaveFile(m_hostInternalSnapshotObservedPath, resolvedPath)) ||
             ResolveReadableSaveFile(m_saveTransferSourcePath, resolvedPath) ||
             (!internalHostSnapshot && m_saveTransferSnapshotWaitSeconds >= 1.0f && FindNewestSaveCsf(resolvedPath));
         if (foundSave)
@@ -78351,10 +78575,19 @@ void ModMain::TickSaveTransfer(float frameTime)
 
         if (m_saveTransferSnapshotWaitSeconds >= kHostSnapshotPollTimeoutSeconds)
         {
+            static constexpr uint32_t kMaxConsecutiveSnapshotTimeouts = 3;
+            ++m_hostSnapshotConsecutiveTimeouts;
             m_saveTransferSnapshotPending = false;
             m_saveTransferStarted = false;
-            m_hasPendingHostWorldOffer = true;
-            m_lastSaveTransferEvent = "host snapshot wait timed out";
+            if (m_hostSnapshotConsecutiveTimeouts < kMaxConsecutiveSnapshotTimeouts)
+                m_hasPendingHostWorldOffer = true;
+            const std::filesystem::path saveRoot = GetPreySaveGamesRoot();
+            m_lastSaveTransferEvent =
+                "host snapshot wait timed out"
+                " observed=" + StatusToken(m_hostInternalSnapshotObservedPath.empty() ? std::string("-") : m_hostInternalSnapshotObservedPath) +
+                " source=" + StatusToken(m_saveTransferSourcePath.empty() ? std::string("-") : m_saveTransferSourcePath) +
+                " saveRoot=" + StatusToken(saveRoot.empty() ? std::string("-") : CoopFilesystem::ToUtf8(saveRoot)) +
+                " attempts=" + std::to_string(m_hostSnapshotConsecutiveTimeouts);
             LogCoop(m_lastSaveTransferEvent);
             return;
         }

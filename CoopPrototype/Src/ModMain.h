@@ -2058,6 +2058,8 @@ private:
     void HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
     void HandleEnemyMannequinAction(const CoopProtocol::EnemyMannequinActionPacket& packet);
     void HandleClientTurretStateRequest(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
+    bool TryReadLocalBoolGameToken(int tokenId, bool& value) const;
+    size_t RefreshLockdownTransitionDoorsAfterReboot();
     void FlushPendingStoryEvents();
     void HandleStoryEvent(const CoopProtocol::StoryEventPacket& packet);
     void HandleAreaObjectEvent(const CoopProtocol::AreaObjectEventPacket& packet, uint64_t& doorOpenConfirmationGuid);
@@ -4901,6 +4903,8 @@ private:
     bool m_hostInternalSnapshotSaveActive = false;
     bool m_hostInternalSnapshotWriteCompleteReceived = false;
     bool m_hostInternalSnapshotWriteCompleteObserved = false;
+    std::string m_hostInternalSnapshotObservedPath;
+    uint32_t m_hostSnapshotConsecutiveTimeouts = 0;
     struct PendingHostCheckpointSave
     {
         std::string path;
