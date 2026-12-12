@@ -433,7 +433,6 @@ constexpr uint64_t kLifeSupportLocation = 4349723564895209499ULL;
 constexpr uint64_t kCargoBayLifeSupportDoor = 0x4335CC75340305F8ULL;
 constexpr uint64_t kCargoBayTransitionsGraph = 0x4A897E55FC21B6ECULL;
 constexpr char kDeepStorageLevel[] = "campaign/executive/corporateit";
-constexpr int kDeepStorageLockdownToken = 362247578;
 constexpr uint64_t kDeepStorageObjectivesGraph = 0x49202970879F5AB6ULL;
 constexpr uint64_t kDeepStorageLockdownPa = 13680621263392408540ULL;
 constexpr uint64_t kDeepStorageLockdownAlex = 13680621263372532993ULL;
@@ -443,6 +442,72 @@ constexpr uint64_t kDataVaultReleaseButtonGuid = 4934231888997069649ULL;
 constexpr uint64_t kDataVaultFlowGraphGuid = 0x4DFBEBA0148F00F0ULL;
 constexpr uint8_t kMaxDeepStorageReplayRetries = 5;
 constexpr int kLevelTransitionDestinationToken = 101193842;
+constexpr char kPowerPlantLevel[] = "campaign/engineering/powersource";
+constexpr char kLifeSupportLevel[] = "campaign/engineering/lifesupport";
+constexpr char kArboretumLevel[] = "campaign/executive/arboretum";
+constexpr char kCrewQuartersLevel[] = "campaign/executive/crewfacilities";
+constexpr char kHardwareLabsLevel[] = "campaign/research/prototype";
+constexpr char kPsychotronicsLevel[] = "campaign/research/psychotronics";
+constexpr char kShuttleBayLevel[] = "campaign/research/shuttlebay";
+constexpr char kExteriorLevel[] = "campaign/station/exterior";
+constexpr uint64_t kCookRequestObjective = 844024417275569870ULL;
+constexpr uint64_t kFindRegulatorTask = 844024417276246077ULL;
+constexpr uint64_t kInstallRegulatorTask = 844024417276408230ULL;
+constexpr uint64_t kRepairRegulatorTask = 12889009725028455841ULL;
+constexpr int kDeepStorageLockdownToken = 362247578;
+constexpr int kReactorRebootedToken = 1105212212;
+constexpr int kPowerPlantRebootedToken = 1781841433;
+constexpr int kApexIsHereToken = 659909599;
+constexpr int kAirlockSealedInternallyArboretumToken = 709172748;
+constexpr int kAirlockSealedInternallyHardwareLabsToken = 1780726777;
+constexpr int kAirlockSealedInternallyPowerSourceToken = 2123749992;
+constexpr int kAirlockSealedInternallyPsychotronicsToken = 445174779;
+constexpr int kAirlockSealedInternallyShuttleBayToken = 2040982964;
+constexpr int kPlayerHasPropulsionSystemToken = 27997929;
+constexpr uint64_t kRebootObjective = 844024417256800234ULL;
+constexpr uint64_t kRebootCompletionDescription = 844024417283684251ULL;
+constexpr uint64_t kRebootPlantTask = 6732635291219658328ULL;
+constexpr uint64_t kCompleteReactorSequenceTask = 11824555372645051382ULL;
+constexpr uint64_t kLifeSupportLobbyDoorGuid = 0x46D254B585B27E96ULL;
+constexpr uint64_t kArboretumLobbyDoorGuid = 0x428F61F3D2C967F1ULL;
+constexpr uint64_t kArboretumExteriorDoorGuid = 0x48493AC41D3EB947ULL;
+constexpr uint64_t kCargoBayExteriorDoorGuid = 0x494B91C030730ED9ULL;
+constexpr uint64_t kPowerPlantExteriorDoorGuid = 0x45339EC8931DC958ULL;
+constexpr uint64_t kHardwareLabsExteriorDoorGuid = 0x4AD78D8E1D5171EFULL;
+constexpr uint64_t kPsychotronicsExteriorDoorGuid = 0x46F4C7D2A9A401E0ULL;
+constexpr uint64_t kShuttleBayExteriorDoorGuid = 0x42DCBF6870F8B547ULL;
+constexpr uint64_t kExteriorShuttleBayDoorGuid = 0x4A9F6C6A2D57AE42ULL;
+constexpr uint64_t kExteriorPowerPlantDoorGuid = 0x488254907118E4E9ULL;
+constexpr uint64_t kExteriorArboretumDoorGuid = 0x46975DE156D221F9ULL;
+constexpr uint64_t kExteriorHardwareLabsDoorGuid = 0x41CF07E359E146E5ULL;
+constexpr uint64_t kExteriorPsychotronicsDoorGuid = 0x4B99A0EE24BB86BFULL;
+
+struct LockdownTransitionDoorSpec
+{
+    const char* levelName;
+    uint64_t doorGuid;
+    int blockedIfTrueTokenA;
+    int blockedIfTrueTokenB;
+    int requiredTrueToken;
+};
+
+// Every ArkLevelTransitionDoor made inaccessible by WorldState.AlexLockdownInEffect (362247578)
+// across the campaign, paired with its remaining native blocking/prerequisite tokens.
+constexpr LockdownTransitionDoorSpec kLockdownTransitionDoors[] = {
+    {kLifeSupportLevel, kLifeSupportLobbyDoorGuid, 0, 0, 0},
+    {kArboretumLevel, kArboretumLobbyDoorGuid, 0, 0, 0},
+    {kArboretumLevel, kArboretumExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyArboretumToken, 0},
+    {kCargoBayLevel, kCargoBayExteriorDoorGuid, 0, 0, 0},
+    {kPowerPlantLevel, kPowerPlantExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPowerSourceToken, 0},
+    {kHardwareLabsLevel, kHardwareLabsExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyHardwareLabsToken, kPlayerHasPropulsionSystemToken},
+    {kPsychotronicsLevel, kPsychotronicsExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPsychotronicsToken, 0},
+    {kShuttleBayLevel, kShuttleBayExteriorDoorGuid, kApexIsHereToken, kAirlockSealedInternallyShuttleBayToken, kPlayerHasPropulsionSystemToken},
+    {kExteriorLevel, kExteriorShuttleBayDoorGuid, kApexIsHereToken, kAirlockSealedInternallyShuttleBayToken, 0},
+    {kExteriorLevel, kExteriorPowerPlantDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPowerSourceToken, 0},
+    {kExteriorLevel, kExteriorArboretumDoorGuid, kApexIsHereToken, kAirlockSealedInternallyArboretumToken, 0},
+    {kExteriorLevel, kExteriorHardwareLabsDoorGuid, kApexIsHereToken, kAirlockSealedInternallyHardwareLabsToken, 0},
+    {kExteriorLevel, kExteriorPsychotronicsDoorGuid, kApexIsHereToken, kAirlockSealedInternallyPsychotronicsToken, 0},
+};
 constexpr uint64_t kCoopMainLiftOutageRemoteEventId = 1713490239423853535ULL;
 constexpr const char* kCoopMainLiftOutageRemoteEventWireValue =
     "1713490239423853535";
@@ -3645,6 +3710,82 @@ bool IsCargoBayEarlyExitStoryEvent(const CoopProtocol::StoryEventPacket& packet)
         IsCargoBayEarlyExitStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
 }
 
+bool IsReactorCompletionStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId != HashNormalizedLevelName(kPowerPlantLevel))
+        return false;
+
+    // Breakers and reactor controls stay local. These changes resume station-wide progression.
+    switch (eventKind)
+    {
+    case CoopProtocol::kStoryEventGlobalBool:
+        return (targetId == kDeepStorageLockdownToken && count == 0) ||
+            ((targetId == kReactorRebootedToken || targetId == kPowerPlantRebootedToken) && count == 1);
+    case CoopProtocol::kStoryEventObjectiveCompleted:
+        return targetId == kRebootObjective &&
+            count == static_cast<int32_t>(EArkObjectiveState::COMPLETED);
+    case CoopProtocol::kStoryEventObjectiveDescription:
+        return targetId == kRebootCompletionDescription && count == 1;
+    case CoopProtocol::kStoryEventTaskCompleted:
+        return (targetId == kRebootPlantTask || targetId == kCompleteReactorSequenceTask) &&
+            count == static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED);
+    default:
+        return false;
+    }
+}
+
+bool IsReactorCompletionStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsReactorCompletionStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
+}
+
+bool IsCookRegulatorStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint64_t levelId)
+{
+    if (levelId == HashNormalizedLevelName(kArboretumLevel))
+    {
+        // Share the two journal changes from the greenhouse pickup, not the physical regulator.
+        return (eventKind == CoopProtocol::kStoryEventTaskCompleted && targetId == kFindRegulatorTask &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED)) ||
+            (eventKind == CoopProtocol::kStoryEventTaskActivated && targetId == kInstallRegulatorTask &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE));
+    }
+
+    if (levelId == HashNormalizedLevelName(kCrewQuartersLevel))
+    {
+        // Share Crew Quarters regulator install/repair progress and Cook quest completion/failure
+        // so peers in other areas do not stay stuck on obsolete regulator tasks.
+        switch (eventKind)
+        {
+        case CoopProtocol::kStoryEventTaskCompleted:
+            return (targetId == kInstallRegulatorTask || targetId == kRepairRegulatorTask) &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED);
+        case CoopProtocol::kStoryEventTaskDeactivated:
+            return (targetId == kFindRegulatorTask || targetId == kRepairRegulatorTask) &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::INACTIVE);
+        case CoopProtocol::kStoryEventTaskFailed:
+            return (targetId == kFindRegulatorTask ||
+                    targetId == kInstallRegulatorTask ||
+                    targetId == kRepairRegulatorTask) &&
+                count == static_cast<int32_t>(EArkObjectiveTaskState::FAILED);
+        case CoopProtocol::kStoryEventObjectiveCompleted:
+            return targetId == kCookRequestObjective &&
+                count == static_cast<int32_t>(EArkObjectiveState::COMPLETED);
+        case CoopProtocol::kStoryEventObjectiveFailed:
+            return targetId == kCookRequestObjective &&
+                count == static_cast<int32_t>(EArkObjectiveState::FAILED);
+        default:
+            return false;
+        }
+    }
+
+    return false;
+}
+
+bool IsCookRegulatorStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsCookRegulatorStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.levelId);
+}
+
 bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_t payloadSize)
 {
     if (payloadType != static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent) ||
@@ -3654,6 +3795,8 @@ bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_
     std::memcpy(&packet, payload, sizeof(packet));
     return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags) ||
         IsCargoBayEarlyExitStoryEvent(packet) ||
+        IsReactorCompletionStoryEvent(packet) ||
+        IsCookRegulatorStoryEvent(packet) ||
         (packet.levelId != 0 && IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId));
 }
 
@@ -6579,9 +6722,21 @@ uint32_t ClassifyPoseWeaponText(std::string_view lowerText)
     return 0;
 }
 
+bool IsLikelyRuntimeObjectFastInModMain(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        CoopRuntimeGuards::IsRuntimePointerInLoadedModule(vtable);
+}
+
 uint32_t ClassifyPoseWeapon(CArkWeapon* weapon)
 {
-    if (!weapon || !IsLikelyRuntimeCppObject(weapon, sizeof(CArkWeapon)))
+    if (!weapon || !IsLikelyRuntimeObjectFastInModMain(weapon))
         return 0;
 
     std::string text;
@@ -7899,7 +8054,7 @@ void ModMain::RecordNpcSemanticTrace(
     const char* entityName = "-";
     std::string guardReason;
 
-    if (npc && CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (npc && IsLikelyRuntimeObjectFastInModMain(npc))
     {
         TryGuardedCall("npc semantic GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &guardReason);
     }
@@ -16905,23 +17060,17 @@ static std::uintptr_t ArkNpcAbility_Perform_SemanticTrace_Hook(
     // An aliased or incorrectly identified call through this RVA may have a
     // completely different argument shape. Never interpret it as Perform
     // unless every required argument has a credible runtime representation.
+    const void* paramsProbe = nullptr;
+    const void* instanceProbe = nullptr;
     const bool plausiblePerformCall =
         ability != nullptr &&
         npc != nullptr &&
         params != nullptr &&
         abilityInstance != nullptr &&
-        IsLikelyRuntimeCppObject(
-            ability,
-            sizeof(void*)) &&
-        IsLikelyRuntimeCppObject(
-            npc,
-            sizeof(void*) * 4) &&
-        IsReadableRuntimePointer(
-            params,
-            sizeof(void*)) &&
-        IsReadableRuntimePointer(
-            abilityInstance,
-            sizeof(void*));
+        IsLikelyRuntimeObjectFastInModMain(ability) &&
+        IsLikelyRuntimeObjectFastInModMain(npc) &&
+        TryReadRuntimeValue(reinterpret_cast<const void* const*>(params), paramsProbe) &&
+        TryReadRuntimeValue(reinterpret_cast<const void* const*>(abilityInstance), instanceProbe);
 
     if (!plausiblePerformCall)
         return invokeOriginal();
@@ -17449,8 +17598,8 @@ void ModMain::TickLocalFocusedOperatorCombat(float frameTime)
 
         if (!binding.helper ||
             !binding.npc ||
-            !CoopRuntimeGuards::IsLikelyRuntimeCppObject(binding.npc, sizeof(void*) * 4) ||
-            !CoopRuntimeGuards::IsLikelyRuntimeCppObject(binding.helper, sizeof(void*) * 4) ||
+            !IsLikelyRuntimeObjectFastInModMain(binding.npc) ||
+            !IsLikelyRuntimeObjectFastInModMain(binding.helper) ||
             !gEnv ||
             !gEnv->pEntitySystem ||
             m_networkMode == CoopNetworkMode::Off ||
@@ -17658,6 +17807,14 @@ static void ArkNpcBodyState_StoreAction_Hook(void* stateSlot, void* transitionPa
             callChain.c_str());
 }
 
+static EntityId TryFastReadTransformHookEntityId(CEntity* entity)
+{
+    EntityId entityId = INVALID_ENTITYID;
+    if (!entity || !TryReadRuntimeValue(&entity->m_nID, entityId))
+        return INVALID_ENTITYID;
+    return entityId;
+}
+
 static CoopHookStats::Slot* s_hookStatSetPosRotScale = CoopHookStats::Register("CEntity::SetPosRotScale");
 static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
     CEntity* entity,
@@ -17670,7 +17827,9 @@ static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetPosRotScale");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPosRotScale"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPosRotScale", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17693,20 +17852,23 @@ static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
         s_hookCEntitySetPosRotScale.InvokeOrig(entity, safePosition, safeRotation, scale, whyFlags);
     };
 
-    Vec3 rewrittenPosition = position;
-    Quat rewrittenRotation = rotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetPosRotScale",
-            true,
-            true,
-            rewrittenPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenPosition, rewrittenRotation);
-        return;
+        Vec3 rewrittenPosition = position;
+        Quat rewrittenRotation = rotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetPosRotScale",
+                true,
+                true,
+                rewrittenPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenPosition, rewrittenRotation);
+            return;
+        }
     }
 
     invokeOrig(position, rotation);
@@ -17722,7 +17884,9 @@ static void CEntity_SetWorldTM_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetWorldTM");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetWorldTM"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetWorldTM", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17745,31 +17909,34 @@ static void CEntity_SetWorldTM_RemoteEnemyTransform_Hook(
         s_hookCEntitySetWorldTM.InvokeOrig(entity, safeTm, whyFlags);
     };
 
-    Matrix34 rewrittenTm = tm;
-    const Vec3 originalPosition = tm.GetTranslation();
-    Quat originalRotation(tm);
-    originalRotation.Normalize();
-    Vec3 rewrittenPosition = originalPosition;
-    Quat rewrittenRotation = originalRotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetWorldTM",
-            true,
-            true,
-            rewrittenPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        const bool positionChanged = (rewrittenPosition - originalPosition).GetLengthSquared() > 0.000001f;
-        const bool rotationChanged = std::fabs(originalRotation | rewrittenRotation) < 0.999999f;
-        if (rotationChanged)
-            rewrittenTm = Matrix34::Create(tm.GetScale(), rewrittenRotation, positionChanged ? rewrittenPosition : originalPosition);
-        else if (positionChanged)
-            rewrittenTm.SetTranslation(rewrittenPosition);
+        Matrix34 rewrittenTm = tm;
+        const Vec3 originalPosition = tm.GetTranslation();
+        Quat originalRotation(tm);
+        originalRotation.Normalize();
+        Vec3 rewrittenPosition = originalPosition;
+        Quat rewrittenRotation = originalRotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetWorldTM",
+                true,
+                true,
+                rewrittenPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            const bool positionChanged = (rewrittenPosition - originalPosition).GetLengthSquared() > 0.000001f;
+            const bool rotationChanged = std::fabs(originalRotation | rewrittenRotation) < 0.999999f;
+            if (rotationChanged)
+                rewrittenTm = Matrix34::Create(tm.GetScale(), rewrittenRotation, positionChanged ? rewrittenPosition : originalPosition);
+            else if (positionChanged)
+                rewrittenTm.SetTranslation(rewrittenPosition);
 
-        invokeOrig(rewrittenTm);
-        return;
+            invokeOrig(rewrittenTm);
+            return;
+        }
     }
 
     invokeOrig(tm);
@@ -17787,7 +17954,9 @@ static void CEntity_SetPos_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetPos");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPos"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPos", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17810,20 +17979,23 @@ static void CEntity_SetPos_RemoteEnemyTransform_Hook(
         s_hookCEntitySetPos.InvokeOrig(entity, safePosition, whyFlags, recalcPhysicsBounds, force);
     };
 
-    Vec3 rewrittenPosition = position;
-    Quat unusedRotation(IDENTITY);
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetPos",
-            true,
-            false,
-            rewrittenPosition,
-            unusedRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenPosition);
-        return;
+        Vec3 rewrittenPosition = position;
+        Quat unusedRotation(IDENTITY);
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetPos",
+                true,
+                false,
+                rewrittenPosition,
+                unusedRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenPosition);
+            return;
+        }
     }
 
     invokeOrig(position);
@@ -17839,7 +18011,9 @@ static void CEntity_SetRotation_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetRotation");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetRotation"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetRotation", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17862,20 +18036,23 @@ static void CEntity_SetRotation_RemoteEnemyTransform_Hook(
         s_hookCEntitySetRotation.InvokeOrig(entity, safeRotation, whyFlags);
     };
 
-    Vec3 unusedPosition(ZERO);
-    Quat rewrittenRotation = rotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetRotation",
-            false,
-            true,
-            unusedPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenRotation);
-        return;
+        Vec3 unusedPosition(ZERO);
+        Quat rewrittenRotation = rotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetRotation",
+                false,
+                true,
+                unusedPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenRotation);
+            return;
+        }
     }
 
     invokeOrig(rotation);
@@ -24649,8 +24826,8 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 857818615: // DahlTeamStatus.RedSquadDefeated
     case 1419223286: // DahlTeamStatus.GreenSquadDefeated
     case 1461992527: // DahlTeamStatus.YellowSquadDefeated
-    case 1105212212: // WorldState.ReactorRebooted
-    case 659909599: // WorldState.ApexIsHere
+    case kReactorRebootedToken: // WorldState.ReactorRebooted
+    case kApexIsHereToken: // WorldState.ApexIsHere
     case 386172703: // WorldState.TalosDestructionON
     case 80397968: // PlayerState.HaveAlexKey
     case 404116007: // CharacterFates.AlexDied
@@ -24679,11 +24856,11 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 873356940: // WorldState.PlayerPlacedNullWave
     case 139022354: // Prototype_States.PlayerRepairedSatellite
     // Asset-derived shared alarm, lockdown, power, gravity, airlock and oxygen routing.
-    case 709172748: // AirlockStates.AirlockSealedInternally_Arboretum
-    case 1780726777: // AirlockStates.AirlockSealedInternally_HardwareLabs
-    case 2123749992: // AirlockStates.AirlockSealedInternally_PowerSource
-    case 445174779: // AirlockStates.AirlockSealedInternally_Psychotronics
-    case 2040982964: // AirlockStates.AirlockSealedInternally_ShuttleBay
+    case kAirlockSealedInternallyArboretumToken: // AirlockStates.AirlockSealedInternally_Arboretum
+    case kAirlockSealedInternallyHardwareLabsToken: // AirlockStates.AirlockSealedInternally_HardwareLabs
+    case kAirlockSealedInternallyPowerSourceToken: // AirlockStates.AirlockSealedInternally_PowerSource
+    case kAirlockSealedInternallyPsychotronicsToken: // AirlockStates.AirlockSealedInternally_Psychotronics
+    case kAirlockSealedInternallyShuttleBayToken: // AirlockStates.AirlockSealedInternally_ShuttleBay
     case 358076143: // Arboretum.ZeroG_NoOxygen
     case 1487819434: // CargoBay.FabricatorPowerRestored
     case 1620705998: // CargoBay.SecurityTeamArmed
@@ -24711,7 +24888,7 @@ static bool IsWhitelistedStoryGlobalBoolTokenId(int tokenId)
     case 496257776: // PowerSource_LevelProgression.PlayerHasMikhailasMeds
     case 924476825: // PowerSource_LevelProgression.PlayerPickedUpLanNguyensTranScribe
     case 575336119: // PowerSource_LevelProgression.PlyrGotMedsB4Talking2Mikhaila
-    case 1781841433: // PowerSource_LevelProgression.PowerPlantRebooted
+    case kPowerPlantRebootedToken: // PowerSource_LevelProgression.PowerPlantRebooted
     case 644271385: // PowerSource_LevelProgression.PowerRestoredToCave
     case 1067074476: // PowerSource_LevelProgression.ReactorLightsOff
     case 787778004: // PowerSource_LevelProgression.ReactorLightsOn
@@ -27343,20 +27520,39 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
         return;
     }
 
+    const bool journaledEvent =
+        event.event == ENTITY_EVENT_XFORM ||
+        event.event == ENTITY_EVENT_DONE ||
+        event.event == ENTITY_EVENT_HIDE ||
+        event.event == ENTITY_EVENT_UNHIDE ||
+        event.event == ENTITY_EVENT_ENABLE_PHYSICS ||
+        event.event == ENTITY_EVENT_PHYSICS_CHANGE_STATE;
+    if (!journaledEvent && event.event != ENTITY_EVENT_COLLISION)
+    {
+        m_areaStateJournal.NoteEntityEvent(std::string(), entity, event);
+        return;
+    }
+    if (event.event == ENTITY_EVENT_COLLISION)
+    {
+        m_areaStateJournal.NoteEntityEvent(std::string(), entity, event);
+        HandleLivePropCollisionEvent(entity, event);
+        return;
+    }
+
     const std::string levelName = NormalizeLevelName(GetCurrentLevelName());
     if (levelName.empty() || levelName == "unknown")
         return;
 
     m_areaStateJournal.NoteEntityEvent(levelName, entity, event);
-    if (event.event == ENTITY_EVENT_COLLISION)
-        HandleLivePropCollisionEvent(entity, event);
 
     if (event.event == ENTITY_EVENT_XFORM ||
         event.event == ENTITY_EVENT_HIDE ||
         event.event == ENTITY_EVENT_UNHIDE)
     {
-        const bool traceEvents = m_livePropTraceEvents || m_livePropOpenEventFilter || EnvFlagEnabled("COOP_LIVE_PROP_TRACE_EVENTS");
-        const bool openEventFilter = m_livePropOpenEventFilter || EnvFlagEnabled("COOP_LIVE_PROP_OPEN_EVENT_FILTER");
+        static const bool s_envLivePropTraceEvents = EnvFlagEnabled("COOP_LIVE_PROP_TRACE_EVENTS");
+        static const bool s_envLivePropOpenEventFilter = EnvFlagEnabled("COOP_LIVE_PROP_OPEN_EVENT_FILTER");
+        const bool traceEvents = m_livePropTraceEvents || m_livePropOpenEventFilter || s_envLivePropTraceEvents;
+        const bool openEventFilter = m_livePropOpenEventFilter || s_envLivePropOpenEventFilter;
         if (traceEvents)
         {
             ++m_livePropEventTraceTotal;
@@ -27385,11 +27581,13 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
         bool eventWasContactDiscovered = false;
         bool eventWasAuthoredMover = false;
         uint64_t eventGuid = 0;
-        EntityId entityId = INVALID_ENTITYID;
+        bool eventGuidRead = false;
+        EntityId entityId = coverageEntityId;
         std::string livePropReason;
-        if (TryGuardedCall("live prop event IEntity::GetId", [&entity]() { return entity.GetId(); }, entityId, &livePropReason) &&
-            entityId != INVALID_ENTITYID &&
-            ArkPlayer::GetInstancePtr())
+        if (entityId == INVALID_ENTITYID)
+            TryGuardedCall("live prop event IEntity::GetId", [&entity]() { return entity.GetId(); }, entityId, &livePropReason);
+
+        if (entityId != INVALID_ENTITYID && ArkPlayer::GetInstancePtr())
         {
             unsigned carriedEntityId = INVALID_ENTITYID;
             if (TryGuardedCall(
@@ -27407,10 +27605,15 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
             }
         }
 
-        if (!shouldQueueLiveProp)
+        const bool checkAuthoredMover =
+            event.event == ENTITY_EVENT_XFORM &&
+            (m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive());
+        if (!shouldQueueLiveProp && (!m_liveProps.empty() || checkAuthoredMover))
         {
-            if (TryGuardedCall("live prop event IEntity::GetGuid", [&entity]() { return entity.GetGuid(); }, eventGuid, &livePropReason) &&
+            eventGuidRead = TryGuardedCall("live prop event IEntity::GetGuid", [&entity]() { return entity.GetGuid(); }, eventGuid, &livePropReason);
+            if (eventGuidRead &&
                 eventGuid != 0 &&
+                !m_liveProps.empty() &&
                 m_liveProps.find(eventGuid) != m_liveProps.end())
             {
                 shouldQueueLiveProp = true;
@@ -27418,16 +27621,7 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
             }
         }
 
-        if (event.event == ENTITY_EVENT_XFORM && eventGuid == 0)
-        {
-            TryGuardedCall(
-                "authored mover event IEntity::GetGuid",
-                [&entity]() { return entity.GetGuid(); },
-                eventGuid,
-                &livePropReason);
-        }
-        if (event.event == ENTITY_EVENT_XFORM &&
-            (m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive()) &&
+        if (checkAuthoredMover &&
             (eventGuid == 5389049150946449579ULL ||
                 eventGuid == 5114921584089089230ULL ||
                 eventGuid == 5617616201710343076ULL))
@@ -27484,8 +27678,9 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
 
         if (shouldQueueLiveProp)
         {
-            uint64_t debugGuid = 0;
-            TryGuardedCall("live prop debug event guid", [&entity]() { return entity.GetGuid(); }, debugGuid, &livePropReason);
+            uint64_t debugGuid = eventGuid;
+            if (!eventGuidRead)
+                TryGuardedCall("live prop debug event guid", [&entity]() { return entity.GetGuid(); }, debugGuid, &livePropReason);
             const auto debugIt = debugGuid != 0 ? m_liveProps.find(debugGuid) : m_liveProps.end();
             const LivePropState* debugState = debugIt != m_liveProps.end() ? &debugIt->second : nullptr;
             const char* eventName =
@@ -29033,6 +29228,8 @@ void ModMain::OnActiveSaveWriteComplete(void* activeSave, const char* saveName, 
     {
         m_hostInternalSnapshotWriteCompleteReceived = true;
         m_hostInternalSnapshotWriteCompleteObserved = result;
+        if (result && !safeSaveName.empty())
+            m_hostInternalSnapshotObservedPath = safeSaveName;
         LogCoop(
             std::string("host snapshot write-complete observed result=") +
             (result ? "1" : "0") +
@@ -35146,14 +35343,14 @@ void ModMain::Draw()
 
 ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
 {
-    if (!IsLikelyRuntimeCppObject(&entity))
+    if (!IsLikelyRuntimeObjectFastInModMain(&entity))
         return nullptr;
 
     std::string guardReason;
     IEntityClass* entityClass = nullptr;
     if (!TryGuardedCall("IEntity::GetClass transition", [&entity]() { return entity.GetClass(); }, entityClass, &guardReason))
         return nullptr;
-    if (!IsLikelyRuntimeCppObject(entityClass))
+    if (!IsLikelyRuntimeObjectFastInModMain(entityClass))
         return nullptr;
 
     const char* className = nullptr;
@@ -35169,7 +35366,7 @@ ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
         return nullptr;
     }
 
-    if (!IsLikelyRuntimeCppObject(framework))
+    if (!IsLikelyRuntimeObjectFastInModMain(framework))
         return nullptr;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -35185,7 +35382,7 @@ ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
     {
         return nullptr;
     }
-    if (!IsLikelyRuntimeCppObject(extension, sizeof(ArkLevelTransitionDoor)))
+    if (!IsLikelyRuntimeObjectFastInModMain(extension))
         return nullptr;
 
     return static_cast<ArkLevelTransitionDoor*>(extension);
@@ -35982,7 +36179,7 @@ bool ModMain::TryCorrectTransitionWorldUIScreenLocation(
 {
     if (m_networkMode == CoopNetworkMode::Off ||
         !owner ||
-        !IsLikelyRuntimeCppObject(owner, sizeof(ArkWorldUIOwner)) ||
+        !IsLikelyRuntimeObjectFastInModMain(owner) ||
         !location.IsValid())
     {
         return false;
@@ -36002,20 +36199,20 @@ bool ModMain::TryCorrectTransitionWorldUIScreenLocation(
             [owner]() { return &owner->m_interactiveScreen; },
             interactiveScreen,
             &guardReason) ||
-        !IsLikelyRuntimeCppObject(interactiveScreen) ||
+        !IsLikelyRuntimeObjectFastInModMain(interactiveScreen) ||
         !TryGuardedCall(
             "transition screen location owner entity",
             [interactiveScreen]() { return interactiveScreen->GetEntity(); },
             ownerEntity,
             &guardReason) ||
         !ownerEntity ||
-        !IsLikelyRuntimeCppObject(ownerEntity) ||
+        !IsLikelyRuntimeObjectFastInModMain(ownerEntity) ||
         !TryGuardedCall(
             "transition screen location owner class",
             [ownerEntity]() { return ownerEntity->GetClass(); },
             ownerClass,
             &guardReason) ||
-        !IsLikelyRuntimeCppObject(ownerClass) ||
+        !IsLikelyRuntimeObjectFastInModMain(ownerClass) ||
         !TryGuardedCall(
             "transition screen location owner class name",
             [ownerClass]() { return ownerClass->GetName(); },
@@ -37670,6 +37867,9 @@ void ModMain::MainUpdate(unsigned updateFlags)
             const std::string hooks = CoopHookStats::BuildReport();
             if (!hooks.empty())
                 out << " hooks=" << hooks;
+            const std::string guardOps = CoopRuntimeGuards::GetGuardOpReport();
+            if (!guardOps.empty())
+                out << " guardOps=" << guardOps;
             CoopRuntimeLog::Write(out.str());
             CoopHookStats::ResetAll();
         }
@@ -38075,25 +38275,33 @@ bool ModMain::ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stag
     return true;
 }
 
-bool ModMain::ShouldBlockRemoteProxyTransformWrite(IEntity* entity, const char* stage)
+bool ModMain::ShouldBlockRemoteProxyTransformWrite(
+    IEntity* entity,
+    const char* stage,
+    EntityId preReadEntityId)
 {
     if (m_remoteProxyTransformWriteDepth != 0 ||
         m_networkMode == CoopNetworkMode::Off ||
-        !entity)
+        !entity ||
+        (m_proxyEntityId == INVALID_ENTITYID &&
+            m_remotePeers.empty() &&
+            m_transitionRuntimeProxyEntityIds.empty()))
     {
         return false;
     }
 
-    EntityId entityId = INVALID_ENTITYID;
-    if (!TryGuardedCall(
+    EntityId entityId = preReadEntityId;
+    if (entityId == INVALID_ENTITYID &&
+        !TryGuardedCall(
             "remote proxy transform gate GetId",
             [entity]() { return entity->GetId(); },
             entityId,
-            nullptr) ||
-        !IsRemoteProxyEntity(entityId))
+            nullptr))
     {
         return false;
     }
+    if (!IsRemoteProxyEntity(entityId))
+        return false;
 
     // A remote player is a packet-driven visual avatar, never a local ArkHuman.
     // Dropping the native write entirely also prevents the character controller
@@ -54652,7 +54860,9 @@ void ModMain::ResetSaveTransferState(const char* lastEvent)
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_lastSaveTransferEvent = lastEvent ? lastEvent : "-";
 }
 
@@ -62195,18 +62405,21 @@ bool ModMain::PreserveCompletedCargoArrivalTask(
     const ArkObjectiveComponent* component, uint64_t taskId, int state) const
 {
     // Both dock routes can activate Find Sarah again when a second player arrives.
+    const bool terminalState =
+        state == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+        state == static_cast<int>(EArkObjectiveTaskState::FAILED);
     return taskId == kCargoBayFindSarahTask &&
-        state == static_cast<int>(EArkObjectiveTaskState::COMPLETED) &&
-        m_networkMode != CoopNetworkMode::Off && m_hasRemoteEndpoint &&
+        terminalState &&
+        m_networkMode != CoopNetworkMode::Off &&
         IsKnownSameLevel(m_localLevelName, kCargoBayLevel) && IsLocalStoryObjectiveComponent(component);
 }
 
 bool ModMain::PreserveCargoBayShippingDescription(const ArkObjectiveComponent* component, int64_t descriptionId) const
 {
     const bool initial = descriptionId == kCargoBayShippingInitialDescription;
-    const bool remoteGreeting = m_applyingRemoteStoryEvent && descriptionId == kCargoBayShippingDoorOpenDescription;
-    if ((!initial && !remoteGreeting) ||
-        m_networkMode == CoopNetworkMode::Off || !m_hasRemoteEndpoint ||
+    const bool doorOpen = descriptionId == kCargoBayShippingDoorOpenDescription;
+    if ((!initial && !doorOpen) ||
+        m_networkMode == CoopNetworkMode::Off ||
         !IsKnownSameLevel(m_localLevelName, kCargoBayLevel) || !IsLocalStoryObjectiveComponent(component))
     {
         return false;
@@ -63388,10 +63601,16 @@ bool ModMain::QueueLocalStoryEventForHook(
     const bool nativeCargoBayExit = cargoBayEarlyExit && m_arkLevelTransitionLoadActive &&
         m_pendingArkTransitionLocationId == kLifeSupportLocation;
     const bool crossAreaStory = IsCrossAreaStoryEvent(eventKind, targetId, count, flags);
-    const bool journalUpdate = !crossAreaStory && IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
-    const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
-    // Restoring an older save is not a new event. Native area travel keeps the live world.
-    if ((crossAreaStory && loading && !m_arkLevelTransitionLoadActive) ||
+    const bool reactorCompletion = IsReactorCompletionStoryEvent(eventKind, targetId, count, m_localLevelId);
+    const bool cookRegulator = IsCookRegulatorStoryEvent(eventKind, targetId, count, m_localLevelId);
+    const bool crossAreaProgress = reactorCompletion || cookRegulator;
+    const bool journalUpdate = !crossAreaStory && !crossAreaProgress && IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
+    const bool saveDeserializing = m_saveLoadGuardActive || m_pendingPostLoadResync;
+    const bool loading = saveDeserializing || m_arkLevelTransitionLoadActive;
+    // Restoring or deserializing save/transition state is not a new event. Native area travel keeps the live world.
+    // Reactor reboot completion and Cook regulator milestones only happen interactively, never during any load.
+    if ((crossAreaStory && saveDeserializing) ||
+        (crossAreaProgress && loading) ||
         (journalUpdate && loading && !nativeCargoBayExit))
         return false;
 
@@ -63436,7 +63655,7 @@ bool ModMain::QueueLocalStoryEventForHook(
         return false;
     }
 
-    const bool travelSafeStory = crossAreaStory ||
+    const bool travelSafeStory = crossAreaStory || crossAreaProgress ||
         (journalUpdate && m_localLevelId != 0 && !m_localLevelName.empty() && m_localLevelName != "unknown");
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
@@ -71028,6 +71247,241 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
     return false;
 }
 
+bool ModMain::TryReadLocalBoolGameToken(int tokenId, bool& value) const
+{
+    IGameTokenSystem* tokenSystem = GetStoryGameTokenSystem();
+    if (!tokenSystem || !IsLikelyRuntimeCppObject(tokenSystem))
+        return false;
+
+    IGameToken* token = nullptr;
+    if (!TryGuardedCall(
+            "story lockdown refresh FindToken",
+            [tokenSystem, tokenId]() { return tokenSystem->FindToken(tokenId); },
+            token,
+            nullptr) ||
+        !token || !IsLikelyRuntimeCppObject(token))
+    {
+        return false;
+    }
+
+    string raw;
+    if (!TryGuardedCall(
+            "story lockdown refresh GetValueAsString",
+            [token]() { return token->GetValueAsString(); },
+            raw,
+            nullptr))
+    {
+        return false;
+    }
+
+    return ParseStoryBoolTokenValue(std::string(raw.c_str()), value);
+}
+
+size_t ModMain::RefreshLockdownTransitionDoorsAfterReboot()
+{
+    auto* entities = gEnv ? gEnv->pEntitySystem : nullptr;
+    if (!entities || !IsLikelyRuntimeCppObject(entities))
+        return 0;
+
+    size_t refreshedCount = 0;
+    for (const auto& spec : kLockdownTransitionDoors)
+    {
+        if (!IsKnownSameLevel(m_localLevelName, spec.levelName))
+            continue;
+
+        if (spec.blockedIfTrueTokenA != 0)
+        {
+            bool blocked = true;
+            if (!TryReadLocalBoolGameToken(spec.blockedIfTrueTokenA, blocked) || blocked)
+                continue;
+        }
+        if (spec.blockedIfTrueTokenB != 0)
+        {
+            bool blocked = true;
+            if (!TryReadLocalBoolGameToken(spec.blockedIfTrueTokenB, blocked) || blocked)
+                continue;
+        }
+        if (spec.requiredTrueToken != 0)
+        {
+            bool satisfied = false;
+            if (!TryReadLocalBoolGameToken(spec.requiredTrueToken, satisfied) || !satisfied)
+                continue;
+        }
+
+        EntityId entityId = INVALID_ENTITYID;
+        if (!TryGuardedCall(
+                "story lockdown refresh FindEntityByGuid",
+                [entities, guid = spec.doorGuid]() { return entities->FindEntityByGuid(guid); },
+                entityId,
+                nullptr) ||
+            entityId == INVALID_ENTITYID)
+        {
+            continue;
+        }
+
+        IEntity* entity = nullptr;
+        if (!TryGuardedCall(
+                "story lockdown refresh GetEntity",
+                [entities, entityId]() { return entities->GetEntity(entityId); },
+                entity,
+                nullptr) ||
+            !entity || !IsLikelyRuntimeCppObject(entity))
+        {
+            continue;
+        }
+
+        ArkLevelTransitionDoor* door = QueryLevelTransitionDoor(*entity);
+        if (!door)
+            continue;
+
+        bool inaccessible = false;
+        if (!TryReadRuntimeValue(&door->m_bInaccessible, inaccessible) || !inaccessible)
+            continue;
+
+        if (TryGuardedVoidCall(
+                "story lockdown refresh SetInaccessible",
+                [door]() { door->SetInaccessible(false); },
+                nullptr))
+        {
+            ++refreshedCount;
+            LogCoop(
+                "Reactor reboot: refreshed lockdown transition door guid=" +
+                std::to_string(spec.doorGuid) +
+                " level=" + m_localLevelName);
+        }
+    }
+    return refreshedCount;
+}
+
+bool ShouldSkipCookRegulatorStoryEvent(
+    ArkObjectiveComponent* component,
+    const CoopProtocol::StoryEventPacket& packet,
+    std::string& skipDetail)
+{
+    if (!component)
+        return false;
+
+    int objectiveState = static_cast<int>(EArkObjectiveState::UNASSIGNED);
+    if (!TryReadStoryObjectiveState(
+            component,
+            static_cast<int64_t>(kCookRequestObjective),
+            objectiveState,
+            "Cook regulator objective state",
+            nullptr))
+    {
+        skipDetail = "cook_request_objective_state_unreadable";
+        return true;
+    }
+
+    const bool isObjectiveMutation =
+        packet.eventKind == CoopProtocol::kStoryEventObjectiveCompleted ||
+        packet.eventKind == CoopProtocol::kStoryEventObjectiveFailed;
+
+    if (objectiveState == static_cast<int>(EArkObjectiveState::COMPLETED))
+    {
+        skipDetail = "cook_request_objective_already_completed";
+        return true;
+    }
+
+    if (objectiveState == static_cast<int>(EArkObjectiveState::FAILED))
+    {
+        // Crew Quarters' native death FlowGraph fails The Cook's Request before failing the active task.
+        // Allow failing a still-active task on an already-failed objective without ever resurrecting it.
+        if (packet.eventKind == CoopProtocol::kStoryEventTaskFailed)
+        {
+            int taskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+            if (TryReadStoryTaskState(
+                    component,
+                    static_cast<int64_t>(packet.targetId),
+                    taskState,
+                    "Cook regulator failed-objective task state",
+                    nullptr) &&
+                taskState == static_cast<int>(EArkObjectiveTaskState::ACTIVE))
+            {
+                return false;
+            }
+        }
+        skipDetail = "cook_request_objective_already_failed";
+        return true;
+    }
+
+    if (objectiveState != static_cast<int>(EArkObjectiveState::ASSIGNED))
+    {
+        skipDetail = "cook_request_objective_unassigned";
+        return true;
+    }
+
+    if (isObjectiveMutation)
+        return false;
+
+    int targetTaskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+    if (!TryReadStoryTaskState(
+            component,
+            static_cast<int64_t>(packet.targetId),
+            targetTaskState,
+            "Cook regulator target task state",
+            nullptr))
+    {
+        skipDetail = "cook_regulator_task_state_unreadable";
+        return true;
+    }
+
+    if (targetTaskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+        targetTaskState == static_cast<int>(EArkObjectiveTaskState::FAILED))
+    {
+        skipDetail = "cook_regulator_task_already_terminal";
+        return true;
+    }
+
+    if (packet.eventKind == CoopProtocol::kStoryEventTaskFailed &&
+        targetTaskState != static_cast<int>(EArkObjectiveTaskState::ACTIVE))
+    {
+        skipDetail = "cook_regulator_task_not_active_for_fail";
+        return true;
+    }
+
+    const bool isArboretumPickup =
+        packet.levelId == HashNormalizedLevelName(kArboretumLevel) &&
+        ((packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kFindRegulatorTask) ||
+         (packet.eventKind == CoopProtocol::kStoryEventTaskActivated && packet.targetId == kInstallRegulatorTask));
+    if (isArboretumPickup)
+    {
+        int installTaskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+        if (!TryReadStoryTaskState(
+                component,
+                static_cast<int64_t>(kInstallRegulatorTask),
+                installTaskState,
+                "Cook install regulator task state",
+                nullptr))
+        {
+            skipDetail = "cook_regulator_task_state_unreadable";
+            return true;
+        }
+        if (installTaskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+            installTaskState == static_cast<int>(EArkObjectiveTaskState::FAILED))
+        {
+            skipDetail = "cook_install_task_already_terminal";
+            return true;
+        }
+
+        int repairTaskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+        if (TryReadStoryTaskState(
+                component,
+                static_cast<int64_t>(kRepairRegulatorTask),
+                repairTaskState,
+                "Cook repair regulator task state",
+                nullptr) &&
+            (repairTaskState == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+             repairTaskState == static_cast<int>(EArkObjectiveTaskState::FAILED)))
+        {
+            skipDetail = "cook_repair_task_already_terminal";
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void ModMain::FlushPendingStoryEvents()
 {
     if (m_pendingStoryEvents.empty() || m_saveLoadGuardActive || m_arkLevelTransitionLoadActive ||
@@ -71066,9 +71520,12 @@ void ModMain::HandleStoryEvent(
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
     const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
-    const bool journalUpdate = !crossAreaStory && !cargoBayEarlyExit && packet.levelId != 0 &&
+    const bool reactorCompletion = IsReactorCompletionStoryEvent(packet);
+    const bool cookRegulator = IsCookRegulatorStoryEvent(packet);
+    const bool crossAreaProgress = reactorCompletion || cookRegulator;
+    const bool journalUpdate = !crossAreaStory && !cargoBayEarlyExit && !crossAreaProgress && packet.levelId != 0 &&
         IsAreaStoryUpdate(packet.eventKind, packet.targetId, packet.levelId);
-    const bool travelSafeStory = crossAreaStory || cargoBayEarlyExit || journalUpdate;
+    const bool travelSafeStory = crossAreaStory || cargoBayEarlyExit || crossAreaProgress || journalUpdate;
     if (!travelSafeStory && !IsSessionGameplayReady())
     {
         ++m_droppedStoryEventPackets;
@@ -71124,15 +71581,19 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
+    const bool gatheringEchoesSample =
+        packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
     if (travelSafeStory && loading && !m_arkLevelTransitionLoadActive)
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
             cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
+            reactorCompletion ? "drop_reactor_completion_during_save_load" :
+            cookRegulator ? "drop_cook_regulator_during_save_load" :
+            gatheringEchoesSample ? "drop_gathering_echoes_sample_during_save_load" :
             journalUpdate ? "drop_journal_update_during_save_load" :
             packet.eventKind == CoopProtocol::kStoryEventCoralQuestScan ? "drop_coral_quest_scan_during_save_load" :
-            packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample ? "drop_gathering_echoes_sample_during_save_load" :
             "drop_cross_area_story_during_save_load";
         return;
     }
@@ -71167,38 +71628,62 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    const bool gatheringEchoesSample =
-        packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
-    const bool defer = ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || journalUpdate) && loading) ||
-        ((journalUpdate || gatheringEchoesSample || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
-    if (defer && keepUntilArea)
-    {
-        const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
-        {
-            return sameAreaAndWorld(pending) &&
-                ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
-                 (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
-        });
-        if (prior != m_pendingStoryEvents.end())
-            return;
-    }
-    if ((defer && keepUntilArea) || cargoBayEarlyExit)
-        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
-            [&packet, cargoBayEarlyExit](const auto& pending)
-            {
-                return SupersedesPendingCargoJournal(packet, pending.packet, cargoBayEarlyExit);
-            }),
-            m_pendingStoryEvents.end());
+    const bool defer =
+        ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && loading) ||
+        ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && !IsGameReady()) ||
+        (otherArea && keepUntilArea);
     if (defer)
     {
+        const auto sameEventId = [&packet](const auto& pending)
+        {
+            return packet.eventId != 0 && pending.packet.eventId == packet.eventId;
+        };
+        if (std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), sameEventId))
+            return;
+
+        // Deduplicate matching (eventKind, targetId, levelId, worldEpoch) updates, keeping latest.
+        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+            [&](const auto& pending)
+            {
+                return sameAreaAndWorld(pending) &&
+                    pending.packet.eventKind == packet.eventKind &&
+                    pending.packet.targetId == packet.targetId;
+            }),
+            m_pendingStoryEvents.end());
+
+        if (keepUntilArea || cargoBayEarlyExit)
+        {
+            m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+                [&packet, cargoBayEarlyExit](const auto& pending)
+                {
+                    return SupersedesPendingCargoJournal(packet, pending.packet, cargoBayEarlyExit);
+                }),
+                m_pendingStoryEvents.end());
+        }
+
+        constexpr size_t kMaxPendingStoryEvents = 256;
+        if (m_pendingStoryEvents.size() >= kMaxPendingStoryEvents)
+            m_pendingStoryEvents.erase(m_pendingStoryEvents.begin());
+
         m_pendingStoryEvents.push_back({packet, keepUntilArea, 0});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
             cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
+            reactorCompletion ? "deferred_reactor_completion_during_area_load" :
+            cookRegulator ? "deferred_cook_regulator_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
         if (journalUpdate)
             LogCoop(m_lastStoryEvent);
         return;
+    }
+    if (cargoBayEarlyExit)
+    {
+        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+            [&packet](const auto& pending)
+            {
+                return SupersedesPendingCargoJournal(packet, pending.packet, true);
+            }),
+            m_pendingStoryEvents.end());
     }
 
     // A remote peer may commit conversation completion only
@@ -71255,12 +71740,36 @@ void ModMain::HandleStoryEvent(
         }
     }
 
+    bool cookRegulatorSkipped = false;
+    std::string cookRegulatorSkipDetail;
+    if (cookRegulator)
+    {
+        if (auto* component = GetStoryObjectiveComponent())
+            cookRegulatorSkipped = ShouldSkipCookRegulatorStoryEvent(component, packet, cookRegulatorSkipDetail);
+    }
+
     const bool nativeCargoBayExit = inCargoBay && m_cargoBayExitReplayEpoch == packet.worldEpoch;
-    const bool applied = cargoBayDefenseAlreadyWon || nativeCargoBayExit || ApplyStoryEventMutation(packet, detail);
+    const bool applied = cargoBayDefenseAlreadyWon || nativeCargoBayExit || cookRegulatorSkipped ||
+        ApplyStoryEventMutation(packet, detail);
     if (cargoBayDefenseAlreadyWon)
         detail = "already_completed_cargo_bay_defense";
     else if (nativeCargoBayExit)
         detail = "native_cargo_bay_early_exit_queued";
+    else if (cookRegulatorSkipped)
+    {
+        detail = cookRegulatorSkipDetail;
+        LogCoop(
+            "Cook regulator story event skipped: kind=" + std::to_string(packet.eventKind) +
+            " target=" + std::to_string(packet.targetId) +
+            " detail=" + detail);
+    }
+    if (applied && reactorCompletion && packet.eventKind == CoopProtocol::kStoryEventGlobalBool &&
+        packet.targetId == kDeepStorageLockdownToken && packet.count == 0 && IsGameReady())
+    {
+        // Native entry graphs already ran while locked down. Refresh only lockdown-gated transition doors
+        // whose remaining native gates are clear, preserving any keycard locks.
+        RefreshLockdownTransitionDoorsAfterReboot();
+    }
     m_applyingRemoteStoryEvent = false;
 
     if (!applied)
@@ -71699,6 +72208,8 @@ bool IsSupersedableStoryPacket(const CoopProtocol::StoryEventPacket& packet)
     // Activated edge ahead of an intervening Deactivated edge, reversing the
     // final Vanilla state. A description ID identifies a particular text,
     // not its objective; replacing the first A in A, B, A also reorders it.
+    // GlobalBool tokens can gate intervening quest branches and must not be
+    // reordered ahead of them either.
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId) ||
         IsDeepStorageLockdown(packet.eventKind, packet.targetId, packet.count, packet.flags))
         return false;
@@ -71709,7 +72220,6 @@ bool IsSupersedableStoryPacket(const CoopProtocol::StoryEventPacket& packet)
     case CoopProtocol::kStoryEventUtilityButtonEnabled:
     case CoopProtocol::kStoryEventUtilityButtonHidden:
     case CoopProtocol::kStoryEventConversationStatus:
-    case CoopProtocol::kStoryEventGlobalBool:
     case CoopProtocol::kStoryEventGlobalInt:
     case CoopProtocol::kStoryEventGlobalString:
     case CoopProtocol::kStoryEventConditionEnabled:
@@ -71866,7 +72376,7 @@ bool ModMain::SendReliablePayloadTo(
         {
             const RemotePeerSession& peer = entry.second;
             if (peer.address == 0 || peer.port == 0 ||
-                (travelSafeStory ? peer.worldEpoch != m_localWorldEpoch :
+                (travelSafeStory ? (peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch) :
                     (type != CoopProtocol::PacketType::PeerPresence && !peer.sessionReady)))
                 continue;
             sentAny = true;
@@ -73277,15 +73787,17 @@ void ModMain::RelayReliablePayloadToPeers(
         return;
 
     const RemotePeerSession* sourcePeer = FindRemotePeerByEndpoint(fromAddress, fromPort);
-    if (!sourcePeer ||
-        sourcePeer->accountToken != packet.sourceAccountToken ||
-        sourcePeer->levelName.empty() || sourcePeer->levelName == "unknown")
+    if (!sourcePeer || sourcePeer->accountToken != packet.sourceAccountToken)
     {
         return;
     }
 
     const auto type = static_cast<CoopProtocol::PacketType>(packet.payloadType);
     const bool areaScoped = IsAreaScopedReliablePayload(packet.payloadType);
+    if (areaScoped && (sourcePeer->levelName.empty() || sourcePeer->levelName == "unknown"))
+    {
+        return;
+    }
     const bool sourceInHostArea = IsKnownSameLevel(sourcePeer->levelName, m_localLevelName);
     const bool remoteAreaAuthorityRequest =
         !sourceInHostArea &&
@@ -78503,7 +79015,9 @@ bool ModMain::BeginHostSaveTransfer()
     m_saveTransferSnapshotPending = true;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78535,6 +79049,7 @@ bool ModMain::RequestHostSaveTransferSnapshot()
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_lastSaveTransferEvent = "host snapshot requested";
     LogCoop(m_lastSaveTransferEvent);
 
@@ -78642,7 +79157,9 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_saveTransferSnapshotPending = false;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78783,6 +79300,8 @@ void ModMain::TickSaveTransfer(float frameTime)
         }
 
         const bool foundSave =
+            (!m_hostInternalSnapshotObservedPath.empty() &&
+                ResolveReadableSaveFile(m_hostInternalSnapshotObservedPath, resolvedPath)) ||
             ResolveReadableSaveFile(m_saveTransferSourcePath, resolvedPath) ||
             (!internalHostSnapshot && m_saveTransferSnapshotWaitSeconds >= 1.0f && FindNewestSaveCsf(resolvedPath));
         if (foundSave)
@@ -78803,10 +79322,19 @@ void ModMain::TickSaveTransfer(float frameTime)
 
         if (m_saveTransferSnapshotWaitSeconds >= kHostSnapshotPollTimeoutSeconds)
         {
+            static constexpr uint32_t kMaxConsecutiveSnapshotTimeouts = 3;
+            ++m_hostSnapshotConsecutiveTimeouts;
             m_saveTransferSnapshotPending = false;
             m_saveTransferStarted = false;
-            m_hasPendingHostWorldOffer = true;
-            m_lastSaveTransferEvent = "host snapshot wait timed out";
+            if (m_hostSnapshotConsecutiveTimeouts < kMaxConsecutiveSnapshotTimeouts)
+                m_hasPendingHostWorldOffer = true;
+            const std::filesystem::path saveRoot = GetPreySaveGamesRoot();
+            m_lastSaveTransferEvent =
+                "host snapshot wait timed out"
+                " observed=" + StatusToken(m_hostInternalSnapshotObservedPath.empty() ? std::string("-") : m_hostInternalSnapshotObservedPath) +
+                " source=" + StatusToken(m_saveTransferSourcePath.empty() ? std::string("-") : m_saveTransferSourcePath) +
+                " saveRoot=" + StatusToken(saveRoot.empty() ? std::string("-") : CoopFilesystem::ToUtf8(saveRoot)) +
+                " attempts=" + std::to_string(m_hostSnapshotConsecutiveTimeouts);
             LogCoop(m_lastSaveTransferEvent);
             return;
         }
@@ -83412,7 +83940,7 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
                     "rejected client player state from stale host timeline packetEpoch=" +
                     std::to_string(packet.worldEpoch) +
                     " currentEpoch=" + std::to_string(m_localWorldEpoch) +
-                    " loading=" + std::to_string(m_saveLoadGuardActive ? 1 : 0));
+                    " loading=" + std::to_string(loadingInventoryWorld ? 1 : 0));
                 return;
             }
 
@@ -92671,19 +93199,34 @@ void ModMain::TickClientAreaAuthority(float frameTime)
         }
         else if (m_networkMode == CoopNetworkMode::Client &&
             IsSessionGameplayReady() &&
+            !m_areaLeaseActive &&
             IsKnownSameLevel(m_clientLocalAreaEnteredByTransitionLevel, m_localLevelName) &&
             m_lastRequestedServerAreaStateLevel != m_localLevelName)
         {
-            // Native travel into the Host's live area doesn't acquire a lease,
-            // but still needs the mutations made while this Client was away.
-            const bool hostSharesArea = std::any_of(m_remotePeers.begin(), m_remotePeers.end(), [&](const auto& entry)
+            // Native travel into an area already occupied by the Host or another
+            // peer doesn't acquire a lease, but still needs the server area state
+            // accumulated while this Client was away.
+            const uint64_t localToken = GetLocalAccountToken();
+            bool hostSharesArea = false;
+            bool peerSharesArea = false;
+            for (const auto& entry : m_remotePeers)
             {
                 const RemotePeerSession& peer = entry.second;
-                const auto readyHost = CoopProtocol::kSessionFlagHostAuthority | CoopProtocol::kSessionFlagWorldReady;
-                return (peer.sessionFlags & readyHost) == readyHost &&
-                    peer.worldEpoch == m_localWorldEpoch && IsKnownSameLevel(peer.levelName, m_localLevelName);
-            });
-            if (hostSharesArea && RequestRemoteAreaJournal("client arrived in host's live area", m_localLevelName))
+                if (peer.accountToken == localToken ||
+                    (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) == 0 ||
+                    peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch ||
+                    !IsKnownSameLevel(peer.levelName, m_localLevelName))
+                {
+                    continue;
+                }
+                peerSharesArea = true;
+                if ((peer.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0)
+                    hostSharesArea = true;
+            }
+            const char* reason = hostSharesArea
+                ? "client arrived in host's live area"
+                : "client arrived in peer's live area";
+            if (peerSharesArea && RequestRemoteAreaJournal(reason, m_localLevelName))
                 m_lastRequestedServerAreaStateLevel = m_localLevelName;
         }
         return;
