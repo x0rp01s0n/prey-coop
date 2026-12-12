@@ -87,6 +87,45 @@ def main():
             f"{fn_header} must avoid VirtualQuery probes on hot Mannequin transitions"
         )
 
+    extractor_cpp = (src / "CoopRuntimeExtractor.cpp").read_text()
+    lvl_span = extractor_cpp[
+        extractor_cpp.index("std::string CoopRuntimeExtractor::GetCurrentLevelName() const"):
+        extractor_cpp.index("std::string CoopRuntimeExtractor::GetExtractorRootPath() const")
+    ]
+    assert "IsLikelyRuntimeCppObject" not in lvl_span, (
+        "CoopRuntimeExtractor::GetCurrentLevelName must avoid IsLikelyRuntimeCppObject VirtualQuery probes"
+    )
+
+    journal_cpp = (src / "CoopAreaStateJournal.cpp").read_text()
+    assert "IsLikelyRuntimeCppObject" not in journal_cpp, (
+        "CoopAreaStateJournal must avoid IsLikelyRuntimeCppObject VirtualQuery probes on entity transform events"
+    )
+
+    intent_cpp = (src / "CoopEnemyIntentGate.cpp").read_text()
+    assert "IsLikelyRuntimeCppObject" not in intent_cpp, (
+        "CoopEnemyIntentGate must avoid IsLikelyRuntimeCppObject VirtualQuery probes on per-tick NPC intent evaluation"
+    )
+
+    evt_span = mod_cpp[
+        mod_cpp.index("void ModMain::OnCoopRuntimeEntityEvent("):
+        mod_cpp.index("void ModMain::PurgeCoopRuntimeEntitiesForSave(")
+    ]
+    assert evt_span.index("if (!journaledEvent && event.event != ENTITY_EVENT_COLLISION)") < evt_span.index("GetCurrentLevelName()"), (
+        "OnCoopRuntimeEntityEvent must filter non-journaled events before calling GetCurrentLevelName()"
+    )
+    for fn_header, next_header in [
+        ("uint32_t ClassifyPoseWeapon(", "uint32_t CaptureLocalPoseWeaponClass("),
+        ("void ModMain::RecordNpcSemanticTrace(", "void ModMain::RecordNpcAbilityFailureTrace("),
+        ("ArkNpcAbility_Perform_SemanticTrace_Hook(", "static bool ArkOperatorLaserHelper_Update_Hook("),
+    ]:
+        if next_header in mod_cpp:
+            span = mod_cpp[mod_cpp.index(fn_header):mod_cpp.index(next_header)]
+        else:
+            span = mod_cpp[mod_cpp.index(fn_header):mod_cpp.index(fn_header) + 1600]
+        assert "IsLikelyRuntimeCppObject" not in span and "IsReadableRuntimePointer" not in span, (
+            f"{fn_header} must avoid VirtualQuery probes on per-frame / per-ability runtime hooks"
+        )
+
     cpp = r"""
 #include <cassert>
 #include <cmath>

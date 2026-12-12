@@ -2853,7 +2853,7 @@ EntityId ModMain::ResolveRemoteDrivenEnemyLocalCombatTarget(
     }
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(npc))
         return requestedTargetEntityId;
 
     EntityId enemyEntityId = INVALID_ENTITYID;

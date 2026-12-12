@@ -6549,9 +6549,21 @@ uint32_t ClassifyPoseWeaponText(std::string_view lowerText)
     return 0;
 }
 
+bool IsLikelyRuntimeObjectFastInModMain(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        CoopRuntimeGuards::IsRuntimePointerInLoadedModule(vtable);
+}
+
 uint32_t ClassifyPoseWeapon(CArkWeapon* weapon)
 {
-    if (!weapon || !IsLikelyRuntimeCppObject(weapon, sizeof(CArkWeapon)))
+    if (!weapon || !IsLikelyRuntimeObjectFastInModMain(weapon))
         return 0;
 
     std::string text;
@@ -7869,7 +7881,7 @@ void ModMain::RecordNpcSemanticTrace(
     const char* entityName = "-";
     std::string guardReason;
 
-    if (npc && CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (npc && IsLikelyRuntimeObjectFastInModMain(npc))
     {
         TryGuardedCall("npc semantic GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &guardReason);
     }
@@ -16875,23 +16887,17 @@ static std::uintptr_t ArkNpcAbility_Perform_SemanticTrace_Hook(
     // An aliased or incorrectly identified call through this RVA may have a
     // completely different argument shape. Never interpret it as Perform
     // unless every required argument has a credible runtime representation.
+    const void* paramsProbe = nullptr;
+    const void* instanceProbe = nullptr;
     const bool plausiblePerformCall =
         ability != nullptr &&
         npc != nullptr &&
         params != nullptr &&
         abilityInstance != nullptr &&
-        IsLikelyRuntimeCppObject(
-            ability,
-            sizeof(void*)) &&
-        IsLikelyRuntimeCppObject(
-            npc,
-            sizeof(void*) * 4) &&
-        IsReadableRuntimePointer(
-            params,
-            sizeof(void*)) &&
-        IsReadableRuntimePointer(
-            abilityInstance,
-            sizeof(void*));
+        IsLikelyRuntimeObjectFastInModMain(ability) &&
+        IsLikelyRuntimeObjectFastInModMain(npc) &&
+        TryReadRuntimeValue(reinterpret_cast<const void* const*>(params), paramsProbe) &&
+        TryReadRuntimeValue(reinterpret_cast<const void* const*>(abilityInstance), instanceProbe);
 
     if (!plausiblePerformCall)
         return invokeOriginal();
@@ -17419,8 +17425,8 @@ void ModMain::TickLocalFocusedOperatorCombat(float frameTime)
 
         if (!binding.helper ||
             !binding.npc ||
-            !CoopRuntimeGuards::IsLikelyRuntimeCppObject(binding.npc, sizeof(void*) * 4) ||
-            !CoopRuntimeGuards::IsLikelyRuntimeCppObject(binding.helper, sizeof(void*) * 4) ||
+            !IsLikelyRuntimeObjectFastInModMain(binding.npc) ||
+            !IsLikelyRuntimeObjectFastInModMain(binding.helper) ||
             !gEnv ||
             !gEnv->pEntitySystem ||
             m_networkMode == CoopNetworkMode::Off ||
@@ -27332,13 +27338,30 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
         return;
     }
 
+    const bool journaledEvent =
+        event.event == ENTITY_EVENT_XFORM ||
+        event.event == ENTITY_EVENT_DONE ||
+        event.event == ENTITY_EVENT_HIDE ||
+        event.event == ENTITY_EVENT_UNHIDE ||
+        event.event == ENTITY_EVENT_ENABLE_PHYSICS ||
+        event.event == ENTITY_EVENT_PHYSICS_CHANGE_STATE;
+    if (!journaledEvent && event.event != ENTITY_EVENT_COLLISION)
+    {
+        m_areaStateJournal.NoteEntityEvent(std::string(), entity, event);
+        return;
+    }
+    if (event.event == ENTITY_EVENT_COLLISION)
+    {
+        m_areaStateJournal.NoteEntityEvent(std::string(), entity, event);
+        HandleLivePropCollisionEvent(entity, event);
+        return;
+    }
+
     const std::string levelName = NormalizeLevelName(GetCurrentLevelName());
     if (levelName.empty() || levelName == "unknown")
         return;
 
     m_areaStateJournal.NoteEntityEvent(levelName, entity, event);
-    if (event.event == ENTITY_EVENT_COLLISION)
-        HandleLivePropCollisionEvent(entity, event);
 
     if (event.event == ENTITY_EVENT_XFORM ||
         event.event == ENTITY_EVENT_HIDE ||
@@ -35109,14 +35132,14 @@ void ModMain::Draw()
 
 ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
 {
-    if (!IsLikelyRuntimeCppObject(&entity))
+    if (!IsLikelyRuntimeObjectFastInModMain(&entity))
         return nullptr;
 
     std::string guardReason;
     IEntityClass* entityClass = nullptr;
     if (!TryGuardedCall("IEntity::GetClass transition", [&entity]() { return entity.GetClass(); }, entityClass, &guardReason))
         return nullptr;
-    if (!IsLikelyRuntimeCppObject(entityClass))
+    if (!IsLikelyRuntimeObjectFastInModMain(entityClass))
         return nullptr;
 
     const char* className = nullptr;
@@ -35132,7 +35155,7 @@ ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
         return nullptr;
     }
 
-    if (!IsLikelyRuntimeCppObject(framework))
+    if (!IsLikelyRuntimeObjectFastInModMain(framework))
         return nullptr;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -35148,7 +35171,7 @@ ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
     {
         return nullptr;
     }
-    if (!IsLikelyRuntimeCppObject(extension, sizeof(ArkLevelTransitionDoor)))
+    if (!IsLikelyRuntimeObjectFastInModMain(extension))
         return nullptr;
 
     return static_cast<ArkLevelTransitionDoor*>(extension);
@@ -35945,7 +35968,7 @@ bool ModMain::TryCorrectTransitionWorldUIScreenLocation(
 {
     if (m_networkMode == CoopNetworkMode::Off ||
         !owner ||
-        !IsLikelyRuntimeCppObject(owner, sizeof(ArkWorldUIOwner)) ||
+        !IsLikelyRuntimeObjectFastInModMain(owner) ||
         !location.IsValid())
     {
         return false;
@@ -35965,20 +35988,20 @@ bool ModMain::TryCorrectTransitionWorldUIScreenLocation(
             [owner]() { return &owner->m_interactiveScreen; },
             interactiveScreen,
             &guardReason) ||
-        !IsLikelyRuntimeCppObject(interactiveScreen) ||
+        !IsLikelyRuntimeObjectFastInModMain(interactiveScreen) ||
         !TryGuardedCall(
             "transition screen location owner entity",
             [interactiveScreen]() { return interactiveScreen->GetEntity(); },
             ownerEntity,
             &guardReason) ||
         !ownerEntity ||
-        !IsLikelyRuntimeCppObject(ownerEntity) ||
+        !IsLikelyRuntimeObjectFastInModMain(ownerEntity) ||
         !TryGuardedCall(
             "transition screen location owner class",
             [ownerEntity]() { return ownerEntity->GetClass(); },
             ownerClass,
             &guardReason) ||
-        !IsLikelyRuntimeCppObject(ownerClass) ||
+        !IsLikelyRuntimeObjectFastInModMain(ownerClass) ||
         !TryGuardedCall(
             "transition screen location owner class name",
             [ownerClass]() { return ownerClass->GetName(); },
@@ -37633,6 +37656,9 @@ void ModMain::MainUpdate(unsigned updateFlags)
             const std::string hooks = CoopHookStats::BuildReport();
             if (!hooks.empty())
                 out << " hooks=" << hooks;
+            const std::string guardOps = CoopRuntimeGuards::GetGuardOpReport();
+            if (!guardOps.empty())
+                out << " guardOps=" << guardOps;
             CoopRuntimeLog::Write(out.str());
             CoopHookStats::ResetAll();
         }

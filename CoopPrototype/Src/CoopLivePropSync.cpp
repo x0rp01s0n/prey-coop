@@ -36,12 +36,25 @@
 namespace
 {
 using CoopRuntimeGuards::IsLikelyRuntimeCppObject;
+using CoopRuntimeGuards::IsRuntimePointerInLoadedModule;
 using CoopRuntimeGuards::PreflightRuntimePointer;
 using CoopRuntimeGuards::ReadRuntimeCString;
 using CoopRuntimeGuards::RuntimeAccess;
 using CoopRuntimeGuards::TryGuardedCall;
 using CoopRuntimeGuards::TryGuardedVoidCall;
 using CoopRuntimeGuards::TryReadRuntimeValue;
+
+bool IsLikelyLivePropObjectFast(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        IsRuntimePointerInLoadedModule(vtable);
+}
 
 constexpr float kLivePropSyncSeconds = 0.016f;
 constexpr float kLivePropCarriedSendSeconds = 0.033f;
@@ -330,7 +343,7 @@ EntityId DecodeSyntheticLivePropEntityId(uint64_t guid)
 
 bool IsLivePropCorpseNpc(ArkNpc* npc, bool localCarried, std::string& reason)
 {
-    if (!npc || !IsLikelyRuntimeCppObject(npc))
+    if (!npc || !IsLikelyLivePropObjectFast(npc))
     {
         return false;
     }
@@ -1461,7 +1474,7 @@ bool ModMain::ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bo
     }
     if (npc)
     {
-        corpseNpc = IsLikelyRuntimeCppObject(npc) &&
+        corpseNpc = IsLikelyLivePropObjectFast(npc) &&
             IsLivePropCorpseNpc(npc, localCarried, npcReason);
         if (corpseNpc)
         {
@@ -1476,7 +1489,7 @@ bool ModMain::ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bo
     if (!allowCarryableItem &&
         TryGuardedCall("live prop CArkItem::GetItemFromEntityId", [entityId]() { return CArkItem::GetItemFromEntityId(entityId); }, arkItem, &reason) &&
         arkItem &&
-        IsLikelyRuntimeCppObject(arkItem))
+        IsLikelyLivePropObjectFast(arkItem))
     {
         reason = "ark inventory item";
         return false;
@@ -1500,7 +1513,7 @@ bool ModMain::ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bo
 
     IEntityClass* entityClass = nullptr;
     if (!TryGuardedCall("live prop IEntity::GetClass", [&entity]() { return entity.GetClass(); }, entityClass, &reason) ||
-        !IsLikelyRuntimeCppObject(entityClass))
+        !IsLikelyLivePropObjectFast(entityClass))
     {
         if (allowCarryableItem)
             return true;
@@ -1544,7 +1557,7 @@ bool ModMain::ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bo
     IEntityArchetype* archetype = nullptr;
     const bool hasArchetype =
         TryGuardedCall("live prop IEntity::GetArchetype", [&entity]() { return entity.GetArchetype(); }, archetype, &reason) &&
-        IsLikelyRuntimeCppObject(archetype);
+        IsLikelyLivePropObjectFast(archetype);
     bool carriedArkLightTransform = false;
     if (allowCarryableItem && className == "arklight" && hasArchetype)
     {
@@ -1558,7 +1571,7 @@ bool ModMain::ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bo
                 [archetype]() { return archetype->GetProperties(); },
                 properties,
                 &propertyReason) &&
-            IsLikelyRuntimeCppObject(properties) &&
+            IsLikelyLivePropObjectFast(properties) &&
             TryGuardedCall(
                 "live prop carryable ArkLight bIsCarryable",
                 [properties, &isCarryable]() { return properties->GetValue("bIsCarryable", isCarryable); },
