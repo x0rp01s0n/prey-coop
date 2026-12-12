@@ -943,10 +943,27 @@ bool IsFiniteVec3(const Vec3& value)
     return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
 }
 
+bool IsLikelyRuntimeObjectFast(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        CoopRuntimeGuards::IsRuntimePointerInLoadedModule(vtable);
+}
+
 ArkNpcMovementDesire* ReadActiveMovementDesireFromManager(ArkNpcMovementDesireManager* manager)
 {
-    if (!manager || !CoopRuntimeGuards::IsLikelyRuntimeCppObject(manager, sizeof(void*) * 4))
+    ArkNpc* ownerNpc = nullptr;
+    if (!manager ||
+        !CoopRuntimeGuards::TryReadRuntimeValue(&manager->m_pArkNpc, ownerNpc) ||
+        !IsLikelyRuntimeObjectFast(ownerNpc))
+    {
         return nullptr;
+    }
 
     void* activeElement = nullptr;
     if (!CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<void* const*>(&manager->m_desires.m_head.m_pNext), activeElement) ||
@@ -961,8 +978,7 @@ ArkNpcMovementDesire* ReadActiveMovementDesireFromManager(ArkNpcMovementDesireMa
             reinterpret_cast<ArkNpcMovementDesire* const*>(
                 reinterpret_cast<const std::byte*>(activeElement) + kArkNpcMovementDesireElementDesireOffset),
             desire) ||
-        !desire ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(desire, sizeof(void*) * 4))
+        !IsLikelyRuntimeObjectFast(desire))
     {
         return nullptr;
     }
@@ -977,7 +993,7 @@ bool ReadMovementDesireSnapshot(
     float& outSpeed,
     uint32_t& outFlags)
 {
-    if (!desire || !CoopRuntimeGuards::IsLikelyRuntimeCppObject(desire, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(desire))
         return false;
 
     const auto* desireBytes = reinterpret_cast<const std::byte*>(desire);
@@ -1224,20 +1240,23 @@ bool TrySetEnemyLegMotionParams(
             [&entity]() { return entity.GetCharacter(0); },
             character,
             outReason) ||
-        !character ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(character, sizeof(void*)))
+        !character)
     {
         if (outReason && outReason->empty())
             *outReason = "missing_character";
         return false;
     }
 
-    void** characterVtable = *reinterpret_cast<void***>(character);
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(
-            characterVtable,
-            (kCharacterGetSkeletonAnimVtableIndex + 1) * sizeof(void*)) ||
-        !CoopRuntimeGuards::IsExecutableRuntimePointer(
-            characterVtable[kCharacterGetSkeletonAnimVtableIndex]))
+    void* const* characterVtable = nullptr;
+    void* getSkeletonAnimRaw = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(
+            reinterpret_cast<void* const* const*>(character),
+            characterVtable) ||
+        !characterVtable ||
+        !CoopRuntimeGuards::TryReadRuntimeValue(
+            &characterVtable[kCharacterGetSkeletonAnimVtableIndex],
+            getSkeletonAnimRaw) ||
+        !CoopRuntimeGuards::IsRuntimePointerInLoadedModule(getSkeletonAnimRaw))
     {
         if (outReason)
             *outReason = "invalid_character_vtable";
@@ -1248,27 +1267,29 @@ bool TrySetEnemyLegMotionParams(
     void* skeletonAnim = nullptr;
     if (!TryGuardedCall(
             "enemy leg blend GetISkeletonAnim",
-            [character, characterVtable]()
+            [character, getSkeletonAnimRaw]()
             {
-                return reinterpret_cast<GetSkeletonAnimFn>(
-                    characterVtable[kCharacterGetSkeletonAnimVtableIndex])(character);
+                return reinterpret_cast<GetSkeletonAnimFn>(getSkeletonAnimRaw)(character);
             },
             skeletonAnim,
             outReason) ||
-        !skeletonAnim ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(skeletonAnim, sizeof(void*)))
+        !skeletonAnim)
     {
         if (outReason && outReason->empty())
             *outReason = "missing_skeleton_anim";
         return false;
     }
 
-    void** skeletonVtable = *reinterpret_cast<void***>(skeletonAnim);
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(
-            skeletonVtable,
-            (kSkeletonSetDesiredMotionParamVtableIndex + 1) * sizeof(void*)) ||
-        !CoopRuntimeGuards::IsExecutableRuntimePointer(
-            skeletonVtable[kSkeletonSetDesiredMotionParamVtableIndex]))
+    void* const* skeletonVtable = nullptr;
+    void* setDesiredMotionRaw = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(
+            reinterpret_cast<void* const* const*>(skeletonAnim),
+            skeletonVtable) ||
+        !skeletonVtable ||
+        !CoopRuntimeGuards::TryReadRuntimeValue(
+            &skeletonVtable[kSkeletonSetDesiredMotionParamVtableIndex],
+            setDesiredMotionRaw) ||
+        !CoopRuntimeGuards::IsRuntimePointerInLoadedModule(setDesiredMotionRaw))
     {
         if (outReason)
             *outReason = "invalid_skeleton_vtable";
@@ -1276,8 +1297,7 @@ bool TrySetEnemyLegMotionParams(
     }
 
     using SetDesiredMotionParamFn = void (*)(void*, int, float, float);
-    const auto setDesiredMotionParam = reinterpret_cast<SetDesiredMotionParamFn>(
-        skeletonVtable[kSkeletonSetDesiredMotionParamVtableIndex]);
+    const auto setDesiredMotionParam = reinterpret_cast<SetDesiredMotionParamFn>(setDesiredMotionRaw);
     return TryGuardedVoidCall(
         "enemy leg blend SetDesiredMotionParams",
         [skeletonAnim, setDesiredMotionParam, travelSpeed, travelAngle, frameTime]()
@@ -8709,7 +8729,8 @@ bool ModMain::SendClientEnemyAuthorityStateNow(EnemyAuthorityState& state, uint3
 
 bool ModMain::ShouldBlockRemoteDrivenEnemyLook(void* lookManagerPtr, const char* stage)
 {
-    if (EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_LOOK_GATE") ||
+    static const bool s_disableLookGate = EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_LOOK_GATE");
+    if (s_disableLookGate ||
         !lookManagerPtr ||
         !gEnv ||
         !gEnv->pEntitySystem ||
@@ -8720,26 +8741,15 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLook(void* lookManagerPtr, const char*
     }
 
     auto* manager = reinterpret_cast<ArkNpcLookDesireManager*>(lookManagerPtr);
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(manager, sizeof(*manager)))
-        return false;
-
     ArkNpc* npc = nullptr;
-    std::string reason;
-    if (!TryGuardedCall(
-            "remote enemy look gate read npc",
-            [manager]() -> ArkNpc*
-            {
-                return manager->m_pArkNpc;
-            },
-            npc,
-            &reason) ||
-        !npc ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(&manager->m_pArkNpc, npc) ||
+        !IsLikelyRuntimeObjectFast(npc))
     {
         return false;
     }
 
     EntityId entityId = INVALID_ENTITYID;
+    std::string reason;
     if (!TryGuardedCall("remote enemy look gate GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &reason) ||
         entityId == INVALID_ENTITYID)
     {
@@ -8753,8 +8763,6 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLook(void* lookManagerPtr, const char*
         return true;
     if (!m_enemyLocomotionSyncEnabled || !IsEnemyReplicationGameplayReady())
         return false;
-    if (!IsEnemyRuntimeControlCandidate(*entity))
-        return false;
 
     const auto netIt = m_enemyNetIdsByEntity.find(entityId);
     if (netIt == m_enemyNetIdsByEntity.end())
@@ -8762,6 +8770,14 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLook(void* lookManagerPtr, const char*
 
     EnemyAuthorityState* state = FindEnemyAuthorityByNetId(netIt->second);
     if (!state)
+        return false;
+    if (m_networkMode == CoopNetworkMode::Host &&
+        !state->remoteLocomotionAuthority &&
+        !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+    if (!IsEnemyRuntimeControlCandidate(*entity))
         return false;
 
     const CoopEnemyControlPolicy::Decision decision =
@@ -8806,7 +8822,8 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLook(void* lookManagerPtr, const char*
 
 bool ModMain::ShouldBlockRemoteDrivenEnemyLookaround(void* npcPtr, const char* stage)
 {
-    if (EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_LOOKAROUND_GATE") ||
+    static const bool s_disableLookaroundGate = EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_LOOKAROUND_GATE");
+    if (s_disableLookaroundGate ||
         !npcPtr ||
         !gEnv ||
         !gEnv->pEntitySystem ||
@@ -8817,7 +8834,7 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLookaround(void* npcPtr, const char* s
     }
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(npc))
         return false;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -8835,8 +8852,6 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLookaround(void* npcPtr, const char* s
         return true;
     if (!m_enemyLocomotionSyncEnabled || !IsEnemyReplicationGameplayReady())
         return false;
-    if (!IsEnemyRuntimeControlCandidate(*entity))
-        return false;
 
     const auto netIt = m_enemyNetIdsByEntity.find(entityId);
     if (netIt == m_enemyNetIdsByEntity.end())
@@ -8844,6 +8859,14 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLookaround(void* npcPtr, const char* s
 
     EnemyAuthorityState* state = FindEnemyAuthorityByNetId(netIt->second);
     if (!state)
+        return false;
+    if (m_networkMode == CoopNetworkMode::Host &&
+        !state->remoteLocomotionAuthority &&
+        !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+    if (!IsEnemyRuntimeControlCandidate(*entity))
         return false;
 
     const CoopEnemyControlPolicy::Decision decision =
@@ -8888,7 +8911,8 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyLookaround(void* npcPtr, const char* s
 
 bool ModMain::ShouldBlockRemoteDrivenEnemyFacing(void* facingManagerPtr, const char* stage)
 {
-    if (EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_FACING_GATE") ||
+    static const bool s_disableFacingGate = EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_FACING_GATE");
+    if (s_disableFacingGate ||
         !facingManagerPtr ||
         !gEnv ||
         !gEnv->pEntitySystem ||
@@ -8899,26 +8923,15 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyFacing(void* facingManagerPtr, const c
     }
 
     auto* manager = reinterpret_cast<ArkNpcFacingDesireManager*>(facingManagerPtr);
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(manager, sizeof(*manager)))
-        return false;
-
     ArkNpc* npc = nullptr;
-    std::string reason;
-    if (!TryGuardedCall(
-            "remote enemy facing gate read npc",
-            [manager]() -> ArkNpc*
-            {
-                return manager->m_pArkNpc;
-            },
-            npc,
-            &reason) ||
-        !npc ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(&manager->m_pArkNpc, npc) ||
+        !IsLikelyRuntimeObjectFast(npc))
     {
         return false;
     }
 
     EntityId entityId = INVALID_ENTITYID;
+    std::string reason;
     if (!TryGuardedCall("remote enemy facing gate GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &reason) ||
         entityId == INVALID_ENTITYID)
     {
@@ -8932,8 +8945,6 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyFacing(void* facingManagerPtr, const c
         return true;
     if (!m_enemyLocomotionSyncEnabled || !IsEnemyReplicationGameplayReady())
         return false;
-    if (!IsEnemyRuntimeControlCandidate(*entity))
-        return false;
 
     const auto netIt = m_enemyNetIdsByEntity.find(entityId);
     if (netIt == m_enemyNetIdsByEntity.end())
@@ -8941,6 +8952,14 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyFacing(void* facingManagerPtr, const c
 
     EnemyAuthorityState* state = FindEnemyAuthorityByNetId(netIt->second);
     if (!state)
+        return false;
+    if (m_networkMode == CoopNetworkMode::Host &&
+        !state->remoteLocomotionAuthority &&
+        !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+    if (!IsEnemyRuntimeControlCandidate(*entity))
         return false;
 
     const CoopEnemyControlPolicy::Decision decision =
@@ -8985,7 +9004,8 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyFacing(void* facingManagerPtr, const c
 
 void ModMain::RecordAuthorityEnemyMovementDesire(void* movementManagerPtr, const char* stage)
 {
-    if (EnvFlagEnabled("COOP_DISABLE_ENEMY_NATIVE_MOVEMENT_CAPTURE") ||
+    static const bool s_disableMovementCapture = EnvFlagEnabled("COOP_DISABLE_ENEMY_NATIVE_MOVEMENT_CAPTURE");
+    if (s_disableMovementCapture ||
         !movementManagerPtr ||
         !gEnv ||
         !gEnv->pEntitySystem ||
@@ -8997,26 +9017,15 @@ void ModMain::RecordAuthorityEnemyMovementDesire(void* movementManagerPtr, const
     }
 
     auto* manager = reinterpret_cast<ArkNpcMovementDesireManager*>(movementManagerPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(manager, sizeof(void*) * 4))
-        return;
-
     ArkNpc* npc = nullptr;
-    std::string reason;
-    if (!TryGuardedCall(
-            "authority enemy movement desire read npc",
-            [manager]() -> ArkNpc*
-            {
-                return manager->m_pArkNpc;
-            },
-            npc,
-            &reason) ||
-        !npc ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(&manager->m_pArkNpc, npc) ||
+        !IsLikelyRuntimeObjectFast(npc))
     {
         return;
     }
 
     EntityId entityId = INVALID_ENTITYID;
+    std::string reason;
     if (!TryGuardedCall("authority enemy movement desire GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &reason) ||
         entityId == INVALID_ENTITYID)
     {
@@ -9072,7 +9081,8 @@ void ModMain::RecordAuthorityEnemyMovementDesire(void* movementManagerPtr, const
 
 void ModMain::RecordAuthorityEnemyMovementRequest(void* movementManagerPtr, const MovementRequest& request, const char* stage)
 {
-    if (EnvFlagEnabled("COOP_DISABLE_ENEMY_NATIVE_MOVEMENT_CAPTURE") ||
+    static const bool s_disableMovementCapture = EnvFlagEnabled("COOP_DISABLE_ENEMY_NATIVE_MOVEMENT_CAPTURE");
+    if (s_disableMovementCapture ||
         !movementManagerPtr ||
         !gEnv ||
         !gEnv->pEntitySystem ||
@@ -9084,26 +9094,15 @@ void ModMain::RecordAuthorityEnemyMovementRequest(void* movementManagerPtr, cons
     }
 
     auto* manager = reinterpret_cast<ArkNpcMovementDesireManager*>(movementManagerPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(manager, sizeof(void*) * 4))
-        return;
-
     ArkNpc* npc = nullptr;
-    std::string reason;
-    if (!TryGuardedCall(
-            "authority enemy movement request read npc",
-            [manager]() -> ArkNpc*
-            {
-                return manager->m_pArkNpc;
-            },
-            npc,
-            &reason) ||
-        !npc ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(&manager->m_pArkNpc, npc) ||
+        !IsLikelyRuntimeObjectFast(npc))
     {
         return;
     }
 
     EntityId entityId = INVALID_ENTITYID;
+    std::string reason;
     if (!TryGuardedCall("authority enemy movement request GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &reason) ||
         entityId == INVALID_ENTITYID)
     {
@@ -9177,19 +9176,11 @@ void ModMain::RecordAuthorityEnemyMovementResult(
     }
 
     auto* manager = reinterpret_cast<ArkNpcMovementDesireManager*>(movementManagerPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(manager, sizeof(void*) * 4))
-        return;
-
     ArkNpc* npc = nullptr;
     EntityId entityId = INVALID_ENTITYID;
     std::string reason;
-    if (!TryGuardedCall(
-            "authority enemy movement result read npc",
-            [manager]() -> ArkNpc* { return manager->m_pArkNpc; },
-            npc,
-            &reason) ||
-        !npc ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4) ||
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(&manager->m_pArkNpc, npc) ||
+        !IsLikelyRuntimeObjectFast(npc) ||
         !TryGuardedCall(
             "authority enemy movement result GetEntityId",
             [npc]() { return npc->GetEntityId(); },
@@ -10006,7 +9997,7 @@ bool ModMain::ShouldBlockRemoteEnemyCollisionCallback(
     }
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(npc))
         return false;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -10020,15 +10011,21 @@ bool ModMain::ShouldBlockRemoteEnemyCollisionCallback(
         return false;
     }
 
-    IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
-    if (!entity || !IsEnemyRuntimeControlCandidate(*entity))
-        return false;
-
     EnemyAuthorityState* state = nullptr;
     const auto netIt = m_enemyNetIdsByEntity.find(entityId);
     if (netIt != m_enemyNetIdsByEntity.end())
         state = FindEnemyAuthorityByNetId(netIt->second);
     if (!state)
+        return false;
+    if (m_networkMode == CoopNetworkMode::Host &&
+        !state->remoteLocomotionAuthority &&
+        !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+
+    IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
+    if (!entity || !IsEnemyRuntimeControlCandidate(*entity))
         return false;
 
     const CoopEnemyControlPolicy::Decision decision =
@@ -10049,7 +10046,7 @@ bool ModMain::ShouldBlockRemoteEnemyRagdoll(void* npcPtr, const char* stage)
     }
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(npc))
         return false;
 
     EntityId entityId = INVALID_ENTITYID;

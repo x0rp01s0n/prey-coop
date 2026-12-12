@@ -71,6 +71,21 @@ bool ModMain::IsRemoteProxyEntityOrSpawnName(IEntity& entity) const
     return name == "CoopRemoteProxy" || name.rfind("CoopRemoteProxy_", 0) == 0;
 }
 
+namespace
+{
+bool IsLikelyRuntimeObjectFastForMovementGate(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        CoopRuntimeGuards::IsRuntimePointerInLoadedModule(vtable);
+}
+}
+
 bool ModMain::GateRemoteDrivenEnemyMovement(void* movementManagerPtr, const char* stage)
 {
     if (!movementManagerPtr ||
@@ -83,27 +98,15 @@ bool ModMain::GateRemoteDrivenEnemyMovement(void* movementManagerPtr, const char
     }
 
     auto* manager = reinterpret_cast<ArkNpcMovementDesireManager*>(movementManagerPtr);
-    // ArkNpcMovementDesireManager is an embedded, non-polymorphic manager. It
-    // has no vtable, so the generic C++-object probe rejects every valid
-    // instance. Validate the full data range instead; the guarded m_pArkNpc
-    // read below verifies the owning runtime object separately.
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(manager, sizeof(*manager)))
-        return false;
-
     ArkNpc* npc = nullptr;
-    std::string reason;
-    if (!TryGuardedCall(
-            "remote enemy movement gate read npc",
-            [manager]() -> ArkNpc* { return manager->m_pArkNpc; },
-            npc,
-            &reason) ||
-        !npc ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(&manager->m_pArkNpc, npc) ||
+        !IsLikelyRuntimeObjectFastForMovementGate(npc))
     {
         return false;
     }
 
     EntityId entityId = INVALID_ENTITYID;
+    std::string reason;
     if (!TryGuardedCall(
             "remote enemy movement gate GetEntityId",
             [npc]() { return npc->GetEntityId(); },
@@ -118,14 +121,13 @@ bool ModMain::GateRemoteDrivenEnemyMovement(void* movementManagerPtr, const char
     if (!entity)
         return false;
 
-    bool hasNativeMovementRequest = false;
-    TryGuardedCall(
-        "remote movement gate inspect native request",
-        [manager]() { return manager->HasMovementRequest(); },
-        hasNativeMovementRequest);
-
     if (IsRemoteProxyEntityOrSpawnName(*entity))
     {
+        bool hasNativeMovementRequest = false;
+        TryGuardedCall(
+            "remote movement gate inspect native request",
+            [manager]() { return manager->HasMovementRequest(); },
+            hasNativeMovementRequest);
         // Player proxies are packet-driven avatars, not locally simulated
         // ArkHumans. Setup-time AI disabling is not sufficient: native
         // movement requests can survive a load or already be queued and make
@@ -157,9 +159,10 @@ bool ModMain::GateRemoteDrivenEnemyMovement(void* movementManagerPtr, const char
     // packet-driven even when optional enemy replication is disabled. Only the
     // enemy branch below depends on the enemy-sync readiness boundary.
     if (!IsEnemyReplicationGameplayReady() ||
-        !m_enemyLocomotionSyncEnabled ||
-        !IsEnemyRuntimeControlCandidate(*entity))
+        !m_enemyLocomotionSyncEnabled)
+    {
         return false;
+    }
 
     const auto netIt = m_enemyNetIdsByEntity.find(entityId);
     if (netIt == m_enemyNetIdsByEntity.end())
@@ -167,6 +170,16 @@ bool ModMain::GateRemoteDrivenEnemyMovement(void* movementManagerPtr, const char
 
     EnemyAuthorityState* state = FindEnemyAuthorityByNetId(netIt->second);
     if (!state)
+        return false;
+
+    if (m_networkMode == CoopNetworkMode::Host &&
+        !state->remoteLocomotionAuthority &&
+        !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+
+    if (!IsEnemyRuntimeControlCandidate(*entity))
         return false;
 
     const CoopEnemyControlPolicy::Decision controlDecision =
@@ -182,6 +195,12 @@ bool ModMain::GateRemoteDrivenEnemyMovement(void* movementManagerPtr, const char
         state->remoteLocomotionFlags | state->remoteMannequinFlags;
     if (!CoopEnemyMovementGate::ShouldBlockObserverNativeMovement(authorityFlags))
         return false;
+
+    bool hasNativeMovementRequest = false;
+    TryGuardedCall(
+        "remote movement gate inspect native request",
+        [manager]() { return manager->HasMovementRequest(); },
+        hasNativeMovementRequest);
 
     RecordRemoteObserverLocalIntentSample(
         *state,

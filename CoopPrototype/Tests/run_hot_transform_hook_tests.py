@@ -55,6 +55,38 @@ def main():
         "HandleLivePropCollisionEvent must gate on session readiness and fast-exit world-only contacts when m_liveProps is empty"
     )
 
+    move_gate_cpp = (src / "CoopEnemyMovementGate.cpp").read_text()
+    assert "IsReadableRuntimePointer" not in move_gate_cpp and "IsLikelyRuntimeCppObject" not in move_gate_cpp, (
+        "GateRemoteDrivenEnemyMovement must avoid VirtualQuery preflights on per-tick NPC movement hooks"
+    )
+
+    for fn_header, next_header in [
+        ("bool TrySetEnemyLegMotionParams(", "uint8_t ClampNativeAttentionLevel("),
+        ("bool ModMain::ShouldBlockRemoteDrivenEnemyLook(", "bool ModMain::ShouldBlockRemoteDrivenEnemyLookaround("),
+        ("bool ModMain::ShouldBlockRemoteDrivenEnemyLookaround(", "bool ModMain::ShouldBlockRemoteDrivenEnemyFacing("),
+        ("bool ModMain::ShouldBlockRemoteDrivenEnemyFacing(", "void ModMain::RecordAuthorityEnemyMovementDesire("),
+        ("void ModMain::RecordAuthorityEnemyMovementDesire(", "void ModMain::RecordAuthorityEnemyMovementRequest("),
+        ("void ModMain::RecordAuthorityEnemyMovementRequest(", "void ModMain::RecordAuthorityEnemyMovementResult("),
+    ]:
+        start_idx = enemy_cpp.index(fn_header)
+        end_idx = enemy_cpp.index(next_header, start_idx) if next_header in enemy_cpp[start_idx:] else start_idx + 1800
+        span = enemy_cpp[start_idx:end_idx]
+        assert "IsLikelyRuntimeCppObject" not in span and "IsReadableRuntimePointer" not in span and "IsExecutableRuntimePointer" not in span, (
+            f"{fn_header} must not call VirtualQuery-backed probes on per-frame NPC ticks"
+        )
+
+    anim_cpp = (src / "CoopAnimationTest.cpp").read_text()
+    for fn_header, next_header in [
+        ("ActionBaseProbe ProbeActionBaseCandidate(", "std::string DumpResolvedFragmentIntsNear("),
+        ("MannequinActionSnapshot CaptureMannequinActionSnapshot(", "std::string FormatMannequinActionSnapshot("),
+    ]:
+        start_idx = anim_cpp.index(fn_header)
+        end_idx = anim_cpp.index(next_header, start_idx)
+        span = anim_cpp[start_idx:end_idx]
+        assert "IsLikelyRuntimeCppObject" not in span and "IsReadableRuntimePointer" not in span, (
+            f"{fn_header} must avoid VirtualQuery probes on hot Mannequin transitions"
+        )
+
     cpp = r"""
 #include <cassert>
 #include <cmath>
