@@ -62295,18 +62295,21 @@ bool ModMain::PreserveCompletedCargoArrivalTask(
     const ArkObjectiveComponent* component, uint64_t taskId, int state) const
 {
     // Both dock routes can activate Find Sarah again when a second player arrives.
+    const bool terminalState =
+        state == static_cast<int>(EArkObjectiveTaskState::COMPLETED) ||
+        state == static_cast<int>(EArkObjectiveTaskState::FAILED);
     return taskId == kCargoBayFindSarahTask &&
-        state == static_cast<int>(EArkObjectiveTaskState::COMPLETED) &&
-        m_networkMode != CoopNetworkMode::Off && m_hasRemoteEndpoint &&
+        terminalState &&
+        m_networkMode != CoopNetworkMode::Off &&
         IsKnownSameLevel(m_localLevelName, kCargoBayLevel) && IsLocalStoryObjectiveComponent(component);
 }
 
 bool ModMain::PreserveCargoBayShippingDescription(const ArkObjectiveComponent* component, int64_t descriptionId) const
 {
     const bool initial = descriptionId == kCargoBayShippingInitialDescription;
-    const bool remoteGreeting = m_applyingRemoteStoryEvent && descriptionId == kCargoBayShippingDoorOpenDescription;
-    if ((!initial && !remoteGreeting) ||
-        m_networkMode == CoopNetworkMode::Off || !m_hasRemoteEndpoint ||
+    const bool doorOpen = descriptionId == kCargoBayShippingDoorOpenDescription;
+    if ((!initial && !doorOpen) ||
+        m_networkMode == CoopNetworkMode::Off ||
         !IsKnownSameLevel(m_localLevelName, kCargoBayLevel) || !IsLocalStoryObjectiveComponent(component))
     {
         return false;
@@ -63135,10 +63138,11 @@ bool ModMain::QueueLocalStoryEventForHook(
     const bool cookRegulator = IsCookRegulatorStoryEvent(eventKind, targetId, count, m_localLevelId);
     const bool crossAreaProgress = reactorCompletion || cookRegulator;
     const bool journalUpdate = !crossAreaProgress && IsAreaStoryUpdate(eventKind, targetId, m_localLevelId);
-    const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
-    // Restoring an older save is not a new event. Native area travel keeps the live world.
+    const bool saveDeserializing = m_saveLoadGuardActive || m_pendingPostLoadResync;
+    const bool loading = saveDeserializing || m_arkLevelTransitionLoadActive;
+    // Restoring or deserializing save/transition state is not a new event. Native area travel keeps the live world.
     // Reactor reboot completion and Cook regulator milestones only happen interactively, never during any load.
-    if ((crossAreaStory && loading && !m_arkLevelTransitionLoadActive) ||
+    if ((crossAreaStory && saveDeserializing) ||
         (crossAreaProgress && loading) ||
         (journalUpdate && loading && !nativeCargoBayExit))
         return false;
@@ -71114,28 +71118,41 @@ void ModMain::HandleStoryEvent(
 
     const bool defer =
         ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && loading) ||
-        ((journalUpdate || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress) && !IsGameReady()) ||
+        ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && !IsGameReady()) ||
         (otherArea && keepUntilArea);
-    if (defer && keepUntilArea)
-    {
-        const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
-        {
-            return sameAreaAndWorld(pending) &&
-                ((packet.eventId != 0 && pending.packet.eventId == packet.eventId) ||
-                 (cargoArrivalSeed && pending.packet.eventKind == packet.eventKind && pending.packet.targetId == packet.targetId));
-        });
-        if (prior != m_pendingStoryEvents.end())
-            return;
-    }
-    if ((defer && keepUntilArea) || cargoBayEarlyExit)
-        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
-            [&packet, cargoBayEarlyExit](const auto& pending)
-            {
-                return SupersedesPendingCargoJournal(packet, pending.packet, cargoBayEarlyExit);
-            }),
-            m_pendingStoryEvents.end());
     if (defer)
     {
+        const auto sameEventId = [&packet](const auto& pending)
+        {
+            return packet.eventId != 0 && pending.packet.eventId == packet.eventId;
+        };
+        if (std::any_of(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), sameEventId))
+            return;
+
+        // Deduplicate matching (eventKind, targetId, levelId, worldEpoch) updates, keeping latest.
+        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+            [&](const auto& pending)
+            {
+                return sameAreaAndWorld(pending) &&
+                    pending.packet.eventKind == packet.eventKind &&
+                    pending.packet.targetId == packet.targetId;
+            }),
+            m_pendingStoryEvents.end());
+
+        if (keepUntilArea || cargoBayEarlyExit)
+        {
+            m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+                [&packet, cargoBayEarlyExit](const auto& pending)
+                {
+                    return SupersedesPendingCargoJournal(packet, pending.packet, cargoBayEarlyExit);
+                }),
+                m_pendingStoryEvents.end());
+        }
+
+        constexpr size_t kMaxPendingStoryEvents = 256;
+        if (m_pendingStoryEvents.size() >= kMaxPendingStoryEvents)
+            m_pendingStoryEvents.erase(m_pendingStoryEvents.begin());
+
         m_pendingStoryEvents.push_back({packet, keepUntilArea, 0});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
@@ -71146,6 +71163,15 @@ void ModMain::HandleStoryEvent(
         if (journalUpdate)
             LogCoop(m_lastStoryEvent);
         return;
+    }
+    if (cargoBayEarlyExit)
+    {
+        m_pendingStoryEvents.erase(std::remove_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(),
+            [&packet](const auto& pending)
+            {
+                return SupersedesPendingCargoJournal(packet, pending.packet, true);
+            }),
+            m_pendingStoryEvents.end());
     }
 
     // A remote peer may commit conversation completion only
@@ -71670,8 +71696,8 @@ bool IsSupersedableStoryPacket(const CoopProtocol::StoryEventPacket& packet)
     // Activated edge ahead of an intervening Deactivated edge, reversing the
     // final Vanilla state. A description ID identifies a particular text,
     // not its objective; replacing the first A in A, B, A also reorders it.
-    if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
-        return false;
+    // GlobalBool tokens can gate intervening quest branches and must not be
+    // reordered ahead of them either.
     switch (packet.eventKind)
     {
     case CoopProtocol::kStoryEventUtilityEnabled:
@@ -71679,7 +71705,6 @@ bool IsSupersedableStoryPacket(const CoopProtocol::StoryEventPacket& packet)
     case CoopProtocol::kStoryEventUtilityButtonEnabled:
     case CoopProtocol::kStoryEventUtilityButtonHidden:
     case CoopProtocol::kStoryEventConversationStatus:
-    case CoopProtocol::kStoryEventGlobalBool:
     case CoopProtocol::kStoryEventGlobalInt:
     case CoopProtocol::kStoryEventGlobalString:
     case CoopProtocol::kStoryEventConditionEnabled:
@@ -71836,7 +71861,7 @@ bool ModMain::SendReliablePayloadTo(
         {
             const RemotePeerSession& peer = entry.second;
             if (peer.address == 0 || peer.port == 0 ||
-                (travelSafeStory ? peer.worldEpoch != m_localWorldEpoch :
+                (travelSafeStory ? (peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch) :
                     (type != CoopProtocol::PacketType::PeerPresence && !peer.sessionReady)))
                 continue;
             sentAny = true;
@@ -73247,15 +73272,17 @@ void ModMain::RelayReliablePayloadToPeers(
         return;
 
     const RemotePeerSession* sourcePeer = FindRemotePeerByEndpoint(fromAddress, fromPort);
-    if (!sourcePeer ||
-        sourcePeer->accountToken != packet.sourceAccountToken ||
-        sourcePeer->levelName.empty() || sourcePeer->levelName == "unknown")
+    if (!sourcePeer || sourcePeer->accountToken != packet.sourceAccountToken)
     {
         return;
     }
 
     const auto type = static_cast<CoopProtocol::PacketType>(packet.payloadType);
     const bool areaScoped = IsAreaScopedReliablePayload(packet.payloadType);
+    if (areaScoped && (sourcePeer->levelName.empty() || sourcePeer->levelName == "unknown"))
+    {
+        return;
+    }
     const bool sourceInHostArea = IsKnownSameLevel(sourcePeer->levelName, m_localLevelName);
     const bool remoteAreaAuthorityRequest =
         !sourceInHostArea &&
@@ -83398,7 +83425,7 @@ void ModMain::HandlePlayerStateTransfer(const CoopProtocol::PlayerStateTransferP
                     "rejected client player state from stale host timeline packetEpoch=" +
                     std::to_string(packet.worldEpoch) +
                     " currentEpoch=" + std::to_string(m_localWorldEpoch) +
-                    " loading=" + std::to_string(m_saveLoadGuardActive ? 1 : 0));
+                    " loading=" + std::to_string(loadingInventoryWorld ? 1 : 0));
                 return;
             }
 
@@ -92657,19 +92684,34 @@ void ModMain::TickClientAreaAuthority(float frameTime)
         }
         else if (m_networkMode == CoopNetworkMode::Client &&
             IsSessionGameplayReady() &&
+            !m_areaLeaseActive &&
             IsKnownSameLevel(m_clientLocalAreaEnteredByTransitionLevel, m_localLevelName) &&
             m_lastRequestedServerAreaStateLevel != m_localLevelName)
         {
-            // Native travel into the Host's live area doesn't acquire a lease,
-            // but still needs the mutations made while this Client was away.
-            const bool hostSharesArea = std::any_of(m_remotePeers.begin(), m_remotePeers.end(), [&](const auto& entry)
+            // Native travel into an area already occupied by the Host or another
+            // peer doesn't acquire a lease, but still needs the server area state
+            // accumulated while this Client was away.
+            const uint64_t localToken = GetLocalAccountToken();
+            bool hostSharesArea = false;
+            bool peerSharesArea = false;
+            for (const auto& entry : m_remotePeers)
             {
                 const RemotePeerSession& peer = entry.second;
-                const auto readyHost = CoopProtocol::kSessionFlagHostAuthority | CoopProtocol::kSessionFlagWorldReady;
-                return (peer.sessionFlags & readyHost) == readyHost &&
-                    peer.worldEpoch == m_localWorldEpoch && IsKnownSameLevel(peer.levelName, m_localLevelName);
-            });
-            if (hostSharesArea && RequestRemoteAreaJournal("client arrived in host's live area", m_localLevelName))
+                if (peer.accountToken == localToken ||
+                    (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) == 0 ||
+                    peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch ||
+                    !IsKnownSameLevel(peer.levelName, m_localLevelName))
+                {
+                    continue;
+                }
+                peerSharesArea = true;
+                if ((peer.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0)
+                    hostSharesArea = true;
+            }
+            const char* reason = hostSharesArea
+                ? "client arrived in host's live area"
+                : "client arrived in peer's live area";
+            if (peerSharesArea && RequestRemoteAreaJournal(reason, m_localLevelName))
                 m_lastRequestedServerAreaStateLevel = m_localLevelName;
         }
         return;

@@ -20,12 +20,13 @@ def main():
     apply = section("    m_applyingRemoteStoryEvent = true;\n    const bool inCargoBay", "\n    if (!applied)")
     cargo_ids = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId")
     voice_ids = section("static constexpr uint64_t kDeepStorageVoiceUnlockEventId", "\n\n")
-    access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
+    access = section("bool IsSharedAccessGrant(", "bool IsReliableTransferStartPayload(")
     coalescing = section("bool IsSupersedableStoryPacket(", "ReliableSemanticKey BuildReliableSemanticKey(")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
     envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsTravelSafeStoryPayload", "    {\n")
+    relay_guard = section("    const auto type = static_cast<CoopProtocol::PacketType>(packet.payloadType);", "    const bool sourceInHostArea =")
     relay = section("    const bool travelSafeStory = IsTravelSafeStoryPayload(packet.payloadType", "\n}\n")
     coral = section("void ModMain::SerializeCoralQuestScans(", "void ModMain::ApplyPendingCoralQuestScans(")
     coral += section("void ModMain::ApplyPendingCoralQuestScans(", "void ModMain::SerializeGatheringEchoesSamples(")
@@ -813,8 +814,9 @@ void ModMain::RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&
     const auto fromAddress = sender.address;
     const auto fromPort = sender.port;
     const uint64_t targetAccountToken = 0;
-    const bool areaScoped = false;
     const bool remoteEnemyAuthorityCandidate = false;
+""" + relay_guard + r"""
+    (void)type;
 """ + relay + r"""
 }
 
@@ -878,9 +880,16 @@ int main()
         assert(observer.nativeApply.size() == 1);
 
         const RemotePeerSession sender{11, 1, 6, false, 0, 1, "exterior"};
-        observer.m_remotePeers = {{2, {12, 1, 6, false, 0, 2, "lobby"}}, {3, {34, 1, 5, true, 0, 3, "labs"}}};
+        observer.m_remotePeers = {{2, {12, 1, 6, false, 0, 2, "lobby"}}, {3, {34, 1, 5, true, 0, 3, "labs"}},
+            {4, {56, 1, 0, false, 0, 4, "lobby"}}};
         assert(observer.SendReliablePayloadTo(wireKind, &packet, sizeof(packet), 1, 1, "send"));
         assert(observer.queuedAddresses == std::vector<uint32_t>{12});
+        observer.queuedAddresses.clear();
+        const uint32_t savedEpoch = observer.m_localWorldEpoch;
+        observer.m_localWorldEpoch = 0;
+        assert(!observer.SendReliablePayloadTo(wireKind, &packet, sizeof(packet), 1, 1, "send"));
+        assert(observer.queuedAddresses.empty());
+        observer.m_localWorldEpoch = savedEpoch;
 
         auto later = packet;
         ++later.eventId;
@@ -892,6 +901,11 @@ int main()
         observer.queuedAddresses.clear();
         observer.m_remotePeers.push_back({1, sender});
         observer.RelaySharedAccessGrant(envelope, sender);
+        assert(observer.queuedAddresses == std::vector<uint32_t>{12});
+        // A global shared access grant must still relay even when the sender's levelName is unknown/empty.
+        observer.queuedAddresses.clear();
+        const RemotePeerSession unknownLevelSender{11, 1, 6, false, 0, 1, "unknown"};
+        observer.RelaySharedAccessGrant(envelope, unknownLevelSender);
         assert(observer.queuedAddresses == std::vector<uint32_t>{12});
         observer.m_arkLevelTransitionLoadActive = true;
         observer.m_saveLoadGuardActive = true;
@@ -912,21 +926,36 @@ int main()
         observer.FlushPendingStoryEvents();
         assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 2);
 
+        // Live shared access grants arriving when !loading && !IsGameReady() must defer, not drop.
+        ++later.eventId;
+        gameReady = false;
+        observer.HandleStoryEvent(later);
+        assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 2);
+        assert(observer.m_lastStoryEvent == "deferred_access_grant_during_area_load");
+        gameReady = true;
+        observer.FlushPendingStoryEvents();
+        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 3);
+
         ++later.eventId;
         observer.m_saveLoadGuardActive = true;
         observer.HandleStoryEvent(later);
-        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 2);
+        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 3);
         assert(observer.m_lastStoryEvent == "drop_access_grant_during_save_load");
         observer.m_saveLoadGuardActive = false;
         ++observer.m_localWorldEpoch;
         observer.HandleStoryEvent(later); // Event from an old world after rewind.
-        assert(observer.nativeApply.size() == 2);
+        assert(observer.nativeApply.size() == 3);
 
         source.m_saveLoadGuardActive = true;
         assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "save restore"));
+        source.m_arkLevelTransitionLoadActive = true;
+        assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "transition deserialize save guard"));
         source.m_saveLoadGuardActive = false;
         source.m_pendingPostLoadResync = true;
+        assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "transition deserialize post-load resync"));
+        source.m_arkLevelTransitionLoadActive = false;
         assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "save restore"));
+        source.m_pendingPostLoadResync = false;
         source.m_arkLevelTransitionLoadActive = true;
         assert(source.QueueLocalStoryEventForHook(kind, id, 1, 0, "native area travel"));
         source.m_applyingRemoteStoryEvent = true;
@@ -1662,7 +1691,10 @@ int main()
         auto unrelatedFact = turretFact;
         unrelatedFact.levelId = labs;
         assert(!IsTravelSafeStoryPayload(wireKind, &unrelatedFact, sizeof(unrelatedFact)));
-        assert(IsSupersedableStoryPacket(unrelatedFact));
+        assert(!IsSupersedableStoryPacket(unrelatedFact));
+        auto globalInt = unrelatedFact;
+        globalInt.eventKind = kStoryEventGlobalInt;
+        assert(IsSupersedableStoryPacket(globalInt));
 
         ModMain rolledBackReceiver = advancedReceiver;
         ++rolledBackReceiver.m_localWorldEpoch;
@@ -1682,15 +1714,31 @@ int main()
         assert(advancedReceiver.nativeBayCompletionDescriptions == std::vector<uint64_t>{kCargoBayShippingFinalTurretsDescription});
 
         ModMain unpreparedReceiver = receiver;
-        unpreparedReceiver.HandleStoryEvent(turretFact);
+        for (int toggle = 0; toggle < 8; ++toggle)
+        {
+            assert(actor.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kCargoBayTurretsReadyToken, toggle & 1, 0, "native turret toggle"));
+            unpreparedReceiver.HandleStoryEvent(actor.sent.back());
+        }
+        // Repeated toggles must deduplicate to a single entry keeping the latest value.
+        assert(unpreparedReceiver.m_pendingStoryEvents.size() == 4);
         assert(actor.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kCargoBayTurretsReadyToken, 0, 0, "native turret reset"));
         unpreparedReceiver.HandleStoryEvent(actor.sent.back());
+        assert(unpreparedReceiver.m_pendingStoryEvents.size() == 4);
         assert(actor.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kCargoBayOpenBayBTask, 2, 0, "native unprepared opening"));
         unpreparedReceiver.HandleStoryEvent(actor.sent.back());
         unpreparedReceiver.m_localLevelId = cargo;
         unpreparedReceiver.FlushPendingStoryEvents();
         assert(unpreparedReceiver.m_pendingStoryEvents.empty() && !unpreparedReceiver.nativeTurretsReady);
         assert(unpreparedReceiver.nativeBayCompletionDescriptions == std::vector<uint64_t>{kCargoBayEarlyExitDescription});
+
+        // Distinct pending story events must remain bounded rather than growing without limit.
+        ModMain boundedReceiver = receiver;
+        for (uint64_t i = 0; i < 300; ++i)
+        {
+            assert(actor.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, 900000 + i, 2, 0, "many distinct tasks"));
+            boundedReceiver.HandleStoryEvent(actor.sent.back());
+        }
+        assert(boundedReceiver.m_pendingStoryEvents.size() <= 256);
 
         receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = true;
         actor.m_localLevelId = labs;
@@ -1723,7 +1771,7 @@ int main()
         assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 3);
         assert(receiver.nativeApply[0].eventId == sarah.eventId);
         assert(receiver.nativeApply[1].eventId == bayDoor.eventId);
-        assert(receiver.nativeApply[2].eventId == doorOpen.eventId);
+        assert(receiver.nativeApply[2].eventId == repeatedDoorOpen.eventId);
         receiver.HandleStoryEvent(sarah);
         assert(receiver.nativeApply.size() == 3);
 
