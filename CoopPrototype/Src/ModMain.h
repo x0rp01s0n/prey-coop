@@ -2053,6 +2053,8 @@ private:
     void HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
     void HandleEnemyMannequinAction(const CoopProtocol::EnemyMannequinActionPacket& packet);
     void HandleClientTurretStateRequest(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
+    bool TryReadLocalBoolGameToken(int tokenId, bool& value) const;
+    size_t RefreshLockdownTransitionDoorsAfterReboot();
     void FlushPendingStoryEvents();
     void HandleStoryEvent(const CoopProtocol::StoryEventPacket& packet);
     void HandleAreaObjectEvent(const CoopProtocol::AreaObjectEventPacket& packet, uint64_t& doorOpenConfirmationGuid);
