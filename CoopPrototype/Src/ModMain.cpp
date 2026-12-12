@@ -6693,9 +6693,21 @@ uint32_t ClassifyPoseWeaponText(std::string_view lowerText)
     return 0;
 }
 
+bool IsLikelyRuntimeObjectFastInModMain(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        CoopRuntimeGuards::IsRuntimePointerInLoadedModule(vtable);
+}
+
 uint32_t ClassifyPoseWeapon(CArkWeapon* weapon)
 {
-    if (!weapon || !IsLikelyRuntimeCppObject(weapon, sizeof(CArkWeapon)))
+    if (!weapon || !IsLikelyRuntimeObjectFastInModMain(weapon))
         return 0;
 
     std::string text;
@@ -8013,7 +8025,7 @@ void ModMain::RecordNpcSemanticTrace(
     const char* entityName = "-";
     std::string guardReason;
 
-    if (npc && CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (npc && IsLikelyRuntimeObjectFastInModMain(npc))
     {
         TryGuardedCall("npc semantic GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &guardReason);
     }
@@ -17019,23 +17031,17 @@ static std::uintptr_t ArkNpcAbility_Perform_SemanticTrace_Hook(
     // An aliased or incorrectly identified call through this RVA may have a
     // completely different argument shape. Never interpret it as Perform
     // unless every required argument has a credible runtime representation.
+    const void* paramsProbe = nullptr;
+    const void* instanceProbe = nullptr;
     const bool plausiblePerformCall =
         ability != nullptr &&
         npc != nullptr &&
         params != nullptr &&
         abilityInstance != nullptr &&
-        IsLikelyRuntimeCppObject(
-            ability,
-            sizeof(void*)) &&
-        IsLikelyRuntimeCppObject(
-            npc,
-            sizeof(void*) * 4) &&
-        IsReadableRuntimePointer(
-            params,
-            sizeof(void*)) &&
-        IsReadableRuntimePointer(
-            abilityInstance,
-            sizeof(void*));
+        IsLikelyRuntimeObjectFastInModMain(ability) &&
+        IsLikelyRuntimeObjectFastInModMain(npc) &&
+        TryReadRuntimeValue(reinterpret_cast<const void* const*>(params), paramsProbe) &&
+        TryReadRuntimeValue(reinterpret_cast<const void* const*>(abilityInstance), instanceProbe);
 
     if (!plausiblePerformCall)
         return invokeOriginal();
@@ -17563,8 +17569,8 @@ void ModMain::TickLocalFocusedOperatorCombat(float frameTime)
 
         if (!binding.helper ||
             !binding.npc ||
-            !CoopRuntimeGuards::IsLikelyRuntimeCppObject(binding.npc, sizeof(void*) * 4) ||
-            !CoopRuntimeGuards::IsLikelyRuntimeCppObject(binding.helper, sizeof(void*) * 4) ||
+            !IsLikelyRuntimeObjectFastInModMain(binding.npc) ||
+            !IsLikelyRuntimeObjectFastInModMain(binding.helper) ||
             !gEnv ||
             !gEnv->pEntitySystem ||
             m_networkMode == CoopNetworkMode::Off ||
@@ -17772,6 +17778,14 @@ static void ArkNpcBodyState_StoreAction_Hook(void* stateSlot, void* transitionPa
             callChain.c_str());
 }
 
+static EntityId TryFastReadTransformHookEntityId(CEntity* entity)
+{
+    EntityId entityId = INVALID_ENTITYID;
+    if (!entity || !TryReadRuntimeValue(&entity->m_nID, entityId))
+        return INVALID_ENTITYID;
+    return entityId;
+}
+
 static CoopHookStats::Slot* s_hookStatSetPosRotScale = CoopHookStats::Register("CEntity::SetPosRotScale");
 static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
     CEntity* entity,
@@ -17784,7 +17798,9 @@ static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetPosRotScale");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPosRotScale"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPosRotScale", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17807,20 +17823,23 @@ static void CEntity_SetPosRotScale_RemoteEnemyTransform_Hook(
         s_hookCEntitySetPosRotScale.InvokeOrig(entity, safePosition, safeRotation, scale, whyFlags);
     };
 
-    Vec3 rewrittenPosition = position;
-    Quat rewrittenRotation = rotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetPosRotScale",
-            true,
-            true,
-            rewrittenPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenPosition, rewrittenRotation);
-        return;
+        Vec3 rewrittenPosition = position;
+        Quat rewrittenRotation = rotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetPosRotScale",
+                true,
+                true,
+                rewrittenPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenPosition, rewrittenRotation);
+            return;
+        }
     }
 
     invokeOrig(position, rotation);
@@ -17836,7 +17855,9 @@ static void CEntity_SetWorldTM_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetWorldTM");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetWorldTM"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetWorldTM", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17859,31 +17880,34 @@ static void CEntity_SetWorldTM_RemoteEnemyTransform_Hook(
         s_hookCEntitySetWorldTM.InvokeOrig(entity, safeTm, whyFlags);
     };
 
-    Matrix34 rewrittenTm = tm;
-    const Vec3 originalPosition = tm.GetTranslation();
-    Quat originalRotation(tm);
-    originalRotation.Normalize();
-    Vec3 rewrittenPosition = originalPosition;
-    Quat rewrittenRotation = originalRotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetWorldTM",
-            true,
-            true,
-            rewrittenPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        const bool positionChanged = (rewrittenPosition - originalPosition).GetLengthSquared() > 0.000001f;
-        const bool rotationChanged = std::fabs(originalRotation | rewrittenRotation) < 0.999999f;
-        if (rotationChanged)
-            rewrittenTm = Matrix34::Create(tm.GetScale(), rewrittenRotation, positionChanged ? rewrittenPosition : originalPosition);
-        else if (positionChanged)
-            rewrittenTm.SetTranslation(rewrittenPosition);
+        Matrix34 rewrittenTm = tm;
+        const Vec3 originalPosition = tm.GetTranslation();
+        Quat originalRotation(tm);
+        originalRotation.Normalize();
+        Vec3 rewrittenPosition = originalPosition;
+        Quat rewrittenRotation = originalRotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetWorldTM",
+                true,
+                true,
+                rewrittenPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            const bool positionChanged = (rewrittenPosition - originalPosition).GetLengthSquared() > 0.000001f;
+            const bool rotationChanged = std::fabs(originalRotation | rewrittenRotation) < 0.999999f;
+            if (rotationChanged)
+                rewrittenTm = Matrix34::Create(tm.GetScale(), rewrittenRotation, positionChanged ? rewrittenPosition : originalPosition);
+            else if (positionChanged)
+                rewrittenTm.SetTranslation(rewrittenPosition);
 
-        invokeOrig(rewrittenTm);
-        return;
+            invokeOrig(rewrittenTm);
+            return;
+        }
     }
 
     invokeOrig(tm);
@@ -17901,7 +17925,9 @@ static void CEntity_SetPos_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetPos");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPos"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetPos", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17924,20 +17950,23 @@ static void CEntity_SetPos_RemoteEnemyTransform_Hook(
         s_hookCEntitySetPos.InvokeOrig(entity, safePosition, whyFlags, recalcPhysicsBounds, force);
     };
 
-    Vec3 rewrittenPosition = position;
-    Quat unusedRotation(IDENTITY);
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetPos",
-            true,
-            false,
-            rewrittenPosition,
-            unusedRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenPosition);
-        return;
+        Vec3 rewrittenPosition = position;
+        Quat unusedRotation(IDENTITY);
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetPos",
+                true,
+                false,
+                rewrittenPosition,
+                unusedRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenPosition);
+            return;
+        }
     }
 
     invokeOrig(position);
@@ -17953,7 +17982,9 @@ static void CEntity_SetRotation_RemoteEnemyTransform_Hook(
     TracePostLoadNativeHook("CEntity::SetRotation");
     if (gMod)
         gMod->RecordRuntimeTransformHook(false);
-    if (gMod && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetRotation"))
+    const bool networkActive = gMod && gMod->HasActiveNetworkForTransformHook();
+    const EntityId entityId = networkActive ? TryFastReadTransformHookEntityId(entity) : INVALID_ENTITYID;
+    if (networkActive && gMod->ShouldBlockRemoteProxyTransformWrite(entity, "CEntity::SetRotation", entityId))
     {
         gMod->RecordRuntimeTransformHook(true);
         return;
@@ -17976,20 +18007,23 @@ static void CEntity_SetRotation_RemoteEnemyTransform_Hook(
         s_hookCEntitySetRotation.InvokeOrig(entity, safeRotation, whyFlags);
     };
 
-    Vec3 unusedPosition(ZERO);
-    Quat rewrittenRotation = rotation;
-    if (gMod &&
-        gMod->TryGetRemoteDrivenEnemyTransformOverride(
-            entity,
-            "CEntity::SetRotation",
-            false,
-            true,
-            unusedPosition,
-            rewrittenRotation))
+    if (networkActive)
     {
-        gMod->RecordRuntimeTransformHook(true);
-        invokeOrig(rewrittenRotation);
-        return;
+        Vec3 unusedPosition(ZERO);
+        Quat rewrittenRotation = rotation;
+        if (gMod->TryGetRemoteDrivenEnemyTransformOverride(
+                entity,
+                "CEntity::SetRotation",
+                false,
+                true,
+                unusedPosition,
+                rewrittenRotation,
+                entityId))
+        {
+            gMod->RecordRuntimeTransformHook(true);
+            invokeOrig(rewrittenRotation);
+            return;
+        }
     }
 
     invokeOrig(rotation);
@@ -27448,20 +27482,39 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
         return;
     }
 
+    const bool journaledEvent =
+        event.event == ENTITY_EVENT_XFORM ||
+        event.event == ENTITY_EVENT_DONE ||
+        event.event == ENTITY_EVENT_HIDE ||
+        event.event == ENTITY_EVENT_UNHIDE ||
+        event.event == ENTITY_EVENT_ENABLE_PHYSICS ||
+        event.event == ENTITY_EVENT_PHYSICS_CHANGE_STATE;
+    if (!journaledEvent && event.event != ENTITY_EVENT_COLLISION)
+    {
+        m_areaStateJournal.NoteEntityEvent(std::string(), entity, event);
+        return;
+    }
+    if (event.event == ENTITY_EVENT_COLLISION)
+    {
+        m_areaStateJournal.NoteEntityEvent(std::string(), entity, event);
+        HandleLivePropCollisionEvent(entity, event);
+        return;
+    }
+
     const std::string levelName = NormalizeLevelName(GetCurrentLevelName());
     if (levelName.empty() || levelName == "unknown")
         return;
 
     m_areaStateJournal.NoteEntityEvent(levelName, entity, event);
-    if (event.event == ENTITY_EVENT_COLLISION)
-        HandleLivePropCollisionEvent(entity, event);
 
     if (event.event == ENTITY_EVENT_XFORM ||
         event.event == ENTITY_EVENT_HIDE ||
         event.event == ENTITY_EVENT_UNHIDE)
     {
-        const bool traceEvents = m_livePropTraceEvents || m_livePropOpenEventFilter || EnvFlagEnabled("COOP_LIVE_PROP_TRACE_EVENTS");
-        const bool openEventFilter = m_livePropOpenEventFilter || EnvFlagEnabled("COOP_LIVE_PROP_OPEN_EVENT_FILTER");
+        static const bool s_envLivePropTraceEvents = EnvFlagEnabled("COOP_LIVE_PROP_TRACE_EVENTS");
+        static const bool s_envLivePropOpenEventFilter = EnvFlagEnabled("COOP_LIVE_PROP_OPEN_EVENT_FILTER");
+        const bool traceEvents = m_livePropTraceEvents || m_livePropOpenEventFilter || s_envLivePropTraceEvents;
+        const bool openEventFilter = m_livePropOpenEventFilter || s_envLivePropOpenEventFilter;
         if (traceEvents)
         {
             ++m_livePropEventTraceTotal;
@@ -27490,11 +27543,13 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
         bool eventWasContactDiscovered = false;
         bool eventWasAuthoredMover = false;
         uint64_t eventGuid = 0;
-        EntityId entityId = INVALID_ENTITYID;
+        bool eventGuidRead = false;
+        EntityId entityId = coverageEntityId;
         std::string livePropReason;
-        if (TryGuardedCall("live prop event IEntity::GetId", [&entity]() { return entity.GetId(); }, entityId, &livePropReason) &&
-            entityId != INVALID_ENTITYID &&
-            ArkPlayer::GetInstancePtr())
+        if (entityId == INVALID_ENTITYID)
+            TryGuardedCall("live prop event IEntity::GetId", [&entity]() { return entity.GetId(); }, entityId, &livePropReason);
+
+        if (entityId != INVALID_ENTITYID && ArkPlayer::GetInstancePtr())
         {
             unsigned carriedEntityId = INVALID_ENTITYID;
             if (TryGuardedCall(
@@ -27512,10 +27567,15 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
             }
         }
 
-        if (!shouldQueueLiveProp)
+        const bool checkAuthoredMover =
+            event.event == ENTITY_EVENT_XFORM &&
+            (m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive());
+        if (!shouldQueueLiveProp && (!m_liveProps.empty() || checkAuthoredMover))
         {
-            if (TryGuardedCall("live prop event IEntity::GetGuid", [&entity]() { return entity.GetGuid(); }, eventGuid, &livePropReason) &&
+            eventGuidRead = TryGuardedCall("live prop event IEntity::GetGuid", [&entity]() { return entity.GetGuid(); }, eventGuid, &livePropReason);
+            if (eventGuidRead &&
                 eventGuid != 0 &&
+                !m_liveProps.empty() &&
                 m_liveProps.find(eventGuid) != m_liveProps.end())
             {
                 shouldQueueLiveProp = true;
@@ -27523,16 +27583,7 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
             }
         }
 
-        if (event.event == ENTITY_EVENT_XFORM && eventGuid == 0)
-        {
-            TryGuardedCall(
-                "authored mover event IEntity::GetGuid",
-                [&entity]() { return entity.GetGuid(); },
-                eventGuid,
-                &livePropReason);
-        }
-        if (event.event == ENTITY_EVENT_XFORM &&
-            (m_networkMode == CoopNetworkMode::Host || IsClientAreaAuthorityActive()) &&
+        if (checkAuthoredMover &&
             (eventGuid == 5389049150946449579ULL ||
                 eventGuid == 5114921584089089230ULL ||
                 eventGuid == 5617616201710343076ULL))
@@ -27589,8 +27640,9 @@ void ModMain::OnCoopRuntimeEntityEvent(IEntity& entity, SEntityEvent& event)
 
         if (shouldQueueLiveProp)
         {
-            uint64_t debugGuid = 0;
-            TryGuardedCall("live prop debug event guid", [&entity]() { return entity.GetGuid(); }, debugGuid, &livePropReason);
+            uint64_t debugGuid = eventGuid;
+            if (!eventGuidRead)
+                TryGuardedCall("live prop debug event guid", [&entity]() { return entity.GetGuid(); }, debugGuid, &livePropReason);
             const auto debugIt = debugGuid != 0 ? m_liveProps.find(debugGuid) : m_liveProps.end();
             const LivePropState* debugState = debugIt != m_liveProps.end() ? &debugIt->second : nullptr;
             const char* eventName =
@@ -29116,6 +29168,8 @@ void ModMain::OnActiveSaveWriteComplete(void* activeSave, const char* saveName, 
     {
         m_hostInternalSnapshotWriteCompleteReceived = true;
         m_hostInternalSnapshotWriteCompleteObserved = result;
+        if (result && !safeSaveName.empty())
+            m_hostInternalSnapshotObservedPath = safeSaveName;
         LogCoop(
             std::string("host snapshot write-complete observed result=") +
             (result ? "1" : "0") +
@@ -35224,14 +35278,14 @@ void ModMain::Draw()
 
 ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
 {
-    if (!IsLikelyRuntimeCppObject(&entity))
+    if (!IsLikelyRuntimeObjectFastInModMain(&entity))
         return nullptr;
 
     std::string guardReason;
     IEntityClass* entityClass = nullptr;
     if (!TryGuardedCall("IEntity::GetClass transition", [&entity]() { return entity.GetClass(); }, entityClass, &guardReason))
         return nullptr;
-    if (!IsLikelyRuntimeCppObject(entityClass))
+    if (!IsLikelyRuntimeObjectFastInModMain(entityClass))
         return nullptr;
 
     const char* className = nullptr;
@@ -35247,7 +35301,7 @@ ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
         return nullptr;
     }
 
-    if (!IsLikelyRuntimeCppObject(framework))
+    if (!IsLikelyRuntimeObjectFastInModMain(framework))
         return nullptr;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -35263,7 +35317,7 @@ ArkLevelTransitionDoor* ModMain::QueryLevelTransitionDoor(IEntity& entity) const
     {
         return nullptr;
     }
-    if (!IsLikelyRuntimeCppObject(extension, sizeof(ArkLevelTransitionDoor)))
+    if (!IsLikelyRuntimeObjectFastInModMain(extension))
         return nullptr;
 
     return static_cast<ArkLevelTransitionDoor*>(extension);
@@ -36060,7 +36114,7 @@ bool ModMain::TryCorrectTransitionWorldUIScreenLocation(
 {
     if (m_networkMode == CoopNetworkMode::Off ||
         !owner ||
-        !IsLikelyRuntimeCppObject(owner, sizeof(ArkWorldUIOwner)) ||
+        !IsLikelyRuntimeObjectFastInModMain(owner) ||
         !location.IsValid())
     {
         return false;
@@ -36080,20 +36134,20 @@ bool ModMain::TryCorrectTransitionWorldUIScreenLocation(
             [owner]() { return &owner->m_interactiveScreen; },
             interactiveScreen,
             &guardReason) ||
-        !IsLikelyRuntimeCppObject(interactiveScreen) ||
+        !IsLikelyRuntimeObjectFastInModMain(interactiveScreen) ||
         !TryGuardedCall(
             "transition screen location owner entity",
             [interactiveScreen]() { return interactiveScreen->GetEntity(); },
             ownerEntity,
             &guardReason) ||
         !ownerEntity ||
-        !IsLikelyRuntimeCppObject(ownerEntity) ||
+        !IsLikelyRuntimeObjectFastInModMain(ownerEntity) ||
         !TryGuardedCall(
             "transition screen location owner class",
             [ownerEntity]() { return ownerEntity->GetClass(); },
             ownerClass,
             &guardReason) ||
-        !IsLikelyRuntimeCppObject(ownerClass) ||
+        !IsLikelyRuntimeObjectFastInModMain(ownerClass) ||
         !TryGuardedCall(
             "transition screen location owner class name",
             [ownerClass]() { return ownerClass->GetName(); },
@@ -37748,6 +37802,9 @@ void ModMain::MainUpdate(unsigned updateFlags)
             const std::string hooks = CoopHookStats::BuildReport();
             if (!hooks.empty())
                 out << " hooks=" << hooks;
+            const std::string guardOps = CoopRuntimeGuards::GetGuardOpReport();
+            if (!guardOps.empty())
+                out << " guardOps=" << guardOps;
             CoopRuntimeLog::Write(out.str());
             CoopHookStats::ResetAll();
         }
@@ -38153,25 +38210,33 @@ bool ModMain::ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stag
     return true;
 }
 
-bool ModMain::ShouldBlockRemoteProxyTransformWrite(IEntity* entity, const char* stage)
+bool ModMain::ShouldBlockRemoteProxyTransformWrite(
+    IEntity* entity,
+    const char* stage,
+    EntityId preReadEntityId)
 {
     if (m_remoteProxyTransformWriteDepth != 0 ||
         m_networkMode == CoopNetworkMode::Off ||
-        !entity)
+        !entity ||
+        (m_proxyEntityId == INVALID_ENTITYID &&
+            m_remotePeers.empty() &&
+            m_transitionRuntimeProxyEntityIds.empty()))
     {
         return false;
     }
 
-    EntityId entityId = INVALID_ENTITYID;
-    if (!TryGuardedCall(
+    EntityId entityId = preReadEntityId;
+    if (entityId == INVALID_ENTITYID &&
+        !TryGuardedCall(
             "remote proxy transform gate GetId",
             [entity]() { return entity->GetId(); },
             entityId,
-            nullptr) ||
-        !IsRemoteProxyEntity(entityId))
+            nullptr))
     {
         return false;
     }
+    if (!IsRemoteProxyEntity(entityId))
+        return false;
 
     // A remote player is a packet-driven visual avatar, never a local ArkHuman.
     // Dropping the native write entirely also prevents the character controller
@@ -54694,7 +54759,9 @@ void ModMain::ResetSaveTransferState(const char* lastEvent)
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_lastSaveTransferEvent = lastEvent ? lastEvent : "-";
 }
 
@@ -78406,7 +78473,9 @@ bool ModMain::BeginHostSaveTransfer()
     m_saveTransferSnapshotPending = true;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78438,6 +78507,7 @@ bool ModMain::RequestHostSaveTransferSnapshot()
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_lastSaveTransferEvent = "host snapshot requested";
     LogCoop(m_lastSaveTransferEvent);
 
@@ -78545,7 +78615,9 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_saveTransferSnapshotPending = false;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78686,6 +78758,8 @@ void ModMain::TickSaveTransfer(float frameTime)
         }
 
         const bool foundSave =
+            (!m_hostInternalSnapshotObservedPath.empty() &&
+                ResolveReadableSaveFile(m_hostInternalSnapshotObservedPath, resolvedPath)) ||
             ResolveReadableSaveFile(m_saveTransferSourcePath, resolvedPath) ||
             (!internalHostSnapshot && m_saveTransferSnapshotWaitSeconds >= 1.0f && FindNewestSaveCsf(resolvedPath));
         if (foundSave)
@@ -78706,10 +78780,19 @@ void ModMain::TickSaveTransfer(float frameTime)
 
         if (m_saveTransferSnapshotWaitSeconds >= kHostSnapshotPollTimeoutSeconds)
         {
+            static constexpr uint32_t kMaxConsecutiveSnapshotTimeouts = 3;
+            ++m_hostSnapshotConsecutiveTimeouts;
             m_saveTransferSnapshotPending = false;
             m_saveTransferStarted = false;
-            m_hasPendingHostWorldOffer = true;
-            m_lastSaveTransferEvent = "host snapshot wait timed out";
+            if (m_hostSnapshotConsecutiveTimeouts < kMaxConsecutiveSnapshotTimeouts)
+                m_hasPendingHostWorldOffer = true;
+            const std::filesystem::path saveRoot = GetPreySaveGamesRoot();
+            m_lastSaveTransferEvent =
+                "host snapshot wait timed out"
+                " observed=" + StatusToken(m_hostInternalSnapshotObservedPath.empty() ? std::string("-") : m_hostInternalSnapshotObservedPath) +
+                " source=" + StatusToken(m_saveTransferSourcePath.empty() ? std::string("-") : m_saveTransferSourcePath) +
+                " saveRoot=" + StatusToken(saveRoot.empty() ? std::string("-") : CoopFilesystem::ToUtf8(saveRoot)) +
+                " attempts=" + std::to_string(m_hostSnapshotConsecutiveTimeouts);
             LogCoop(m_lastSaveTransferEvent);
             return;
         }

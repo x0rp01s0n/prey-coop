@@ -12,9 +12,22 @@
 
 namespace
 {
-using CoopRuntimeGuards::IsLikelyRuntimeCppObject;
+using CoopRuntimeGuards::IsRuntimePointerInLoadedModule;
 using CoopRuntimeGuards::ReadRuntimeCString;
 using CoopRuntimeGuards::TryGuardedCall;
+using CoopRuntimeGuards::TryReadRuntimeValue;
+
+bool IsLikelyJournalObjectFast(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        IsRuntimePointerInLoadedModule(vtable);
+}
 
 constexpr uint32_t EventBit(EEntityEvent event)
 {
@@ -286,7 +299,7 @@ bool CoopAreaStateJournal::ExportLevelJsonl(const std::string& levelName, std::o
 
 bool CoopAreaStateJournal::TryCaptureEntity(const std::string& levelName, IEntity& entity, DirtyEntity& snapshot, std::string& reason) const
 {
-    if (!IsLikelyRuntimeCppObject(&entity))
+    if (!IsLikelyJournalObjectFast(&entity))
     {
         reason = "invalid entity pointer";
         return false;
@@ -314,7 +327,7 @@ bool CoopAreaStateJournal::TryCaptureEntity(const std::string& levelName, IEntit
 
     IEntityClass* entityClass = nullptr;
     if (TryGuardedCall("area journal IEntity::GetClass", [&entity]() { return entity.GetClass(); }, entityClass, &reason) &&
-        IsLikelyRuntimeCppObject(entityClass))
+        IsLikelyJournalObjectFast(entityClass))
     {
         const char* classNameRaw = nullptr;
         if (TryGuardedCall("area journal IEntityClass::GetName", [entityClass]() { return entityClass->GetName(); }, classNameRaw, &reason))
@@ -392,17 +405,27 @@ void CoopAreaStateJournal::MarkDirty(const std::string& levelName, IEntity& enti
                 dirtyIt->second.levelName == levelName &&
                 !dirtyIt->second.removed)
             {
-                DirtyEntity latest;
-                if (TryCaptureEntity(levelName, entity, latest, reason) && ShouldTrackEntity(latest))
-                {
-                    latest.eventMask = dirtyIt->second.eventMask;
-                    latest.xformEvents = dirtyIt->second.xformEvents;
-                    latest.removeEvents = dirtyIt->second.removeEvents;
-                    latest.removed = dirtyIt->second.removed;
-                    dirtyIt->second = latest;
-                }
-
                 DirtyEntity& dirty = dirtyIt->second;
+                if (IsLikelyJournalObjectFast(&entity))
+                {
+                    Vec3 pos = dirty.position;
+                    Quat rot = dirty.rotation;
+                    Vec3 scale = dirty.scale;
+                    uint32_t flags = dirty.flags;
+                    bool hidden = dirty.hidden;
+                    if (TryGuardedCall("area journal IEntity::GetWorldPos", [&entity]() { return entity.GetWorldPos(); }, pos, &reason) &&
+                        TryGuardedCall("area journal IEntity::GetWorldRotation", [&entity]() { return entity.GetWorldRotation(); }, rot, &reason) &&
+                        TryGuardedCall("area journal IEntity::GetScale", [&entity]() { return Vec3(entity.GetScale()); }, scale, &reason) &&
+                        TryGuardedCall("area journal IEntity::GetFlags", [&entity]() { return entity.GetFlags(); }, flags, &reason))
+                    {
+                        dirty.position = pos;
+                        dirty.rotation = rot;
+                        dirty.scale = scale;
+                        dirty.flags = flags;
+                        if (TryGuardedCall("area journal IEntity::IsHidden", [&entity]() { return entity.IsHidden(); }, hidden, &reason))
+                            dirty.hidden = hidden;
+                    }
+                }
                 dirty.eventMask |= EventBit(event->event);
                 ++dirty.xformEvents;
                 ++m_trackedEventCount;
