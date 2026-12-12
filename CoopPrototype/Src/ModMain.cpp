@@ -47955,6 +47955,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             int objectiveState = static_cast<int>(EArkObjectiveState::UNASSIGNED);
             bool taskKnown = false;
             int taskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+            float taskSecondsRemaining = -1.0f;
             bool objectiveDescriptionKnown = false;
             bool objectiveDescriptionActive = false;
             int conversationStatus = static_cast<int>(EArkConversationStatus::not_started);
@@ -48105,6 +48106,18 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                             &reason))
                     {
                         taskState = static_cast<int>(task);
+                    }
+                    if (taskKnown)
+                    {
+                        TryGuardedCall(
+                            "runtime story probe task GetTimeRemaining",
+                            [objectiveComponent, signedId]() -> float
+                            {
+                                const auto* foundTask = objectiveComponent->FindTask(signedId);
+                                return foundTask ? foundTask->GetTimeRemaining() : -1.0f;
+                            },
+                            taskSecondsRemaining,
+                            &reason);
                     }
 
                     TryReadStoryObjectiveDescriptionState(
@@ -48271,6 +48284,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 "_objective_" + std::to_string(objectiveState) +
                 "_taskKnown_" + std::to_string(taskKnown ? 1 : 0) +
                 "_task_" + std::to_string(taskState) +
+                "_taskSecondsRemaining_" + std::to_string(taskSecondsRemaining) +
                 "_objectiveDescriptionKnown_" + std::to_string(objectiveDescriptionKnown ? 1 : 0) +
                 "_objectiveDescription_" + std::to_string(objectiveDescriptionActive ? 1 : 0) +
                 "_conversationStatus_" + std::to_string(conversationStatus) +
