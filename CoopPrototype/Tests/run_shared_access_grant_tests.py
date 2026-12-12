@@ -20,7 +20,7 @@ def main():
     apply = section("    m_applyingRemoteStoryEvent = true;\n    const bool inCargoBay", "\n    if (!applied)")
     cargo_ids = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId")
     voice_ids = section("static constexpr uint64_t kDeepStorageVoiceUnlockEventId", "\n\n")
-    access = section("bool IsSharedAccessGrant(", "bool IsAreaScopedReliablePayload(")
+    access = section("bool IsSharedAccessGrant(", "bool IsReliableTransferStartPayload(")
     dead_state = section("static bool IsStoryRosterDead(", "static void ArkRosterComponent_GivePassword_Hook(")
     roster_notice = section("void ModMain::SeedCommittedStoryRosterDeathsFromLocalRoster(", "void ModMain::RestoreLiveExamWeaverBinding(")
     application = section("        if (packet.eventKind == CoopProtocol::kStoryEventRosterKilled)\n        {",
@@ -28,10 +28,13 @@ def main():
     coalescing = section("bool IsSupersedableStoryPacket(", "ReliableSemanticKey BuildReliableSemanticKey(")
     send_story_actual = section("bool ModMain::SendStoryEventTo(", "bool ModMain::SendAreaObjectEventTo(").replace(
         "bool ModMain::SendStoryEventTo(", "bool ModMain::SendStoryEventToActual(", 1)
+    journal = section("bool ModMain::IsTrackedTimedObjective(",
+                      "void ModMain::OnDeepStorageAlexStarted()")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
     envelope = section("    if (!isCrossWorldControlPayload &&\n        !IsTravelSafeStoryPayload", "    {\n")
+    relay_guard = section("    const auto type = static_cast<CoopProtocol::PacketType>(packet.payloadType);", "    const bool sourceInHostArea =")
     relay = section("    const bool travelSafeStory = IsTravelSafeStoryPayload(packet.payloadType", "\n}\n")
     coral = section("void ModMain::SerializeCoralQuestScans(", "void ModMain::ApplyPendingCoralQuestScans(")
     coral += section("void ModMain::ApplyPendingCoralQuestScans(", "void ModMain::SerializeGatheringEchoesSamples(")
@@ -63,8 +66,26 @@ def main():
     load_guard_coral_clear = section(
         "    if (!arkLevelTransitionComplete)\n    {\n        m_pendingCoralQuestScans = 0;",
         "    if (!loadFailed && !arkLevelTransitionComplete)")
+    load_guard_begin = section(
+        "void ModMain::BeginCoopLoadGuard(const char* reason)",
+        "        m_liveExamEntered = false;")
+    load_save_started_clear = section(
+        "        if (systemEvent == ESYSTEM_EVENT_LOAD_SAVE_STARTED && !m_arkLevelTransitionLoadActive)",
+        "        if (m_saveLoadGuardActive || systemEvent != ESYSTEM_EVENT_LOAD_SAVE_STARTED)")
+    deep_storage_plot = section(
+        "void ModMain::ResetDeepStoragePlot()",
+        "bool ModMain::IsLocalStoryReadableComponent(")
+    alex_started = section(
+        "void ModMain::OnDeepStorageAlexStarted()",
+        "void ModMain::OnLocalStoryConversationStatusChanged(")
+    voice_box_pred = section(
+        "static bool IsDeepStorageVoiceBoxActivation(",
+        "static constexpr StoryRemoteEventWhitelistEntry")
+    area_vault_guard = section(
+        "bool ModMain::ApplyAreaObjectEventMutation(",
+        "    if (packet.eventKind == CoopProtocol::kAreaObjectEventNpcPerformedNotice)")
     load_guard_story_clear = section(
-        "    if (!loadFailed && !arkLevelTransitionComplete)\n    {\n        m_pendingStoryEvents.clear();",
+        "    if (!loadFailed && !arkLevelTransitionComplete)\n    {\n        ResetObjectiveTimers();\n        m_pendingStoryEvents.clear();",
         "        // A native save load starts a different save timeline.") + "    }\n"
     load_guard_level_exit = section(
         "    m_localLevelName = nextLevelName;\n    m_localLevelId = HashLevelName(m_localLevelName);",
@@ -75,6 +96,8 @@ def main():
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
+    refresh_doors = section("size_t ModMain::RefreshLockdownTransitionDoorsAfterReboot()", "bool ShouldSkipCookRegulatorStoryEvent(")
+    cook_guard = section("bool ShouldSkipCookRegulatorStoryEvent(", "void ModMain::FlushPendingStoryEvents()")
     flush = section("void ModMain::FlushPendingStoryEvents()", "void ModMain::HandleStoryEvent(")
     fixture = r"""
 #include "CoopProtocol.h"
@@ -100,7 +123,13 @@ using CoopProtocol::StoryEventPacket;
 using string = std::string;
 using TFlowNodeId = uint16_t;
 using TFlowPortId = uint8_t;
+using EntityId = uint32_t;
+using EntityGUID = uint64_t;
+constexpr EntityId INVALID_ENTITYID = 0;
 enum class CoopNetworkMode { Off, Host, Client };
+enum ESystemEvent { ESYSTEM_EVENT_LOAD_SAVE_STARTED = 1, ESYSTEM_EVENT_LEVEL_UNLOAD = 2 };
+bool failNextGuardedVoidCall = false;
+int guardedVoidCallFailuresRemaining = 0;
 """ + voice_ids + r"""
 """ + cook + r"""
 struct StoryRemoteEventWhitelistEntry
@@ -149,7 +178,7 @@ bool ActivateGatheringEchoesSampleOutput(uint64_t sampleId)
     return true;
 }
 enum class EArkObjectiveTaskState { ACTIVE = 0, INACTIVE = 1, COMPLETED = 2, FAILED = 3 };
-enum class EArkObjectiveState { COMPLETED = 2 };
+enum class EArkObjectiveState { UNASSIGNED = 0, ASSIGNED = 1, COMPLETED = 2, FAILED = 3, CANCELLED = 4 };
 constexpr uint64_t kCoralResearchTopic = 3149325216948275658ull;
 constexpr uint64_t kCoralExteriorTask = 844024417286442820ull;
 constexpr TFlowPortId kCoralScanCompletedPort = 3;
@@ -208,10 +237,27 @@ struct TSerialize
             data = value;
     }
 };
+namespace ArkObjectiveUtils
+{
+struct CArkObjectiveData
+{
+    struct Task { int64_t m_id; };
+    struct Description { int64_t m_id; };
+    int64_t m_id;
+    std::vector<Task> m_tasks;
+    std::vector<Description> m_descriptions;
+};
+}
+struct ArkObjective { const ArkObjectiveUtils::CArkObjectiveData* m_pData; };
 struct ArkObjectiveComponent
 {
     EArkObjectiveTaskState state = EArkObjectiveTaskState::ACTIVE;
     EArkObjectiveTaskState taskState = EArkObjectiveTaskState::ACTIVE;
+    std::vector<ArkObjective> objectives;
+    const auto& GetObjectives() const { return objectives; }
+    float GetTaskTimeRemaining(int64_t) const { return 0.0f; }
+    std::map<uint64_t, EArkObjectiveState> objectiveStates;
+    std::map<uint64_t, EArkObjectiveTaskState> taskStates;
     EArkObjectiveTaskState GetTaskState(uint64_t id) const
     {
         assert(id == kCoralExteriorTask);
@@ -245,14 +291,20 @@ bool TryGuardedCall(const char*, Func&& func, T& outValue, std::string* = nullpt
     return true;
 }
 template <typename Func>
-bool TryGuardedVoidCall(const char*, Func&& func, std::string* = nullptr)
+bool TryGuardedVoidCall(const char*, Func&& func, std::string* reason = nullptr)
 {
-    if (failGuardedCalls)
+    if (failGuardedCalls || failNextGuardedVoidCall || guardedVoidCallFailuresRemaining > 0)
+    {
+        failNextGuardedVoidCall = false;
+        if (guardedVoidCallFailuresRemaining > 0)
+            --guardedVoidCallFailuresRemaining;
+        if (reason)
+            *reason = "injected_seh_failure";
         return false;
+    }
     func();
     return true;
 }
-
 enum class EArkVitalSign { NoLifeSigns, Conscious };
 struct CArkCharacterStatus
 {
@@ -289,16 +341,33 @@ struct ArkPlayer
     static ArkPlayer* GetInstancePtr() { static ArkPlayer player; return &player; }
 };
 
-bool TryReadStoryTaskState(const ArkObjectiveComponent* objectives, uint64_t, int& state, const char*, void*)
+template <typename T>
+bool TryReadRuntimeValue(const T* ptr, T& outValue)
 {
-    state = static_cast<int>(objectives->taskState);
+    if (!ptr || failGuardedCalls)
+        return false;
+    outValue = *ptr;
     return true;
 }
-""" + cargo_ids + access + r"""
-using EntityId = int;
-constexpr EntityId INVALID_ENTITYID = 0;
+bool TryReadStoryObjectiveState(const ArkObjectiveComponent* objectives, int64_t objectiveId, int& state, const char*, void*)
+{
+    if (!objectives || failGuardedCalls)
+        return false;
+    const auto it = objectives->objectiveStates.find(static_cast<uint64_t>(objectiveId));
+    state = static_cast<int>(it != objectives->objectiveStates.end() ? it->second : EArkObjectiveState::UNASSIGNED);
+    return true;
+}
+bool TryReadStoryTaskState(const ArkObjectiveComponent* objectives, int64_t taskId, int& state, const char*, void*)
+{
+    if (!objectives || failGuardedCalls)
+        return false;
+    const auto it = objectives->taskStates.find(static_cast<uint64_t>(taskId));
+    state = static_cast<int>(it != objectives->taskStates.end() ? it->second : objectives->taskState);
+    return true;
+}
+""" + cargo_ids + access + cook_guard + r"""
 constexpr int ENTITY_PROXY_FLOWGRAPH = 1;
-struct SOutputPortConfig { const char* name; };
+struct SOutputPortConfig { const char* name = nullptr; };
 struct SFlowNodeConfig
 {
     const SInputPortConfig* pInputPorts = nullptr;
@@ -306,12 +375,12 @@ struct SFlowNodeConfig
 };
 struct IFlowEdgeIterator
 {
-    struct Edge { uint16_t fromNodeId; uint8_t fromPortId; uint16_t toNodeId; uint8_t toPortId; };
-    const std::vector<Edge> edges{{1, 1, 21, 0}, {2, 1, 22, 0}, {2, 1, 23, 3}, {2, 0, 25, 2}, {2, 1, 24, 4}};
+    struct Edge { TFlowNodeId fromNodeId; TFlowPortId fromPortId; TFlowNodeId toNodeId; TFlowPortId toPortId; };
+    std::vector<Edge> edges{{1, 1, 21, 0}, {2, 1, 22, 0}, {2, 1, 23, 3}, {2, 0, 25, 2}, {2, 1, 24, 4}};
     size_t index = 0;
     bool Next(Edge& edge)
     {
-        if (index == edges.size())
+        if (index >= edges.size())
             return false;
         edge = edges[index++];
         return true;
@@ -331,57 +400,100 @@ struct SFlowAddress
 };
 struct SFlowSystemVoid {};
 namespace NFlowSystemUtils { template<class T> struct Wrapper {}; }
+struct ModMain;
+ModMain* activeTestMod = nullptr;
 struct IFlowGraph;
 void FlowVoidOutput_Hook(IFlowGraph* graph, SFlowAddress address, const NFlowSystemUtils::Wrapper<SFlowSystemVoid>& value);
 struct IFlowGraph
 {
     enum EFlowGraphType { eFGT_Default = 0, eFGT_GlobalAction = 1 };
     static constexpr SOutputPortConfig kDoorOutputs[] = {{"Cancelled"}, {"Confirmed"}, {nullptr}};
+    struct NodeInfo
+    {
+        TFlowNodeId id = 0;
+        const char* typeName = "";
+        EntityId entityId = INVALID_ENTITYID;
+        std::vector<SInputPortConfig> ports{};
+        std::vector<TFlowInputData> values{};
+    };
     EFlowGraphType type = eFGT_GlobalAction;
     const char* nodeTypeName = "ArkPlayer:AlienScanEvent";
-    std::vector<SInputPortConfig> inputPorts;
-    std::vector<SOutputPortConfig> outputPorts;
-    std::vector<TFlowInputData> inputValues;
+    std::vector<SInputPortConfig> inputPorts{};
+    std::vector<SOutputPortConfig> outputPorts{};
+    std::vector<TFlowInputData> inputValues{};
     int nativeOutputs = 0;
-    std::vector<TFlowNodeId> activatedNodes;
+    std::vector<TFlowNodeId> activatedNodes{};
     bool isVoiceUnlockGraph = false;
     bool routeThroughFlowHook = false;
+    bool isCargoDoorGraph = false;
     const SOutputPortConfig* doorOutputs = kDoorOutputs;
-    IFlowEdgeIterator iterator;
-    std::vector<SFlowAddress> activations;
+    mutable IFlowEdgeIterator iterator{};
+    std::vector<SFlowAddress> activations{};
+    std::vector<NodeInfo> nodes{};
+    std::vector<IFlowEdgeIterator::Edge> edges{};
+    int activateCalls = 0;
+    bool sawApplyingRemoteStory = false;
+    bool sawApplyingRemoteArea = false;
+    SFlowAddress lastActivated{};
+
+    const NodeInfo* FindNode(TFlowNodeId id) const
+    {
+        for (const auto& n : nodes)
+            if (n.id == id)
+                return &n;
+        return nullptr;
+    }
     EFlowGraphType GetType() const { return type; }
-    IFlowEdgeIterator* CreateEdgeIterator() { iterator.index = 0; return &iterator; }
-    EntityId GetEntityId(int node) const { return node + 5; }
-    void GetNodeConfiguration(int node, SFlowNodeConfig& config) const
+    IFlowEdgeIterator* CreateEdgeIterator() const
     {
-        config.pInputPorts = inputPorts.empty() ? nullptr : inputPorts.data();
-        config.pOutputPorts = (node == 2) ? doorOutputs : (outputPorts.empty() ? nullptr : outputPorts.data());
+        if (!isCargoDoorGraph && !edges.empty())
+            iterator.edges = edges;
+        iterator.index = 0;
+        return &iterator;
     }
-    const char* GetNodeTypeName(int node) const
+    EntityId GetEntityId(TFlowNodeId node) const
     {
-        if (node == 22)
-            return "Mission:LoadNextLevel";
-        if (node == 21 || node == 23 || node == 24 || node == 25)
-            return "Ark:Objectives:GetTaskState";
-        return nodeTypeName;
+        if (const auto* n = FindNode(node))
+            return n->entityId;
+        return isCargoDoorGraph ? static_cast<EntityId>(node + 5) : INVALID_ENTITYID;
     }
-    const TFlowInputData* GetInputValue(TFlowNodeId, TFlowPortId port) const
+    void GetNodeConfiguration(TFlowNodeId node, SFlowNodeConfig& cfg) const
     {
-        return port < inputValues.size() ? &inputValues[port] : nullptr;
-    }
-    void ActivatePort(SFlowAddress address, SFlowSystemVoid)
-    {
-        activations.push_back(address);
-        if (isVoiceUnlockGraph)
-            ++voiceUnlockActivations;
-        if (routeThroughFlowHook)
+        if (const auto* n = FindNode(node))
         {
-            FlowVoidOutput_Hook(this, address, {});
+            cfg.pInputPorts = n->ports.empty() ? nullptr : n->ports.data();
+            cfg.pOutputPorts = nullptr;
             return;
         }
-        ++nativeOutputs;
-        activatedNodes.push_back(address.node);
+        if (isCargoDoorGraph)
+        {
+            cfg.pInputPorts = nullptr;
+            cfg.pOutputPorts = (node == 2) ? doorOutputs : nullptr;
+            return;
+        }
+        cfg.pInputPorts = inputPorts.empty() ? nullptr : inputPorts.data();
+        cfg.pOutputPorts = outputPorts.empty() ? nullptr : outputPorts.data();
     }
+    const char* GetNodeTypeName(TFlowNodeId node) const
+    {
+        if (const auto* n = FindNode(node))
+            return n->typeName;
+        if (isCargoDoorGraph)
+        {
+            if (node == 22)
+                return "Mission:LoadNextLevel";
+            if (node == 21 || node == 23 || node == 24 || node == 25)
+                return "Ark:Objectives:GetTaskState";
+        }
+        return nodeTypeName;
+    }
+    const TFlowInputData* GetInputValue(TFlowNodeId node, TFlowPortId port) const
+    {
+        if (const auto* n = FindNode(node))
+            return port < n->values.size() ? &n->values[port] : nullptr;
+        return port < inputValues.size() ? &inputValues[port] : nullptr;
+    }
+    void ActivatePort(SFlowAddress address, SFlowSystemVoid);
 };
 IFlowGraph MakeRemoteEventGraph(uint64_t eventId, bool voiceUnlock, bool routeThroughHook)
 {
@@ -393,10 +505,19 @@ IFlowGraph MakeRemoteEventGraph(uint64_t eventId, bool voiceUnlock, bool routeTh
     g.routeThroughFlowHook = routeThroughHook;
     return g;
 }
+IFlowGraph MakeCargoDoorGraph()
+{
+    IFlowGraph g;
+    g.type = IFlowGraph::eFGT_Default;
+    g.nodeTypeName = "Ark:Objectives:GetTaskState";
+    g.isCargoDoorGraph = true;
+    return g;
+}
 IFlowGraph voiceUnlockGraph = MakeRemoteEventGraph(kDeepStorageVoiceUnlockEventId, true, false);
 IFlowGraph cookGraph = MakeRemoteEventGraph(kCookIntroStartEventId, false, true);
 IFlowGraph cookQuestOtherGraph = MakeRemoteEventGraph(kCookIntroStartEventId, false, false);
 IFlowGraph introSeqOtherGraph = MakeRemoteEventGraph(kCookIntroStartEventId, false, false);
+IFlowGraph cargoGraph = MakeCargoDoorGraph();
 struct IFlowSystem
 {
     IFlowGraph* GetGraphById(uint32_t graphId)
@@ -415,30 +536,151 @@ struct FakeSystem
 {
     IFlowSystem* GetIFlowSystem() { return &gFakeFlowSystem; }
 } gFakeSystem;
-bool FlowInputMatches(IFlowGraph&, int node, const char* port, const std::string& value)
+bool FlowInputMatches(IFlowGraph& graph, TFlowNodeId nodeId, const char* portName, const std::string& expected)
 {
-    return node != 23 && std::string(port) == "task_Task" && value == std::to_string(kCargoBayEliminateTyphonTask);
+    if (graph.isCargoDoorGraph)
+        return nodeId != 23 && std::string(portName) == "task_Task" && expected == std::to_string(kCargoBayEliminateTyphonTask);
+    SFlowNodeConfig config{};
+    graph.GetNodeConfiguration(nodeId, config);
+    if (!config.pInputPorts)
+        return false;
+    for (uint16_t port = 0; port < 64 && config.pInputPorts[port].name; ++port)
+    {
+        if (ToLowerAscii(config.pInputPorts[port].name) != ToLowerAscii(portName))
+            continue;
+        const TFlowInputData* input = graph.GetInputValue(nodeId, static_cast<TFlowPortId>(port));
+        string value;
+        return input && input->GetValueWithConversion(value) &&
+            ToLowerAscii(value) == ToLowerAscii(expected);
+    }
+    return false;
 }
+struct ArkLevelTransitionDoor
+{
+    bool m_bInaccessible = true;
+    bool locked = true;
+    int refreshes = 0;
+    void SetInaccessible(bool value)
+    {
+        m_bInaccessible = value;
+        ++refreshes;
+    }
+};
 struct IEntityFlowGraphProxy
 {
     IFlowGraph* graph = nullptr;
+    EntityId id = 0;
+    ArkLevelTransitionDoor* door = nullptr;
+    EntityId GetId() const { return id; }
     IFlowGraph* GetFlowGraph() { return graph; }
     IEntityFlowGraphProxy* GetProxy(int type) { return type == ENTITY_PROXY_FLOWGRAPH ? this : nullptr; }
 };
 using IEntity = IEntityFlowGraphProxy;
-IFlowGraph cargoGraph;
+IEntity stubVaultButton{nullptr, 99, nullptr};
+int stubVaultInteractive = 1;
+void* GetArkInteractiveObjectExtensionFromEntity(IEntity* e) { return e == &stubVaultButton ? &stubVaultInteractive : nullptr; }
 struct EntitySystem
 {
-    IEntityFlowGraphProxy proxy{&cargoGraph};
-    EntityId FindEntityByGuid(uint64_t guid) { return guid == kCargoBayLifeSupportDoor ? 7 : guid == kCargoBayTransitionsGraph ? 8 : 0; }
-    IEntity* GetEntity(EntityId id) { return id == 8 ? &proxy : nullptr; }
+    IEntityFlowGraphProxy proxy{&cargoGraph, 8, nullptr};
+    std::map<uint64_t, EntityId> doorIds;
+    std::map<EntityId, IEntity> doorEntities;
+    EntityId nextDoorId = 100;
+    void ClearDoors()
+    {
+        doorIds.clear();
+        doorEntities.clear();
+        nextDoorId = 100;
+    }
+    void RegisterDoor(uint64_t guid, ArkLevelTransitionDoor* door)
+    {
+        const EntityId id = nextDoorId++;
+        doorIds[guid] = id;
+        doorEntities[id] = IEntity{nullptr, id, door};
+    }
+    EntityId FindEntityByGuid(uint64_t guid)
+    {
+        if (guid == kCargoBayLifeSupportDoor)
+            return 7;
+        if (guid == kCargoBayTransitionsGraph)
+            return 8;
+        if (guid == kDataVaultReleaseButtonGuid)
+            return stubVaultButton.id;
+        const auto it = doorIds.find(guid);
+        return it != doorIds.end() ? it->second : INVALID_ENTITYID;
+    }
+    IEntity* GetEntity(EntityId id)
+    {
+        if (id == 8)
+            return &proxy;
+        if (id == stubVaultButton.id)
+            return &stubVaultButton;
+        const auto it = doorEntities.find(id);
+        return it != doorEntities.end() ? &it->second : nullptr;
+    }
 } entities;
+struct IGameToken
+{
+    std::string value;
+    bool boolValue = false;
+    void SetValueAsString(const char* v) { value = v ? v : ""; }
+};
+struct IGameTokenSystem
+{
+    IGameToken destinationToken;
+    IGameToken lockdownToken;
+    IGameToken* FindToken(int id)
+    {
+        if (id == 101193842) return &destinationToken;
+        if (id == 362247578) return &lockdownToken;
+        return nullptr;
+    }
+};
+bool TryReadStoryGlobalBoolToken(IGameToken* tok, bool& out, const char*, std::string*)
+{
+    if (!tok) return false;
+    out = tok->boolValue;
+    return true;
+}
+struct IGameFramework
+{
+    int scheduledEndLevelCount = 0;
+    std::string lastScheduledLevel;
+    void ScheduleEndLevel(const char* lvl)
+    {
+        ++scheduledEndLevelCount;
+        lastScheduledLevel = lvl ? lvl : "";
+    }
+};
+using CCryAction = IGameFramework;
+struct IGame
+{
+    IGameFramework framework;
+    IGameFramework* GetIGameFramework() { return &framework; }
+};
 struct GameEnvironment
 {
-    EntitySystem* pEntitySystem;
-    FakeSystem* pSystem;
-} environment{&entities, &gFakeSystem};
-GameEnvironment* gEnv = &environment;
+    IGame game;
+    EntitySystem* pEntitySystem = &entities;
+    FakeSystem* pSystem = &gFakeSystem;
+    IGame* pGame = &game;
+} engine{};
+GameEnvironment* gEnv = &engine;
+IFlowGraph* activeLockdownGraph = nullptr;
+IFlowGraph* activeVaultGraph = nullptr;
+IFlowGraph* FindAuthoredEntityGraph(uint64_t guid)
+{
+    if (guid == 0x49202970879F5AB6ULL) return activeLockdownGraph;
+    if (guid == 0x4DFBEBA0148F00F0ULL) return activeVaultGraph;
+    return nullptr;
+}
+struct HookArkInteractiveObjectActivate
+{
+    int invokeCalls = 0;
+    bool sawApplyingRemoteStory = false;
+    bool sawApplyingRemoteArea = false;
+    void InvokeOrig(void*, bool, bool, bool);
+};
+HookArkInteractiveObjectActivate s_hookArkInteractiveObjectActivate;
 void SyncRegisteredRemoteEvents()
 {
     gFakeFlowGraphManager.m_remoteEvents.clear();
@@ -540,6 +782,7 @@ struct ModMain
     bool m_hasRemoteEndpoint = true;
     bool m_hasRemoteSession = true;
     bool m_applyingRemoteStoryEvent = false;
+    bool m_applyingRemoteAreaObjectEvent = false;
     bool m_mirroringCookIntro = false;
     bool m_cookIntroStartedByRemote = false;
     std::unordered_set<uint16_t> m_cookIntroLocalNodesFired;
@@ -548,8 +791,11 @@ struct ModMain
     bool m_pendingPostLoadResync = false;
     bool m_arkLevelTransitionLoadActive = false;
     bool m_loadControlNetworkPumpActive = false;
+    bool m_localPlayerDowned = false;
     bool replayingRemoteDialogue = false;
     bool sameAreaReady = false;
+    uint32_t m_loadGuardBeginCount = 0;
+    bool applySucceeds = true;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
     uint32_t resolvedHostAddress = 99;
@@ -571,11 +817,25 @@ struct ModMain
     uint32_t m_enemyAuthorityCandidateRouteSends = 0;
     uint64_t m_lastStoryEventId = 0;
     std::string m_lastStoryEvent;
+    std::string lastApplyDetail;
     ArkObjectiveComponent objective;
+    std::unordered_map<uint64_t, bool> m_objectiveTimers;
+    IGameTokenSystem tokenSystem;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;
     int m_gatheringEchoesSamples = 0;
+    uint32_t m_deepStorageLockdownEpoch = 0;
+    bool m_pendingDeepStorageLockdown = false;
+    bool m_pendingDeepStorageLockdownBroadcast = false;
+    uint8_t m_deepStorageLockdownRetryCount = 0;
+    float m_deepStorageAlexStartWait = 0.0f;
+    bool m_deepStorageAlexPlaying = false;
+    uint32_t m_dataVaultReleaseEpoch = 0;
+    bool m_pendingDataVaultRelease = false;
+    bool m_dataVaultReleaseActivatedLocally = false;
+    uint8_t m_dataVaultReleaseRetryCount = 0;
+    int nativePartyTravelRequests = 0;
     std::map<uint64_t, uint32_t> m_storyRemoteEventCounts;
     std::set<uint64_t> m_appliedStoryEventIds;
     struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea = false; uint16_t retryCount = 0; };
@@ -597,10 +857,13 @@ struct ModMain
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
     std::vector<uint32_t> queuedAddresses;
     std::vector<uint16_t> queuedPorts;
+    std::map<int, bool> mockBoolTokens;
     ArkObjectiveComponent& objectives = objective;
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
 
     bool IsReplayingRemoteDialogue() const { return replayingRemoteDialogue; }
+    IGameTokenSystem* GetStoryGameTokenSystem() { return &tokenSystem; }
+    void PrepareAuthoredMissionTransition(const char*) { ++nativePartyTravelRequests; m_arkLevelTransitionLoadActive = true; }
     bool IsRemoteDialogueRuntimeId(uint64_t) const { return false; }
     bool ShouldSuppressRemoteDialogueRetrigger(uint64_t) const { return false; }
     void RememberDialogueSpeakerForHook(ArkSpeakerBase*, const char*) {}
@@ -641,10 +904,24 @@ struct ModMain
     void ResetCoralQuestScans(ArkObjectiveComponent*);
     bool RecordCoralQuestScan(uint64_t, bool);
     void ApplyPendingCoralQuestScans();
+    void ResetObjectiveTimers() { m_objectiveTimers.clear(); }
+    bool IsTrackedTimedObjective(const ArkObjectiveComponent&, uint16_t, uint64_t) const;
+    void OnLocalStoryObjectiveStateChanged(ArkObjectiveComponent*, uint64_t, int, bool, bool, const char*);
+    void OnLocalStoryTaskStateChanged(ArkObjectiveComponent*, uint64_t, int, bool, const char*);
+    void OnLocalStoryObjectiveDescriptionChanged(ArkObjectiveComponent*, uint64_t, bool, const char*);
     void SerializeGatheringEchoesSamples(ArkObjectiveComponent*, TSerialize);
     void ResetGatheringEchoesSamples(ArkObjectiveComponent*);
     bool RecordGatheringEchoesSample(uint64_t, bool);
     bool ApplyStoryEventMutation(const StoryEventPacket&, std::string&);
+    bool ApplyAreaObjectEventMutation(const CoopProtocol::AreaObjectEventPacket&, std::string&, uint64_t* = nullptr);
+    bool EnsureDeepStorageForPlot();
+    bool ApplyPendingDeepStorageLockdown();
+    bool IsDataVaultWaitingForAlex(float);
+    bool PlayPendingDataVaultRelease(float);
+    void ResetDeepStoragePlot();
+    void BeginCoopLoadGuard(const char* reason);
+    void SimulateLoadSaveStartedEvent();
+    void OnDeepStorageAlexStarted();
     bool IsClientAreaAuthorityActive() const { return false; }
     EArkConversationStatus GetStoryResponseManager() const { return conversationStatus; }
     bool CanPlayNativeCookIntro(uint16_t nodeId = 0) const;
@@ -660,6 +937,15 @@ struct ModMain
             return false;
         address = resolvedHostAddress;
         port = resolvedHostPort;
+        return true;
+    }
+    ArkLevelTransitionDoor* QueryLevelTransitionDoor(IEntity& entity) const { return entity.door; }
+    bool TryReadLocalBoolGameToken(int tokenId, bool& value) const
+    {
+        const auto it = mockBoolTokens.find(tokenId);
+        if (it == mockBoolTokens.end())
+            return false;
+        value = it->second;
         return true;
     }
     bool BuildStoryEventPacket(StoryEventPacket& p, uint16_t kind, uint64_t id, int32_t count,
@@ -702,6 +988,7 @@ struct ModMain
     {
         RelayTravelSafeStory(p, s);
     }
+    size_t RefreshLockdownTransitionDoorsAfterReboot();
     void FlushPendingStoryEvents();
     void SeedCommittedStoryRosterDeathsFromLocalRoster();
     void OnLocalStoryRosterStatusNotified(uint64_t, const CArkCharacterStatus*);
@@ -733,7 +1020,55 @@ bool ModMain::ApplyRosterDeath(const StoryEventPacket& packet, std::string& deta
 """ + application + r"""
     return false;
 }
-""" + send_story_actual + coral_topic_filter + gathering_echoes_filter + send + coral + gathering_echoes + broadcast + remote_send + flow_hook + activate_remote_event + r"""
+void IFlowGraph::ActivatePort(SFlowAddress addr, SFlowSystemVoid)
+{
+    if (isCargoDoorGraph)
+    {
+        activations.push_back(addr);
+        return;
+    }
+    activations.push_back(addr);
+    if (isVoiceUnlockGraph)
+        ++voiceUnlockActivations;
+    if (routeThroughFlowHook)
+    {
+        FlowVoidOutput_Hook(this, addr, {});
+        return;
+    }
+    ++nativeOutputs;
+    activatedNodes.push_back(addr.node);
+    ++activateCalls;
+    lastActivated = addr;
+    if (activeTestMod)
+    {
+        sawApplyingRemoteStory = activeTestMod->m_applyingRemoteStoryEvent;
+        sawApplyingRemoteArea = activeTestMod->m_applyingRemoteAreaObjectEvent;
+    }
+}
+void HookArkInteractiveObjectActivate::InvokeOrig(void*, bool, bool, bool)
+{
+    ++invokeCalls;
+    if (activeTestMod)
+    {
+        sawApplyingRemoteStory = activeTestMod->m_applyingRemoteStoryEvent;
+        sawApplyingRemoteArea = activeTestMod->m_applyingRemoteAreaObjectEvent;
+    }
+}
+""" + send_story_actual + voice_box_pred + coral_topic_filter + gathering_echoes_filter + journal + send + coral + gathering_echoes + broadcast + remote_send + flow_hook + activate_remote_event + deep_storage_plot + alex_started + r"""
+""" + load_guard_begin + r"""
+    }
+    m_saveLoadGuardActive = true;
+}
+void ModMain::SimulateLoadSaveStartedEvent()
+{
+    const ESystemEvent systemEvent = ESYSTEM_EVENT_LOAD_SAVE_STARTED;
+""" + load_save_started_clear + r"""
+}
+""" + area_vault_guard + r"""
+    (void)doorOpenConfirmationGuid;
+    detail = "allowed_area_object_event";
+    return true;
+}
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wc++20-compat"
@@ -745,6 +1080,11 @@ bool ModMain::ApplyRosterDeath(const StoryEventPacket& packet, std::string& deta
 """ + dialogue_play_hook + conversation_status_cb + coral_receive + r"""
 """ + remote_event_apply + r"""
     assert(m_applyingRemoteStoryEvent);
+    if (!applySucceeds)
+    {
+        detail = "apply_failed";
+        return false;
+    }
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
         nativeTurretsReady = packet.count != 0;
     if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
@@ -753,6 +1093,22 @@ bool ModMain::ApplyRosterDeath(const StoryEventPacket& packet, std::string& deta
         nativeBayCompletionDescriptions.push_back(nativeTurretsReady
             ? kCargoBayShippingFinalTurretsDescription : kCargoBayEarlyExitDescription);
     }
+    if (packet.eventKind == CoopProtocol::kStoryEventObjectiveAssigned)
+        objectives.objectiveStates[packet.targetId] = EArkObjectiveState::ASSIGNED;
+    else if (packet.eventKind == CoopProtocol::kStoryEventObjectiveCompleted)
+        objectives.objectiveStates[packet.targetId] = EArkObjectiveState::COMPLETED;
+    else if (packet.eventKind == CoopProtocol::kStoryEventObjectiveFailed)
+        objectives.objectiveStates[packet.targetId] = EArkObjectiveState::FAILED;
+    else if (packet.eventKind == CoopProtocol::kStoryEventObjectiveUnassigned)
+        objectives.objectiveStates[packet.targetId] = EArkObjectiveState::UNASSIGNED;
+    else if (packet.eventKind == CoopProtocol::kStoryEventTaskActivated)
+        objectives.taskStates[packet.targetId] = EArkObjectiveTaskState::ACTIVE;
+    else if (packet.eventKind == CoopProtocol::kStoryEventTaskDeactivated)
+        objectives.taskStates[packet.targetId] = EArkObjectiveTaskState::INACTIVE;
+    else if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted)
+        objectives.taskStates[packet.targetId] = EArkObjectiveTaskState::COMPLETED;
+    else if (packet.eventKind == CoopProtocol::kStoryEventTaskFailed)
+        objectives.taskStates[packet.targetId] = EArkObjectiveTaskState::FAILED;
     nativeApply.push_back(packet);
     detail = "applied_story";
     return true;
@@ -760,6 +1116,7 @@ bool ModMain::ApplyRosterDeath(const StoryEventPacket& packet, std::string& deta
 """ + receive + r"""
     std::string detail;
 """ + apply + r"""
+    lastApplyDetail = detail;
 """ + handle_retry + r"""
         ++m_droppedStoryEventPackets;
         ++m_storyEventFailures;
@@ -790,6 +1147,7 @@ bool ModMain::RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket& packe
     const bool enemyReplicationReceiveReady = false;
     const bool sharedDropReplayReceiveReady = false;
     const bool m_loadControlNetworkPumpActive = true;
+    const auto reliablePayloadType = static_cast<PacketType>(packet.payloadType);
 """ + envelope + r"""
         return true;
     return false;
@@ -801,8 +1159,9 @@ void ModMain::RelayTravelSafeStory(const CoopProtocol::ReliableEnvelopePacket& p
     const auto fromAddress = sender.address;
     const auto fromPort = sender.port;
     const uint64_t targetAccountToken = 0;
-    const bool areaScoped = false;
     const bool remoteEnemyAuthorityCandidate = false;
+""" + relay_guard + r"""
+    (void)type;
 """ + relay + r"""
 }
 
@@ -830,7 +1189,7 @@ void ModMain::ApplyRemoveRemotePeerEndpointState()
 """ + remove_peer_cook_clear + r"""
 }
 
-""" + flush + coalescing + r"""
+""" + refresh_doors + flush + coalescing + r"""
 int main()
 {
     SyncRegisteredRemoteEvents();
@@ -867,9 +1226,16 @@ int main()
         assert(observer.nativeApply.size() == 1);
 
         const RemotePeerSession sender{11, 1, 6, false, 0, 1, "exterior"};
-        observer.m_remotePeers = {{2, {12, 1, 6, false, 0, 2, "lobby"}}, {3, {34, 1, 5, true, 0, 3, "labs"}}};
+        observer.m_remotePeers = {{2, {12, 1, 6, false, 0, 2, "lobby"}}, {3, {34, 1, 5, true, 0, 3, "labs"}},
+            {4, {56, 1, 0, false, 0, 4, "lobby"}}};
         assert(observer.SendReliablePayloadTo(wireKind, &packet, sizeof(packet), 1, 1, "send"));
         assert(observer.queuedAddresses == std::vector<uint32_t>{12});
+        observer.queuedAddresses.clear();
+        const uint32_t savedEpoch = observer.m_localWorldEpoch;
+        observer.m_localWorldEpoch = 0;
+        assert(!observer.SendReliablePayloadTo(wireKind, &packet, sizeof(packet), 1, 1, "send"));
+        assert(observer.queuedAddresses.empty());
+        observer.m_localWorldEpoch = savedEpoch;
 
         auto later = packet;
         ++later.eventId;
@@ -881,6 +1247,11 @@ int main()
         observer.queuedAddresses.clear();
         observer.m_remotePeers.push_back({1, sender});
         observer.RelayTravelSafeStory(envelope, sender);
+        assert(observer.queuedAddresses == std::vector<uint32_t>{12});
+        // A global shared access grant or roster death must still relay even when the sender's levelName is unknown/empty.
+        observer.queuedAddresses.clear();
+        const RemotePeerSession unknownLevelSender{11, 1, 6, false, 0, 1, "unknown"};
+        observer.RelaySharedAccessGrant(envelope, unknownLevelSender);
         assert(observer.queuedAddresses == std::vector<uint32_t>{12});
 
         // Defer during active native area transition load.
@@ -918,37 +1289,64 @@ int main()
         observer.FlushPendingStoryEvents();
         assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 2);
         observer.m_pendingPostLoadResync = false;
+        observer.FlushPendingStoryEvents();
+        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 3);
+
         gameReady = false;
         auto notReadyYet = postTransition;
         ++notReadyYet.eventId;
         observer.HandleStoryEvent(notReadyYet);
-        assert(observer.m_pendingStoryEvents.size() == 2 && observer.nativeApply.size() == 2);
+        assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 3);
         assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
             ? "deferred_roster_death_during_area_load" : "deferred_access_grant_during_area_load"));
         observer.FlushPendingStoryEvents();
-        assert(observer.m_pendingStoryEvents.size() == 2 && observer.nativeApply.size() == 2);
+        assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 3);
         gameReady = true;
         observer.FlushPendingStoryEvents();
         assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 4);
+
+        size_t expectedApplied = 4;
+        if (kind == kStoryEventRosterKilled)
+        {
+            // Simultaneous batch deaths of distinct crew members (e.g. Dahl Cargo Bay timeout) must all stay queued.
+            gameReady = false;
+            for (uint64_t crewOffset = 100; crewOffset < 107; ++crewOffset)
+            {
+                auto batchDeath = notReadyYet;
+                batchDeath.eventId = ++notReadyYet.eventId;
+                batchDeath.targetId = crewOffset;
+                observer.HandleStoryEvent(batchDeath);
+            }
+            assert(observer.m_pendingStoryEvents.size() == 7 && observer.nativeApply.size() == 4);
+            gameReady = true;
+            observer.FlushPendingStoryEvents();
+            assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 11);
+            expectedApplied = 11;
+        }
 
         // Drop during genuine save load (m_saveLoadGuardActive && !m_arkLevelTransitionLoadActive) and on rewind.
         later = notReadyYet;
         ++later.eventId;
         observer.m_saveLoadGuardActive = true;
         observer.HandleStoryEvent(later);
-        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 4);
+        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == expectedApplied);
         assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
             ? "drop_roster_death_during_save_load" : "drop_access_grant_during_save_load"));
         observer.m_saveLoadGuardActive = false;
         ++observer.m_localWorldEpoch;
         observer.HandleStoryEvent(later); // Event from an old world after rewind.
-        assert(observer.nativeApply.size() == 4);
+        assert(observer.nativeApply.size() == expectedApplied);
 
         source.m_saveLoadGuardActive = true;
         assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "save restore"));
+        source.m_arkLevelTransitionLoadActive = true;
+        assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "transition deserialize save guard"));
         source.m_saveLoadGuardActive = false;
         source.m_pendingPostLoadResync = true;
+        assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "transition deserialize post-load resync"));
+        source.m_arkLevelTransitionLoadActive = false;
         assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "save restore"));
+        source.m_pendingPostLoadResync = false;
         source.m_arkLevelTransitionLoadActive = true;
         assert(source.QueueLocalStoryEventForHook(kind, id, 1, 0, "native area travel"));
         source.m_applyingRemoteStoryEvent = true;
@@ -1003,6 +1401,8 @@ int main()
     invalidCoral.targetId = a;
     invalidCoral.count = 2;
     assert(!IsTravelSafeStoryPayload(wireKind, &invalidCoral, sizeof(invalidCoral)));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, 123, 1, 0));
+    assert(!IsCrossAreaStoryEvent(kStoryEventCoralQuestScan, a, 2, 0));
     observer.m_localLevelName = "campaign/station/lobby";
     observer.m_saveLoadGuardActive = true;
     observer.HandleStoryEvent(scanner.sent.back());
@@ -1703,7 +2103,10 @@ int main()
         auto unrelatedFact = turretFact;
         unrelatedFact.levelId = labs;
         assert(!IsTravelSafeStoryPayload(wireKind, &unrelatedFact, sizeof(unrelatedFact)));
-        assert(IsSupersedableStoryPacket(unrelatedFact));
+        assert(!IsSupersedableStoryPacket(unrelatedFact));
+        auto globalInt = unrelatedFact;
+        globalInt.eventKind = kStoryEventGlobalInt;
+        assert(IsSupersedableStoryPacket(globalInt));
 
         ModMain rolledBackReceiver = advancedReceiver;
         ++rolledBackReceiver.m_localWorldEpoch;
@@ -1723,15 +2126,31 @@ int main()
         assert(advancedReceiver.nativeBayCompletionDescriptions == std::vector<uint64_t>{kCargoBayShippingFinalTurretsDescription});
 
         ModMain unpreparedReceiver = receiver;
-        unpreparedReceiver.HandleStoryEvent(turretFact);
+        for (int toggle = 0; toggle < 8; ++toggle)
+        {
+            assert(actor.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kCargoBayTurretsReadyToken, toggle & 1, 0, "native turret toggle"));
+            unpreparedReceiver.HandleStoryEvent(actor.sent.back());
+        }
+        // Repeated toggles must deduplicate to a single entry keeping the latest value.
+        assert(unpreparedReceiver.m_pendingStoryEvents.size() == 4);
         assert(actor.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kCargoBayTurretsReadyToken, 0, 0, "native turret reset"));
         unpreparedReceiver.HandleStoryEvent(actor.sent.back());
+        assert(unpreparedReceiver.m_pendingStoryEvents.size() == 4);
         assert(actor.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kCargoBayOpenBayBTask, 2, 0, "native unprepared opening"));
         unpreparedReceiver.HandleStoryEvent(actor.sent.back());
         unpreparedReceiver.m_localLevelId = cargo;
         unpreparedReceiver.FlushPendingStoryEvents();
         assert(unpreparedReceiver.m_pendingStoryEvents.empty() && !unpreparedReceiver.nativeTurretsReady);
         assert(unpreparedReceiver.nativeBayCompletionDescriptions == std::vector<uint64_t>{kCargoBayEarlyExitDescription});
+
+        // Distinct pending story events must remain bounded rather than growing without limit.
+        ModMain boundedReceiver = receiver;
+        for (uint64_t i = 0; i < 300; ++i)
+        {
+            assert(actor.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, 900000 + i, 2, 0, "many distinct tasks"));
+            boundedReceiver.HandleStoryEvent(actor.sent.back());
+        }
+        assert(boundedReceiver.m_pendingStoryEvents.size() <= 256);
 
         receiver.m_arkLevelTransitionLoadActive = receiver.m_saveLoadGuardActive = true;
         actor.m_localLevelId = labs;
@@ -1764,7 +2183,7 @@ int main()
         assert(receiver.m_pendingStoryEvents.empty() && receiver.nativeApply.size() == 3);
         assert(receiver.nativeApply[0].eventId == sarah.eventId);
         assert(receiver.nativeApply[1].eventId == bayDoor.eventId);
-        assert(receiver.nativeApply[2].eventId == doorOpen.eventId);
+        assert(receiver.nativeApply[2].eventId == repeatedDoorOpen.eventId);
         receiver.HandleStoryEvent(sarah);
         assert(receiver.nativeApply.size() == 3);
 
@@ -2200,6 +2619,1131 @@ int main()
     assert(rosterObserver.sent.size() == 2 && rosterObserver.sent.back().targetId == 3);
     rosterObserver.OnLocalStoryRosterStatusNotified(3, &roster.m_characterStatus[2]);
     assert(rosterObserver.sent.size() == 2);
+
+    ModMain timerOwner;
+    ModMain timerObserver;
+    timerOwner.m_localLevelId = exterior;
+    timerObserver.m_localLevelId = labs;
+    timerOwner.m_arkLevelTransitionLoadActive = true;
+    assert(timerOwner.QueueLocalStoryEventForHook(kStoryEventTaskFailed, 17, 0,
+        kStoryEventFlagSharedTimerJournal, "authored timeout outcome"));
+    const auto timedTask = timerOwner.sent.back();
+    assert(IsTravelSafeStoryPayload(wireKind, &timedTask, sizeof(timedTask)));
+    auto areaOnly = timedTask;
+    areaOnly.flags = 0;
+    timerObserver.HandleStoryEvent(areaOnly);
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.empty());
+    ReliableEnvelopePacket timerEnvelope;
+    timerEnvelope.payloadType = static_cast<uint16_t>(PacketType::ObjectiveTimer);
+    timerEnvelope.payloadSize = sizeof(ObjectiveTimerPacket);
+    assert(!timerObserver.RetireDuringLoad(timerEnvelope));
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.m_arkLevelTransitionLoadActive = true;
+    timerObserver.HandleStoryEvent(timedTask);
+    assert(timerObserver.m_pendingStoryEvents.size() == 1 && timerObserver.nativeApply.empty());
+    assert(!timerObserver.m_pendingStoryEvents.front().keepUntilArea);
+    assert(timerObserver.m_lastStoryEvent == "deferred_timed_journal_during_area_load");
+    timerObserver.m_saveLoadGuardActive = false;
+    timerObserver.m_arkLevelTransitionLoadActive = false;
+    ++timerObserver.save;
+    timerObserver.FlushPendingStoryEvents();
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    assert(timerObserver.nativeApply.front().eventId == timedTask.eventId);
+    auto later = timedTask;
+    ++later.eventId;
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.HandleStoryEvent(later);
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    assert(timerObserver.m_lastStoryEvent == "drop_timed_journal_during_save_load");
+
+    const ArkObjectiveUtils::CArkObjectiveData timedObjective{51, {{52}}, {{53}, {54}}};
+    const ArkObjectiveUtils::CArkObjectiveData unrelatedObjective{61, {{62}}, {{63}}};
+    for (bool repaired : {true, false})
+    {
+        ModMain author;
+        ModMain observer;
+        author.m_localLevelId = exterior;
+        observer.m_localLevelId = labs;
+        author.objective.objectives = {{&unrelatedObjective}, {&timedObjective}};
+        author.m_objectiveTimers.emplace(52, true);
+        const auto descriptionId = repaired ? 53u : 54u;
+        const auto description = [&] {
+            author.OnLocalStoryObjectiveDescriptionChanged(&author.objective, descriptionId, true, "native description");
+        };
+
+        // The native repair sets the description before completing the task.
+        if (repaired)
+            description();
+        author.OnLocalStoryTaskStateChanged(&author.objective, 52, static_cast<int>(repaired ?
+            EArkObjectiveTaskState::COMPLETED : EArkObjectiveTaskState::FAILED), true, "native task");
+        author.OnLocalStoryObjectiveStateChanged(&author.objective, 51, static_cast<int>(repaired ?
+            EArkObjectiveState::COMPLETED : EArkObjectiveState::FAILED), true, true, "native objective");
+        if (!repaired)
+            description();
+        author.OnLocalStoryObjectiveDescriptionChanged(&author.objective, 63, true, "unrelated description");
+        author.OnLocalStoryObjectiveStateChanged(&author.objective, 61,
+            static_cast<int>(EArkObjectiveState::COMPLETED), true, true, "unrelated objective");
+        assert(author.sent.size() == 5);
+        assert(author.sent[repaired ? 2 : 1].flags & kStoryEventFlagShowHud);
+
+        for (const auto& packet : author.sent)
+            observer.HandleStoryEvent(packet);
+        assert(observer.nativeApply.size() == 3 && "timed objective and its description must cross areas");
+        assert(observer.nativeApply[0].targetId == (repaired ? descriptionId : 52u));
+        assert(observer.nativeApply[1].targetId == (repaired ? 52u : 51u));
+        assert(observer.nativeApply[2].targetId == (repaired ? 51u : descriptionId));
+
+        ModMain loading;
+        loading.m_localLevelId = labs;
+        loading.m_arkLevelTransitionLoadActive = loading.m_saveLoadGuardActive = true;
+        for (size_t i = 0; i < 3; ++i)
+            loading.HandleStoryEvent(author.sent[i]);
+        assert(loading.m_pendingStoryEvents.size() == 3 && loading.nativeApply.empty());
+        loading.m_arkLevelTransitionLoadActive = loading.m_saveLoadGuardActive = false;
+        loading.FlushPendingStoryEvents();
+        assert(loading.m_pendingStoryEvents.empty() && loading.nativeApply.size() == 3);
+        for (size_t i = 0; i < loading.nativeApply.size(); ++i)
+            assert(loading.nativeApply[i].eventId == observer.nativeApply[i].eventId);
+
+        ModMain restoring;
+        restoring.m_localLevelId = labs;
+        restoring.m_saveLoadGuardActive = true;
+        for (size_t i = 0; i < 3; ++i)
+            restoring.HandleStoryEvent(author.sent[i]);
+        assert(restoring.m_pendingStoryEvents.empty() && restoring.nativeApply.empty());
+        assert(restoring.m_droppedStoryEventPackets == 3);
+    }
+
+    // Initial ObjectiveAssigned + ObjectiveDescription while a provisional timer entry is tracked.
+    {
+        ModMain starter;
+        ModMain observer;
+        starter.m_localLevelId = exterior;
+        observer.m_localLevelId = labs;
+        starter.objective.objectives = {{&unrelatedObjective}, {&timedObjective}};
+        starter.m_objectiveTimers.emplace(52, true);
+        starter.OnLocalStoryObjectiveStateChanged(&starter.objective, 51,
+            static_cast<int>(EArkObjectiveState::ASSIGNED), true, true, "native assign");
+        starter.OnLocalStoryObjectiveDescriptionChanged(&starter.objective, 53, true, "native initial description");
+        assert(starter.sent.size() == 2);
+        assert((starter.sent[0].flags & kStoryEventFlagSharedTimerJournal) != 0);
+        assert((starter.sent[1].flags & kStoryEventFlagSharedTimerJournal) != 0);
+        for (const auto& packet : starter.sent)
+            observer.HandleStoryEvent(packet);
+        assert(observer.nativeApply.size() == 2);
+    }
+
+    // Dahl oxygen world-state global int/bool tokens cross areas, defer during area load, and drop on save restore.
+    {
+        ModMain lifeSupportHost;
+        ModMain lobbyClient;
+        lifeSupportHost.m_localLevelId = exterior;
+        lobbyClient.m_localLevelId = labs;
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, 1, 0, "CargoBayOxygenOn restored"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1480792856ULL, 2, 0, "PowerSourceOxygenOn removed"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1052617007ULL, 2, 0, "PsychotronicsOxygenOn removed"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalBool, 672822999ULL, 1, 0, "CargoCrewAllDie timeout"));
+        // Out-of-range oxygen enum or unrelated global int must stay area-gated when session is split.
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, 4));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, -1));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1736200116ULL, 7));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalBool, 672822999ULL, 2));
+
+        assert(lifeSupportHost.sent.size() == 4);
+        for (const auto& pkt : lifeSupportHost.sent)
+        {
+            assert(IsTravelSafeStoryPayload(wireKind, &pkt, sizeof(pkt)));
+            lobbyClient.HandleStoryEvent(pkt);
+        }
+        assert(lobbyClient.nativeApply.size() == 4);
+        assert(lobbyClient.nativeApply[0].targetId == 1096463039ULL && lobbyClient.nativeApply[0].count == 1);
+
+        ModMain loadingClient;
+        loadingClient.m_localLevelId = labs;
+        loadingClient.m_saveLoadGuardActive = true;
+        loadingClient.m_arkLevelTransitionLoadActive = true;
+        loadingClient.HandleStoryEvent(lifeSupportHost.sent[0]);
+        assert(loadingClient.m_pendingStoryEvents.size() == 1 && loadingClient.nativeApply.empty());
+        assert(loadingClient.m_lastStoryEvent == "deferred_oxygen_world_state_during_area_load");
+        loadingClient.m_saveLoadGuardActive = false;
+        loadingClient.m_arkLevelTransitionLoadActive = false;
+        loadingClient.FlushPendingStoryEvents();
+        assert(loadingClient.m_pendingStoryEvents.empty() && loadingClient.nativeApply.size() == 1);
+
+        ModMain restoringClient;
+        restoringClient.m_localLevelId = labs;
+        restoringClient.m_saveLoadGuardActive = true;
+        restoringClient.HandleStoryEvent(lifeSupportHost.sent[0]);
+        assert(restoringClient.m_pendingStoryEvents.empty() && restoringClient.nativeApply.empty());
+        assert(restoringClient.m_lastStoryEvent == "drop_oxygen_world_state_during_save_load");
+    }
+
+    // Deep Storage lockdown, Alex-before-cabin ordering, FlowGraph guards, and save-load isolation.
+    {
+        IFlowGraph lockdownGraph;
+        lockdownGraph.nodes = {
+            {14813, "Logic:Any", INVALID_ENTITYID, {}, {}},
+            {522, "Logic:Gate", INVALID_ENTITYID, {}, {}},
+            {14703, "Mission:GameTokenSet", INVALID_ENTITYID,
+                {{"gametokenid_Token"}, {"Value"}, {nullptr}},
+                {{"362247578", true}, {"True", true}}},
+        };
+        lockdownGraph.edges = {
+            {522, 0, 14703, 0},
+            {14813, 1, 522, 0},
+        };
+        IFlowGraph vaultGraph;
+        vaultGraph.nodes = {
+            {2592, "entity:ArkInteractiveObject", stubVaultButton.id, {}, {}},
+            {2598, "Logic:Gate", INVALID_ENTITYID, {{"In"}, {"Open"}, {nullptr}}, {}},
+        };
+        vaultGraph.edges = {
+            {2592, 0, 2598, 0},
+        };
+        activeLockdownGraph = &lockdownGraph;
+        activeVaultGraph = &vaultGraph;
+
+        ModMain vaultSource;
+        ModMain latePeer;
+        activeTestMod = &latePeer;
+        vaultSource.m_localLevelId = HashNormalizedLevelName(kDeepStorageLevel);
+        assert(!IsCrossAreaStoryEvent(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0,
+            kStoryEventFlagDeepStorageLockdown));
+        assert(!IsCrossAreaStoryEvent(kStoryEventTaskCompleted, kDataVaultEscapeTask, 2, 0));
+        assert(vaultSource.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1,
+            kStoryEventFlagDeepStorageLockdown, "native Alex lockdown"));
+        assert(vaultSource.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kDataVaultEscapeTask, 2,
+            kStoryEventFlagDataVaultRelease, "native vault button"));
+        const auto lockdown = vaultSource.sent.front();
+        auto release = vaultSource.sent.back();
+        assert(!IsSupersedableStoryPacket(lockdown));
+        assert(IsTravelSafeStoryPayload(wireKind, &lockdown, sizeof(lockdown)));
+        assert(IsTravelSafeStoryPayload(wireKind, &release, sizeof(release)));
+
+        // Receive-side AreaObjectEvent guard handles both Data Vault button (#83) and Arboretum voice box (#79).
+        {
+            CoopProtocol::AreaObjectEventPacket btnEvent = {};
+            btnEvent.eventKind = CoopProtocol::kAreaObjectEventInteractiveObjectActive;
+            btnEvent.targetGuid = kDataVaultReleaseButtonGuid;
+            btnEvent.value = 1;
+            std::string areaDetail;
+            assert(!latePeer.ApplyAreaObjectEventMutation(btnEvent, areaDetail));
+            assert(areaDetail == "ignored_data_vault_release_button_area_event");
+            btnEvent.targetGuid = 0x402B53E2A7465E1CULL;
+            assert(latePeer.ApplyAreaObjectEventMutation(btnEvent, areaDetail));
+            assert(areaDetail == "local_only_deep_storage_voice_box");
+            btnEvent.targetGuid = kDataVaultReleaseButtonGuid + 1;
+            assert(latePeer.ApplyAreaObjectEventMutation(btnEvent, areaDetail));
+            assert(areaDetail == "allowed_area_object_event");
+        }
+
+        latePeer.m_saveLoadGuardActive = true;
+        latePeer.m_arkLevelTransitionLoadActive = true;
+        latePeer.m_pendingPostLoadResync = true;
+        latePeer.HandleStoryEvent(lockdown);
+        latePeer.HandleStoryEvent(release);
+        assert(!latePeer.ApplyPendingDeepStorageLockdown());
+        assert(!latePeer.PlayPendingDataVaultRelease(100.0f));
+        assert(latePeer.m_pendingDataVaultRelease && latePeer.m_pendingDeepStorageLockdown &&
+            lockdownGraph.activateCalls == 0 && s_hookArkInteractiveObjectActivate.invokeCalls == 0 &&
+            latePeer.nativePartyTravelRequests == 0);
+
+        // ApplyPendingDeepStorageLockdown must wait while saveLoadGuardActive or arkLevelTransitionLoadActive is set.
+        latePeer.m_localLevelName = kDeepStorageLevel;
+        latePeer.m_pendingPostLoadResync = false;
+        latePeer.m_saveLoadGuardActive = true;
+        latePeer.m_arkLevelTransitionLoadActive = false;
+        assert(!latePeer.ApplyPendingDeepStorageLockdown() && lockdownGraph.activateCalls == 0);
+        latePeer.m_saveLoadGuardActive = false;
+        latePeer.m_arkLevelTransitionLoadActive = true;
+        assert(!latePeer.ApplyPendingDeepStorageLockdown() && lockdownGraph.activateCalls == 0);
+
+        // Once ready, ApplyPendingDeepStorageLockdown wraps ActivatePort with m_applyingRemoteStoryEvent = true.
+        latePeer.m_arkLevelTransitionLoadActive = false;
+        failNextGuardedVoidCall = true;
+        assert(!latePeer.ApplyPendingDeepStorageLockdown());
+        assert(latePeer.m_pendingDeepStorageLockdown && lockdownGraph.activateCalls == 0);
+        assert(latePeer.m_deepStorageAlexStartWait == 0.0f);
+        assert(latePeer.ApplyPendingDeepStorageLockdown());
+        assert(!latePeer.m_pendingDeepStorageLockdown && lockdownGraph.activateCalls == 1);
+        assert(lockdownGraph.sawApplyingRemoteStory && lockdownGraph.sawApplyingRemoteArea);
+        assert(!latePeer.m_applyingRemoteStoryEvent && !latePeer.m_applyingRemoteAreaObjectEvent);
+        assert(latePeer.m_deepStorageAlexStartWait == kDeepStorageAlexStartTimeout);
+
+        // PlayPendingDataVaultRelease waits for Alex and retains m_pendingDataVaultRelease when TryGuardedVoidCall fails.
+        latePeer.PlayPendingDataVaultRelease(1.0f);
+        assert(s_hookArkInteractiveObjectActivate.invokeCalls == 0);
+        latePeer.OnDeepStorageAlexStarted();
+        latePeer.PlayPendingDataVaultRelease(100.0f);
+        assert(s_hookArkInteractiveObjectActivate.invokeCalls == 0); // Active dialogue has no timeout.
+        latePeer.OnLocalStoryConversationStatusChanged(g_pGame->m_pArkResponseManager.get(), kDeepStorageLockdownAlex,
+            static_cast<int>(EArkConversationStatus::completed), true, "native dialogue");
+
+        failNextGuardedVoidCall = true;
+        latePeer.PlayPendingDataVaultRelease(1.0f);
+        assert(s_hookArkInteractiveObjectActivate.invokeCalls == 0);
+        assert(latePeer.m_pendingDataVaultRelease && !latePeer.m_dataVaultReleaseActivatedLocally);
+        assert(!latePeer.m_applyingRemoteStoryEvent && !latePeer.m_applyingRemoteAreaObjectEvent);
+
+        // Next attempt succeeds, clears pending flag, sets local activation flag, and wrapped InvokeOrig with remote guards.
+        latePeer.PlayPendingDataVaultRelease(1.0f);
+        assert(s_hookArkInteractiveObjectActivate.invokeCalls == 1 && !latePeer.m_pendingDataVaultRelease);
+        assert(latePeer.m_dataVaultReleaseActivatedLocally);
+        assert(s_hookArkInteractiveObjectActivate.sawApplyingRemoteStory &&
+            s_hookArkInteractiveObjectActivate.sawApplyingRemoteArea);
+        assert(!latePeer.m_applyingRemoteStoryEvent && !latePeer.m_applyingRemoteAreaObjectEvent);
+        ++release.eventId;
+        latePeer.HandleStoryEvent(release);
+        latePeer.PlayPendingDataVaultRelease(1.0f);
+        assert(s_hookArkInteractiveObjectActivate.invokeCalls == 1);
+
+        // Retry cap aborts persistently failing Data Vault release without arming cabin transition.
+        {
+            ModMain brokenPeer;
+            activeTestMod = &brokenPeer;
+            brokenPeer.m_localLevelName = kDeepStorageLevel;
+            auto retryRelease = release;
+            retryRelease.eventId = 999;
+            brokenPeer.HandleStoryEvent(retryRelease);
+            assert(brokenPeer.m_pendingDataVaultRelease);
+            guardedVoidCallFailuresRemaining = kMaxDeepStorageReplayRetries;
+            for (uint8_t i = 0; i < kMaxDeepStorageReplayRetries - 1; ++i)
+            {
+                brokenPeer.PlayPendingDataVaultRelease(1.0f);
+                assert(brokenPeer.m_pendingDataVaultRelease && !brokenPeer.m_dataVaultReleaseActivatedLocally);
+            }
+            brokenPeer.PlayPendingDataVaultRelease(1.0f);
+            assert(!brokenPeer.m_pendingDataVaultRelease && !brokenPeer.m_dataVaultReleaseActivatedLocally);
+            activeTestMod = &latePeer;
+        }
+
+        // BeginCoopLoadGuard distinguishes genuine Data Vault cabin exit from manual save loads / quickloads.
+        {
+            // Genuine cabin exit after local activation sets m_arkLevelTransitionLoadActive = true once.
+            ModMain cabinPeer;
+            cabinPeer.m_localLevelName = kDeepStorageLevel;
+            cabinPeer.m_dataVaultReleaseEpoch = cabinPeer.m_localWorldEpoch;
+            cabinPeer.m_dataVaultReleaseActivatedLocally = true;
+            cabinPeer.BeginCoopLoadGuard("LEVEL_UNLOAD");
+            assert(cabinPeer.m_arkLevelTransitionLoadActive && !cabinPeer.m_dataVaultReleaseActivatedLocally);
+            // A subsequent visit to Deep Storage in the same world epoch does not reuse the consumed flag.
+            cabinPeer.m_saveLoadGuardActive = false;
+            cabinPeer.m_arkLevelTransitionLoadActive = false;
+            cabinPeer.BeginCoopLoadGuard("LEVEL_UNLOAD");
+            assert(!cabinPeer.m_arkLevelTransitionLoadActive &&
+                cabinPeer.m_dataVaultReleaseEpoch == cabinPeer.m_localWorldEpoch);
+
+            // Unactivated remote release must NOT misclassify LEVEL_UNLOAD as cabin exit.
+            ModMain unactivatedPeer;
+            unactivatedPeer.m_localLevelName = kDeepStorageLevel;
+            unactivatedPeer.m_dataVaultReleaseEpoch = unactivatedPeer.m_localWorldEpoch;
+            unactivatedPeer.m_dataVaultReleaseActivatedLocally = false;
+            unactivatedPeer.BeginCoopLoadGuard("LEVEL_UNLOAD");
+            assert(!unactivatedPeer.m_arkLevelTransitionLoadActive);
+
+            // Manual save load via CCryAction::LoadGame clears release epoch and is NOT misclassified.
+            ModMain loadGamePeer;
+            loadGamePeer.m_localLevelName = kDeepStorageLevel;
+            loadGamePeer.m_dataVaultReleaseEpoch = loadGamePeer.m_localWorldEpoch;
+            loadGamePeer.m_dataVaultReleaseActivatedLocally = true;
+            loadGamePeer.BeginCoopLoadGuard("CCryAction::LoadGame");
+            assert(!loadGamePeer.m_arkLevelTransitionLoadActive && loadGamePeer.m_dataVaultReleaseEpoch == 0 &&
+                !loadGamePeer.m_dataVaultReleaseActivatedLocally);
+            loadGamePeer.m_saveLoadGuardActive = false;
+            loadGamePeer.BeginCoopLoadGuard("LEVEL_LOAD_PREPARE");
+            assert(!loadGamePeer.m_arkLevelTransitionLoadActive);
+
+            // ESYSTEM_EVENT_LOAD_SAVE_STARTED clears release epoch before LEVEL_LOAD_PREPARE / LEVEL_UNLOAD.
+            ModMain quickloadPeer;
+            quickloadPeer.m_localLevelName = kDeepStorageLevel;
+            quickloadPeer.m_dataVaultReleaseEpoch = quickloadPeer.m_localWorldEpoch;
+            quickloadPeer.m_dataVaultReleaseActivatedLocally = true;
+            quickloadPeer.SimulateLoadSaveStartedEvent();
+            assert(quickloadPeer.m_dataVaultReleaseEpoch == 0 && !quickloadPeer.m_dataVaultReleaseActivatedLocally);
+            quickloadPeer.BeginCoopLoadGuard("LEVEL_LOAD_PREPARE");
+            assert(!quickloadPeer.m_arkLevelTransitionLoadActive);
+
+            // EndCoopLoadGuardStoryCleanup resets Deep Storage plot state on real save load.
+            ModMain saveRewindPeer;
+            saveRewindPeer.m_deepStorageLockdownEpoch = saveRewindPeer.m_localWorldEpoch;
+            saveRewindPeer.m_pendingDeepStorageLockdown = true;
+            saveRewindPeer.m_dataVaultReleaseEpoch = saveRewindPeer.m_localWorldEpoch;
+            saveRewindPeer.m_pendingDataVaultRelease = true;
+            saveRewindPeer.EndCoopLoadGuardStoryCleanup(false);
+            assert(saveRewindPeer.m_deepStorageLockdownEpoch == 0 && !saveRewindPeer.m_pendingDeepStorageLockdown &&
+                saveRewindPeer.m_dataVaultReleaseEpoch == 0 && !saveRewindPeer.m_pendingDataVaultRelease);
+        }
+
+        latePeer.ResetDeepStoragePlot();
+        latePeer.m_saveLoadGuardActive = true; // Real save rewind, not travel.
+        latePeer.m_appliedStoryEventIds.clear();
+        latePeer.HandleStoryEvent(lockdown);
+        latePeer.HandleStoryEvent(release);
+        assert(!latePeer.m_pendingDataVaultRelease && !latePeer.m_pendingDeepStorageLockdown);
+        assert(latePeer.m_lastStoryEvent == "drop_cross_area_story_during_save_load");
+        latePeer.m_saveLoadGuardActive = false;
+        ++latePeer.m_localWorldEpoch;
+        latePeer.HandleStoryEvent(release);
+        assert(!latePeer.m_pendingDataVaultRelease);
+
+        // Offsite EnsureDeepStorageForPlot waits while downed or loading, then travels when interactive.
+        ModMain offsite;
+        activeTestMod = &offsite;
+        offsite.m_localLevelName = "campaign/executive/arboretum";
+        auto wrongLevel = release;
+        wrongLevel.levelId = 12;
+        offsite.HandleStoryEvent(wrongLevel);
+        assert(!offsite.m_pendingDataVaultRelease && !offsite.PlayPendingDataVaultRelease(1.0f));
+        offsite.HandleStoryEvent(release);
+        assert(offsite.m_pendingDataVaultRelease);
+        const int scheduledBefore = engine.game.framework.scheduledEndLevelCount;
+        offsite.m_localPlayerDowned = true;
+        assert(!offsite.PlayPendingDataVaultRelease(1.0f));
+        assert(offsite.nativePartyTravelRequests == 0 &&
+            engine.game.framework.scheduledEndLevelCount == scheduledBefore);
+        offsite.m_localPlayerDowned = false;
+        offsite.m_saveLoadGuardActive = true;
+        assert(!offsite.EnsureDeepStorageForPlot());
+        offsite.m_saveLoadGuardActive = false;
+        gameReady = false;
+        assert(!offsite.EnsureDeepStorageForPlot());
+        gameReady = true;
+        assert(offsite.PlayPendingDataVaultRelease(1.0f));
+        assert(offsite.nativePartyTravelRequests == 1 &&
+            engine.game.framework.scheduledEndLevelCount == scheduledBefore + 1 &&
+            engine.game.framework.lastScheduledLevel == "CorporateIT" &&
+            offsite.tokenSystem.destinationToken.value == "From_Arboretum");
+        assert(s_hookArkInteractiveObjectActivate.invokeCalls == 1);
+        activeTestMod = nullptr;
+    }
+
+    // Reactor reboot completion crosses areas, survives native travel / !IsGameReady(),
+    // validates counts strictly, blocks outbound emits during any load, and refreshes
+    // every lockdown-gated transition door in the current level whose other native gates are clear.
+    constexpr uint64_t powerPlantLevelId = HashNormalizedLevelName(kPowerPlantLevel);
+    constexpr uint64_t lifeSupportLevelId = HashNormalizedLevelName(kLifeSupportLevel);
+    constexpr auto taskCompleted = static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED);
+    constexpr auto objectiveCompleted = static_cast<int32_t>(EArkObjectiveState::COMPLETED);
+    const std::tuple<uint16_t, uint64_t, int32_t> completion[] = {
+        {kStoryEventGlobalBool, kDeepStorageLockdownToken, 0},
+        {kStoryEventGlobalBool, kReactorRebootedToken, 1},
+        {kStoryEventGlobalBool, kPowerPlantRebootedToken, 1},
+        {kStoryEventObjectiveCompleted, kRebootObjective, objectiveCompleted},
+        {kStoryEventObjectiveDescription, kRebootCompletionDescription, 1},
+        {kStoryEventTaskCompleted, kRebootPlantTask, taskCompleted},
+        {kStoryEventTaskCompleted, kCompleteReactorSequenceTask, taskCompleted},
+    };
+
+    // Strict count and source-level validation in IsReactorCompletionStoryEvent.
+    for (const auto& [kind, id, value] : completion)
+    {
+        assert(IsReactorCompletionStoryEvent(kind, id, value, powerPlantLevelId));
+        assert(!IsReactorCompletionStoryEvent(kind, id, value, lifeSupportLevelId));
+        assert(!IsReactorCompletionStoryEvent(kind, id, value + 1, powerPlantLevelId));
+        assert(!IsReactorCompletionStoryEvent(kind, id, value - 1, powerPlantLevelId));
+    }
+    assert(!IsReactorCompletionStoryEvent(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventGlobalBool, kReactorRebootedToken, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventGlobalBool, kPowerPlantRebootedToken, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventObjectiveCompleted, kRebootObjective, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventObjectiveDescription, kRebootCompletionDescription, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventTaskCompleted, kRebootPlantTask, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventTaskCompleted, kCompleteReactorSequenceTask, 3, powerPlantLevelId));
+
+    for (const bool hostReboots : {true, false})
+    {
+        ModMain powerPlant;
+        powerPlant.m_networkMode = hostReboots ? CoopNetworkMode::Host : CoopNetworkMode::Client;
+        powerPlant.m_localLevelName = kPowerPlantLevel;
+        powerPlant.m_localLevelId = powerPlantLevelId;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1, 0, "lockdown starts"));
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, 123, 1, 0, "unrelated breaker"));
+        for (const auto& [kind, id, value] : completion)
+            assert(powerPlant.QueueLocalStoryEventForHook(kind, id, value, 0, "native reboot completion"));
+        assert(powerPlant.sent.size() == 7);
+
+        // Verify host broadcast and relay reach off-area / loading peers in the same world epoch.
+        {
+            ModMain hostRouter;
+            hostRouter.m_networkMode = CoopNetworkMode::Host;
+            const RemotePeerSession rebootSender{11, 1, 6, false, 0, 1, kPowerPlantLevel};
+            hostRouter.m_remotePeers = {
+                {2, {12, 1, 6, false, 0, 2, kArboretumLevel}},
+                {3, {34, 1, 5, true, 0, 3, kLifeSupportLevel}},
+            };
+            const auto& lockdownClear = powerPlant.sent.front();
+            assert(IsTravelSafeStoryPayload(wireKind, &lockdownClear, sizeof(lockdownClear)));
+            assert(hostRouter.SendReliablePayloadTo(wireKind, &lockdownClear, sizeof(lockdownClear), 1, 1, "reboot"));
+            assert(hostRouter.queuedAddresses == std::vector<uint32_t>{12});
+            hostRouter.queuedAddresses.clear();
+            ReliableEnvelopePacket relayEnv;
+            relayEnv.payloadType = wireKind;
+            relayEnv.payloadSize = sizeof(lockdownClear);
+            std::memcpy(relayEnv.payload, &lockdownClear, sizeof(lockdownClear));
+            hostRouter.m_remotePeers.push_back({1, rebootSender});
+            hostRouter.RelaySharedAccessGrant(relayEnv, rebootSender);
+            assert(hostRouter.queuedAddresses == std::vector<uint32_t>{12});
+        }
+
+        // 1. Life Support: deferred during area transition load AND !IsGameReady(), then flushed & refreshed.
+        ArkLevelTransitionDoor lifeSupportDoor;
+        ArkLevelTransitionDoor unrelatedQuestDoor;
+        entities.ClearDoors();
+        entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &lifeSupportDoor);
+        entities.RegisterDoor(0x1111222233334444ULL, &unrelatedQuestDoor);
+
+        ModMain lifeSupport;
+        lifeSupport.m_networkMode = hostReboots ? CoopNetworkMode::Client : CoopNetworkMode::Host;
+        lifeSupport.m_localLevelName = kLifeSupportLevel;
+        lifeSupport.m_localLevelId = lifeSupportLevelId;
+        lifeSupport.m_arkLevelTransitionLoadActive = true;
+        lifeSupport.m_saveLoadGuardActive = true;
+        lifeSupport.m_pendingPostLoadResync = true;
+        lifeSupport.save += 1;
+        for (const auto& event : powerPlant.sent)
+        {
+            ReliableEnvelopePacket env;
+            env.payloadType = wireKind;
+            env.payloadSize = sizeof(event);
+            std::memcpy(env.payload, &event, sizeof(event));
+            assert(!lifeSupport.RetireDuringLoad(env));
+            lifeSupport.DispatchStoryEvent(PacketType::StoryEvent, env.payload, env.payloadSize);
+            assert(lifeSupport.m_lastStoryEvent == "deferred_reactor_completion_during_area_load");
+        }
+        assert(lifeSupport.m_pendingStoryEvents.size() == 7);
+        assert(lifeSupport.nativeApply.empty() && lifeSupportDoor.m_bInaccessible && lifeSupportDoor.refreshes == 0);
+
+        lifeSupport.m_arkLevelTransitionLoadActive = false;
+        lifeSupport.m_saveLoadGuardActive = false;
+        lifeSupport.FlushPendingStoryEvents();
+        assert(lifeSupport.nativeApply.empty() && lifeSupportDoor.m_bInaccessible);
+        lifeSupport.m_pendingPostLoadResync = false;
+        gameReady = false;
+        lifeSupport.FlushPendingStoryEvents();
+        assert(lifeSupport.nativeApply.empty() && lifeSupport.m_pendingStoryEvents.size() == 7 && lifeSupportDoor.m_bInaccessible);
+        gameReady = true;
+        lifeSupport.FlushPendingStoryEvents();
+        assert(lifeSupport.m_pendingStoryEvents.empty() && lifeSupport.nativeApply.size() == 7);
+        assert(!lifeSupportDoor.m_bInaccessible && lifeSupportDoor.locked && lifeSupportDoor.refreshes == 1);
+        assert(unrelatedQuestDoor.m_bInaccessible && unrelatedQuestDoor.refreshes == 0);
+        for (size_t i = 0; i < powerPlant.sent.size(); ++i)
+        {
+            assert(lifeSupport.nativeApply[i].eventId == powerPlant.sent[i].eventId);
+            lifeSupport.HandleStoryEvent(powerPlant.sent[i]);
+        }
+        assert(lifeSupport.nativeApply.size() == 7 && lifeSupportDoor.refreshes == 1);
+
+        // Direct arrival while !IsGameReady() (not loading) must defer, not drop the door refresh.
+        {
+            ArkLevelTransitionDoor deferredReadyDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &deferredReadyDoor);
+            ModMain notReadyYet;
+            notReadyYet.m_localLevelName = kLifeSupportLevel;
+            notReadyYet.m_localLevelId = lifeSupportLevelId;
+            gameReady = false;
+            notReadyYet.HandleStoryEvent(powerPlant.sent.front());
+            assert(notReadyYet.m_lastStoryEvent == "deferred_reactor_completion_during_area_load");
+            assert(notReadyYet.m_pendingStoryEvents.size() == 1 && notReadyYet.nativeApply.empty());
+            assert(deferredReadyDoor.m_bInaccessible && deferredReadyDoor.refreshes == 0);
+            gameReady = true;
+            notReadyYet.FlushPendingStoryEvents();
+            assert(notReadyYet.m_pendingStoryEvents.empty() && notReadyYet.nativeApply.size() == 1);
+            assert(!deferredReadyDoor.m_bInaccessible && deferredReadyDoor.locked && deferredReadyDoor.refreshes == 1);
+        }
+
+        // 2. Arboretum: refreshes Main Lift unconditionally; respects Apex/InternalLock/fail-closed on Airlock.
+        {
+            ArkLevelTransitionDoor arboretumLift;
+            ArkLevelTransitionDoor arboretumAirlock;
+            entities.ClearDoors();
+            entities.RegisterDoor(kArboretumLobbyDoorGuid, &arboretumLift);
+            entities.RegisterDoor(kArboretumExteriorDoorGuid, &arboretumAirlock);
+
+            // Airlock internally sealed -> Main Lift unlocks, Airlock stays inaccessible!
+            ModMain arbSealed;
+            arbSealed.m_localLevelName = kArboretumLevel;
+            arbSealed.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbSealed.mockBoolTokens[kApexIsHereToken] = false;
+            arbSealed.mockBoolTokens[kAirlockSealedInternallyArboretumToken] = true;
+            arbSealed.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.locked && arboretumLift.refreshes == 1);
+            assert(arboretumAirlock.m_bInaccessible && arboretumAirlock.refreshes == 0);
+
+            // Token missing (fail-closed) -> Airlock stays inaccessible!
+            arboretumLift = {};
+            arboretumAirlock = {};
+            ModMain arbMissingToken;
+            arbMissingToken.m_localLevelName = kArboretumLevel;
+            arbMissingToken.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbMissingToken.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.refreshes == 1);
+            assert(arboretumAirlock.m_bInaccessible && arboretumAirlock.refreshes == 0);
+
+            // Apex active -> Airlock stays inaccessible!
+            arboretumLift = {};
+            arboretumAirlock = {};
+            ModMain arbApex;
+            arbApex.m_localLevelName = kArboretumLevel;
+            arbApex.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbApex.mockBoolTokens[kApexIsHereToken] = true;
+            arbApex.mockBoolTokens[kAirlockSealedInternallyArboretumToken] = false;
+            arbApex.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.refreshes == 1);
+            assert(arboretumAirlock.m_bInaccessible && arboretumAirlock.refreshes == 0);
+
+            // Both gates clear -> BOTH Arboretum Main Lift and Arboretum Airlock unlock!
+            arboretumLift = {};
+            arboretumAirlock = {};
+            ModMain arbClear;
+            arbClear.m_localLevelName = kArboretumLevel;
+            arbClear.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbClear.mockBoolTokens[kApexIsHereToken] = false;
+            arbClear.mockBoolTokens[kAirlockSealedInternallyArboretumToken] = false;
+            arbClear.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.refreshes == 1);
+            assert(!arboretumAirlock.m_bInaccessible && arboretumAirlock.locked && arboretumAirlock.refreshes == 1);
+        }
+
+        // 3. Hardware Labs: Airlock requires Artax Propulsion System (27997929) in addition to !Apex && !InternalLock.
+        {
+            ArkLevelTransitionDoor hwAirlock;
+            entities.ClearDoors();
+            entities.RegisterDoor(kHardwareLabsExteriorDoorGuid, &hwAirlock);
+
+            ModMain hwNoPropulsion;
+            hwNoPropulsion.m_localLevelName = kHardwareLabsLevel;
+            hwNoPropulsion.m_localLevelId = HashNormalizedLevelName(kHardwareLabsLevel);
+            hwNoPropulsion.mockBoolTokens[kApexIsHereToken] = false;
+            hwNoPropulsion.mockBoolTokens[kAirlockSealedInternallyHardwareLabsToken] = false;
+            hwNoPropulsion.mockBoolTokens[kPlayerHasPropulsionSystemToken] = false;
+            hwNoPropulsion.HandleStoryEvent(powerPlant.sent.front());
+            assert(hwAirlock.m_bInaccessible && hwAirlock.refreshes == 0);
+
+            ModMain hwWithPropulsion;
+            hwWithPropulsion.m_localLevelName = kHardwareLabsLevel;
+            hwWithPropulsion.m_localLevelId = HashNormalizedLevelName(kHardwareLabsLevel);
+            hwWithPropulsion.mockBoolTokens[kApexIsHereToken] = false;
+            hwWithPropulsion.mockBoolTokens[kAirlockSealedInternallyHardwareLabsToken] = false;
+            hwWithPropulsion.mockBoolTokens[kPlayerHasPropulsionSystemToken] = true;
+            hwWithPropulsion.HandleStoryEvent(powerPlant.sent.front());
+            assert(!hwAirlock.m_bInaccessible && hwAirlock.refreshes == 1);
+        }
+
+        // 4. Exterior: unlocks only airlocks whose internal lock is false; leaves sealed ones locked.
+        {
+            ArkLevelTransitionDoor exPowerPlant;
+            ArkLevelTransitionDoor exShuttleBay;
+            entities.ClearDoors();
+            entities.RegisterDoor(kExteriorPowerPlantDoorGuid, &exPowerPlant);
+            entities.RegisterDoor(kExteriorShuttleBayDoorGuid, &exShuttleBay);
+
+            ModMain exteriorPeer;
+            exteriorPeer.m_localLevelName = kExteriorLevel;
+            exteriorPeer.m_localLevelId = HashNormalizedLevelName(kExteriorLevel);
+            exteriorPeer.mockBoolTokens[kApexIsHereToken] = false;
+            exteriorPeer.mockBoolTokens[kAirlockSealedInternallyPowerSourceToken] = false;
+            exteriorPeer.mockBoolTokens[kAirlockSealedInternallyShuttleBayToken] = true;
+            exteriorPeer.HandleStoryEvent(powerPlant.sent.front());
+            assert(!exPowerPlant.m_bInaccessible && exPowerPlant.refreshes == 1);
+            assert(exShuttleBay.m_bInaccessible && exShuttleBay.refreshes == 0);
+        }
+
+        // 5. Lobby: applies cross-area reactor completion cleanly without touching non-lockdown transition doors.
+        {
+            ArkLevelTransitionDoor lobbyTransitionDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(0x4D9C80B7264C5C56ULL, &lobbyTransitionDoor);
+
+            ModMain lobbyPeer;
+            lobbyPeer.m_localLevelName = "campaign/research/lobby";
+            lobbyPeer.m_localLevelId = HashNormalizedLevelName("campaign/research/lobby");
+            for (const auto& event : powerPlant.sent)
+                lobbyPeer.HandleStoryEvent(event);
+            assert(lobbyPeer.nativeApply.size() == 7);
+            assert(lobbyTransitionDoor.m_bInaccessible && lobbyTransitionDoor.refreshes == 0);
+        }
+
+        // 6. Older save load & world epoch rewind drop reactor completion (live and deferred).
+        {
+            ArkLevelTransitionDoor rewindDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &rewindDoor);
+
+            ModMain olderSave;
+            olderSave.m_localLevelName = kLifeSupportLevel;
+            olderSave.m_localLevelId = lifeSupportLevelId;
+            olderSave.m_saveLoadGuardActive = true;
+            olderSave.HandleStoryEvent(powerPlant.sent.front());
+            assert(olderSave.m_lastStoryEvent == "drop_reactor_completion_during_save_load");
+            assert(olderSave.nativeApply.empty() && olderSave.m_pendingStoryEvents.empty());
+            olderSave.m_saveLoadGuardActive = false;
+            ++olderSave.m_localWorldEpoch;
+            olderSave.HandleStoryEvent(powerPlant.sent.front());
+            assert(olderSave.nativeApply.empty() && olderSave.m_pendingStoryEvents.empty() && rewindDoor.refreshes == 0);
+
+            // Already-deferred reactor completion invalidated by an older-save epoch bump.
+            ModMain deferredRewind;
+            deferredRewind.m_localLevelName = kLifeSupportLevel;
+            deferredRewind.m_localLevelId = lifeSupportLevelId;
+            deferredRewind.m_arkLevelTransitionLoadActive = true;
+            deferredRewind.HandleStoryEvent(powerPlant.sent.front());
+            assert(deferredRewind.m_pendingStoryEvents.size() == 1);
+            ++deferredRewind.m_localWorldEpoch;
+            deferredRewind.m_arkLevelTransitionLoadActive = false;
+            deferredRewind.FlushPendingStoryEvents();
+            assert(deferredRewind.m_pendingStoryEvents.empty() && deferredRewind.nativeApply.empty() && rewindDoor.refreshes == 0);
+        }
+
+        // 7. Failed ApplyStoryEventMutation does not refresh doors; guarded call fault leaves door intact.
+        {
+            ArkLevelTransitionDoor readyDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &readyDoor);
+
+            ModMain ready;
+            ready.m_localLevelName = kLifeSupportLevel;
+            ready.m_localLevelId = lifeSupportLevelId;
+            ready.applySucceeds = false;
+            ready.HandleStoryEvent(powerPlant.sent.front());
+            assert(readyDoor.m_bInaccessible && readyDoor.refreshes == 0);
+            ready.applySucceeds = true;
+            failGuardedCalls = true;
+            ready.HandleStoryEvent(powerPlant.sent.front());
+            assert(readyDoor.m_bInaccessible && readyDoor.refreshes == 0);
+            failGuardedCalls = false;
+            auto retry = powerPlant.sent.front();
+            ++retry.eventId;
+            ready.HandleStoryEvent(retry);
+            assert(!readyDoor.m_bInaccessible && readyDoor.locked && readyDoor.refreshes == 1);
+        }
+
+        // 8. Send-side guard: block outbound reactorCompletion during ANY load state
+        // (including m_saveLoadGuardActive && m_arkLevelTransitionLoadActive!).
+        powerPlant.m_saveLoadGuardActive = true;
+        powerPlant.m_arkLevelTransitionLoadActive = false;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "save restore"));
+        powerPlant.m_arkLevelTransitionLoadActive = true;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "transition + save load"));
+        powerPlant.m_saveLoadGuardActive = false;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "transition load"));
+        powerPlant.m_arkLevelTransitionLoadActive = false;
+        powerPlant.m_pendingPostLoadResync = true;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "post load resync"));
+        powerPlant.m_pendingPostLoadResync = false;
+        powerPlant.m_localLevelId = lifeSupportLevelId;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "wrong source area"));
+    }
+
+    // Cook's Request regulator lifecycle crosses areas cleanly across Arboretum and Crew Quarters,
+    // validates counts and source areas strictly, survives native area transitions and !IsGameReady(),
+    // blocks outbound emits during any load, drops on older save loads, and guards receiver terminal
+    // and unassigned states so a failed/completed/repaired/unassigned quest is never resurrected.
+    constexpr uint64_t arboretumLevelId = HashNormalizedLevelName(kArboretumLevel);
+    constexpr uint64_t crewQuartersLevelId = HashNormalizedLevelName(kCrewQuartersLevel);
+    constexpr uint64_t lobbyLevelId = HashNormalizedLevelName("campaign/research/lobby");
+    constexpr auto taskActive = static_cast<int32_t>(EArkObjectiveTaskState::ACTIVE);
+    constexpr auto taskInactive = static_cast<int32_t>(EArkObjectiveTaskState::INACTIVE);
+    constexpr auto taskFailed = static_cast<int32_t>(EArkObjectiveTaskState::FAILED);
+    constexpr auto objectiveAssigned = static_cast<int32_t>(EArkObjectiveState::ASSIGNED);
+    constexpr auto objectiveFailed = static_cast<int32_t>(EArkObjectiveState::FAILED);
+
+    const std::tuple<uint16_t, uint64_t, int32_t> arboretumPickupEvents[] = {
+        {kStoryEventTaskCompleted, kFindRegulatorTask, taskCompleted},
+        {kStoryEventTaskActivated, kInstallRegulatorTask, taskActive},
+    };
+    const std::tuple<uint16_t, uint64_t, int32_t> crewQuartersLifecycleEvents[] = {
+        {kStoryEventTaskCompleted, kInstallRegulatorTask, taskCompleted},
+        {kStoryEventTaskDeactivated, kRepairRegulatorTask, taskInactive},
+        {kStoryEventTaskDeactivated, kFindRegulatorTask, taskInactive},
+        {kStoryEventTaskCompleted, kRepairRegulatorTask, taskCompleted},
+        {kStoryEventTaskFailed, kFindRegulatorTask, taskFailed},
+        {kStoryEventTaskFailed, kInstallRegulatorTask, taskFailed},
+        {kStoryEventTaskFailed, kRepairRegulatorTask, taskFailed},
+        {kStoryEventObjectiveCompleted, kCookRequestObjective, objectiveCompleted},
+        {kStoryEventObjectiveFailed, kCookRequestObjective, objectiveFailed},
+    };
+
+    // Strict source-level and state-count validation in IsCookRegulatorStoryEvent.
+    for (const auto& [kind, id, value] : arboretumPickupEvents)
+    {
+        assert(IsCookRegulatorStoryEvent(kind, id, value, arboretumLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value, crewQuartersLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value, lobbyLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value + 1, arboretumLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value - 1, arboretumLevelId));
+    }
+    for (const auto& [kind, id, value] : crewQuartersLifecycleEvents)
+    {
+        assert(IsCookRegulatorStoryEvent(kind, id, value, crewQuartersLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value, arboretumLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value, lobbyLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value + 1, crewQuartersLevelId));
+        assert(!IsCookRegulatorStoryEvent(kind, id, value - 1, crewQuartersLevelId));
+    }
+    assert(!IsCookRegulatorStoryEvent(kStoryEventTaskActivated, kFindRegulatorTask, taskActive, arboretumLevelId));
+    assert(!IsCookRegulatorStoryEvent(kStoryEventTaskActivated, kFindRegulatorTask, taskActive, crewQuartersLevelId));
+    assert(!IsCookRegulatorStoryEvent(kStoryEventObjectiveAssigned, kCookRequestObjective, objectiveAssigned, crewQuartersLevelId));
+
+    auto initAssignedCookQuest = [](ModMain& peer) {
+        peer.objectives.objectiveStates[kCookRequestObjective] = EArkObjectiveState::ASSIGNED;
+        peer.objectives.taskStates[kFindRegulatorTask] = EArkObjectiveTaskState::ACTIVE;
+        peer.objectives.taskStates[kInstallRegulatorTask] = EArkObjectiveTaskState::INACTIVE;
+        peer.objectives.taskStates[kRepairRegulatorTask] = EArkObjectiveTaskState::ACTIVE;
+    };
+
+    for (const auto pickupRole : {CoopNetworkMode::Host, CoopNetworkMode::Client})
+    {
+        const auto otherRole = pickupRole == CoopNetworkMode::Host ? CoopNetworkMode::Client : CoopNetworkMode::Host;
+
+        ModMain pickingUp;
+        pickingUp.m_networkMode = pickupRole;
+        pickingUp.m_localLevelName = kArboretumLevel;
+        pickingUp.m_localLevelId = arboretumLevelId;
+        assert(pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kFindRegulatorTask, taskCompleted, 0, "regulator pickup"));
+        assert(pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskActivated, kInstallRegulatorTask, taskActive, 0, "regulator pickup"));
+        assert(pickingUp.sent.size() == 2);
+
+        // Host broadcast & relay reach off-area/loading peers in the same world epoch.
+        {
+            ModMain hostRouter;
+            hostRouter.m_networkMode = CoopNetworkMode::Host;
+            const RemotePeerSession sender{11, 1, 6, false, 0, 1, kArboretumLevel};
+            hostRouter.m_remotePeers = {
+                {2, {12, 1, 6, false, 0, 2, kCrewQuartersLevel}},
+                {3, {34, 1, 5, true, 0, 3, kCrewQuartersLevel}},
+            };
+            const auto& firstPickup = pickingUp.sent.front();
+            assert(IsTravelSafeStoryPayload(wireKind, &firstPickup, sizeof(firstPickup)));
+            assert(hostRouter.SendReliablePayloadTo(wireKind, &firstPickup, sizeof(firstPickup), 1, 1, "cook pickup"));
+            assert(hostRouter.queuedAddresses == std::vector<uint32_t>{12});
+            hostRouter.queuedAddresses.clear();
+            ReliableEnvelopePacket relayEnv;
+            relayEnv.payloadType = wireKind;
+            relayEnv.payloadSize = sizeof(firstPickup);
+            std::memcpy(relayEnv.payload, &firstPickup, sizeof(firstPickup));
+            hostRouter.m_remotePeers.push_back({1, sender});
+            hostRouter.RelaySharedAccessGrant(relayEnv, sender);
+            assert(hostRouter.queuedAddresses == std::vector<uint32_t>{12});
+        }
+
+        // 1. Standard split-area pickup (Arboretum -> Crew Quarters): idle peer applies cleanly and deduplicates.
+        ModMain waiting;
+        waiting.m_networkMode = otherRole;
+        waiting.m_localLevelName = kCrewQuartersLevel;
+        waiting.m_localLevelId = crewQuartersLevelId;
+        waiting.save = pickingUp.save + 1;
+        initAssignedCookQuest(waiting);
+        for (const auto& event : pickingUp.sent)
+        {
+            waiting.HandleStoryEvent(event);
+            waiting.HandleStoryEvent(event);
+        }
+        assert(waiting.nativeApply.size() == 2);
+        assert(waiting.nativeApply[0].targetId == kFindRegulatorTask);
+        assert(waiting.nativeApply[1].targetId == kInstallRegulatorTask);
+        assert(waiting.objectives.taskStates[kFindRegulatorTask] == EArkObjectiveTaskState::COMPLETED);
+        assert(waiting.objectives.taskStates[kInstallRegulatorTask] == EArkObjectiveTaskState::ACTIVE);
+
+        // 2. Receiver during native area transition AND !IsGameReady() defers cleanly, then flushes.
+        ModMain loading;
+        loading.m_networkMode = otherRole;
+        loading.m_localLevelName = kCrewQuartersLevel;
+        loading.m_localLevelId = crewQuartersLevelId;
+        loading.save = pickingUp.save + 1;
+        initAssignedCookQuest(loading);
+        loading.m_saveLoadGuardActive = loading.m_arkLevelTransitionLoadActive = loading.m_pendingPostLoadResync = true;
+        for (const auto& event : pickingUp.sent)
+        {
+            ReliableEnvelopePacket envelope{};
+            envelope.payloadType = wireKind;
+            envelope.payloadSize = sizeof(event);
+            std::memcpy(envelope.payload, &event, sizeof(event));
+            assert(!loading.RetireDuringLoad(envelope));
+            loading.DispatchStoryEvent(PacketType::StoryEvent, envelope.payload, envelope.payloadSize);
+            assert(loading.m_lastStoryEvent == "deferred_cook_regulator_during_area_load");
+        }
+        assert(loading.nativeApply.empty() && loading.m_pendingStoryEvents.size() == 2);
+        loading.m_saveLoadGuardActive = loading.m_arkLevelTransitionLoadActive = false;
+        loading.FlushPendingStoryEvents();
+        assert(loading.nativeApply.empty() && loading.m_pendingStoryEvents.size() == 2);
+        loading.m_pendingPostLoadResync = false;
+
+        // 3. Older save load drops live and deferred Cook regulator events.
+        {
+            ModMain rolledBack = loading;
+            rolledBack.m_saveLoadGuardActive = true;
+            rolledBack.HandleStoryEvent(pickingUp.sent.front());
+            assert(rolledBack.m_lastStoryEvent == "drop_cook_regulator_during_save_load");
+            rolledBack.m_saveLoadGuardActive = false;
+            ++rolledBack.m_localWorldEpoch;
+            rolledBack.FlushPendingStoryEvents();
+            rolledBack.HandleStoryEvent(pickingUp.sent.back());
+            assert(rolledBack.nativeApply.empty() && rolledBack.m_pendingStoryEvents.empty());
+        }
+
+        gameReady = false;
+        loading.FlushPendingStoryEvents();
+        assert(loading.nativeApply.empty() && loading.m_pendingStoryEvents.size() == 2);
+        gameReady = true;
+        loading.FlushPendingStoryEvents();
+        assert(loading.nativeApply.size() == 2 && loading.m_pendingStoryEvents.empty());
+        assert(loading.nativeApply[0].targetId == kFindRegulatorTask && loading.nativeApply[1].targetId == kInstallRegulatorTask);
+
+        // Direct arrival while !IsGameReady() (not loading) defers and applies when ready.
+        {
+            ModMain notReady;
+            notReady.m_networkMode = otherRole;
+            notReady.m_localLevelName = kCrewQuartersLevel;
+            notReady.m_localLevelId = crewQuartersLevelId;
+            initAssignedCookQuest(notReady);
+            gameReady = false;
+            notReady.HandleStoryEvent(pickingUp.sent.front());
+            assert(notReady.m_lastStoryEvent == "deferred_cook_regulator_during_area_load");
+            assert(notReady.nativeApply.empty() && notReady.m_pendingStoryEvents.size() == 1);
+            gameReady = true;
+            notReady.FlushPendingStoryEvents();
+            assert(notReady.nativeApply.size() == 1 && notReady.m_pendingStoryEvents.empty());
+        }
+
+        // 4. Receiver-side guard: Cook dead (objective FAILED) must NEVER resurrect kInstallRegulatorTask!
+        {
+            ModMain cookDead;
+            cookDead.m_networkMode = otherRole;
+            cookDead.m_localLevelName = kCrewQuartersLevel;
+            cookDead.m_localLevelId = crewQuartersLevelId;
+            cookDead.objectives.objectiveStates[kCookRequestObjective] = EArkObjectiveState::FAILED;
+            cookDead.objectives.taskStates[kFindRegulatorTask] = EArkObjectiveTaskState::FAILED;
+            cookDead.objectives.taskStates[kInstallRegulatorTask] = EArkObjectiveTaskState::INACTIVE;
+            for (const auto& event : pickingUp.sent)
+            {
+                cookDead.HandleStoryEvent(event);
+                assert(cookDead.lastApplyDetail == "cook_request_objective_already_failed");
+                assert(cookDead.m_appliedStoryEventIds.count(event.eventId) == 1);
+            }
+            assert(cookDead.nativeApply.empty() && cookDead.m_storyEventFailures == 0);
+            assert(cookDead.objectives.objectiveStates[kCookRequestObjective] == EArkObjectiveState::FAILED);
+            assert(cookDead.objectives.taskStates[kInstallRegulatorTask] == EArkObjectiveTaskState::INACTIVE);
+        }
+
+        // 5. Receiver-side guard: objective already COMPLETED must NEVER be resurrected or failed!
+        {
+            ModMain questDone;
+            questDone.m_networkMode = otherRole;
+            questDone.m_localLevelName = kCrewQuartersLevel;
+            questDone.m_localLevelId = crewQuartersLevelId;
+            questDone.objectives.objectiveStates[kCookRequestObjective] = EArkObjectiveState::COMPLETED;
+            questDone.objectives.taskStates[kFindRegulatorTask] = EArkObjectiveTaskState::COMPLETED;
+            questDone.objectives.taskStates[kInstallRegulatorTask] = EArkObjectiveTaskState::COMPLETED;
+            for (const auto& event : pickingUp.sent)
+            {
+                questDone.HandleStoryEvent(event);
+                assert(questDone.lastApplyDetail == "cook_request_objective_already_completed");
+                assert(questDone.m_appliedStoryEventIds.count(event.eventId) == 1);
+            }
+            assert(questDone.nativeApply.empty() && questDone.m_storyEventFailures == 0);
+        }
+
+        // 6. Receiver-side guard: unassigned / cancelled parent objective must NOT create orphaned task state!
+        for (const auto unassignedState : {EArkObjectiveState::UNASSIGNED, EArkObjectiveState::CANCELLED})
+        {
+            ModMain unassignedPeer;
+            unassignedPeer.m_networkMode = otherRole;
+            unassignedPeer.m_localLevelName = "campaign/research/lobby";
+            unassignedPeer.m_localLevelId = lobbyLevelId;
+            unassignedPeer.objectives.objectiveStates[kCookRequestObjective] = unassignedState;
+            unassignedPeer.objectives.taskStates[kFindRegulatorTask] = EArkObjectiveTaskState::INACTIVE;
+            unassignedPeer.objectives.taskStates[kInstallRegulatorTask] = EArkObjectiveTaskState::INACTIVE;
+            for (const auto& event : pickingUp.sent)
+            {
+                unassignedPeer.HandleStoryEvent(event);
+                assert(unassignedPeer.lastApplyDetail == "cook_request_objective_unassigned");
+                assert(unassignedPeer.m_appliedStoryEventIds.count(event.eventId) == 1);
+            }
+            assert(unassignedPeer.nativeApply.empty() && unassignedPeer.m_storyEventFailures == 0);
+            assert(unassignedPeer.objectives.taskStates[kInstallRegulatorTask] == EArkObjectiveTaskState::INACTIVE);
+        }
+
+        // 7. Receiver-side guard: already-completed kInstallRegulatorTask is NEVER rewound to ACTIVE,
+        // and already-repaired kRepairRegulatorTask blocks stale Arboretum pickup events!
+        {
+            ModMain alreadyInstalled;
+            alreadyInstalled.m_networkMode = otherRole;
+            alreadyInstalled.m_localLevelName = kCrewQuartersLevel;
+            alreadyInstalled.m_localLevelId = crewQuartersLevelId;
+            alreadyInstalled.objectives.objectiveStates[kCookRequestObjective] = EArkObjectiveState::ASSIGNED;
+            alreadyInstalled.objectives.taskStates[kFindRegulatorTask] = EArkObjectiveTaskState::ACTIVE;
+            alreadyInstalled.objectives.taskStates[kInstallRegulatorTask] = EArkObjectiveTaskState::COMPLETED;
+            alreadyInstalled.objectives.taskStates[kRepairRegulatorTask] = EArkObjectiveTaskState::INACTIVE;
+            alreadyInstalled.HandleStoryEvent(pickingUp.sent[0]);
+            assert(alreadyInstalled.lastApplyDetail == "cook_install_task_already_terminal");
+            alreadyInstalled.HandleStoryEvent(pickingUp.sent[1]);
+            assert(alreadyInstalled.lastApplyDetail == "cook_regulator_task_already_terminal");
+            assert(alreadyInstalled.nativeApply.empty() && alreadyInstalled.m_storyEventFailures == 0);
+            assert(alreadyInstalled.objectives.taskStates[kInstallRegulatorTask] == EArkObjectiveTaskState::COMPLETED);
+
+            ModMain alreadyRepaired;
+            alreadyRepaired.m_networkMode = otherRole;
+            alreadyRepaired.m_localLevelName = kCrewQuartersLevel;
+            alreadyRepaired.m_localLevelId = crewQuartersLevelId;
+            alreadyRepaired.objectives.objectiveStates[kCookRequestObjective] = EArkObjectiveState::ASSIGNED;
+            alreadyRepaired.objectives.taskStates[kFindRegulatorTask] = EArkObjectiveTaskState::INACTIVE;
+            alreadyRepaired.objectives.taskStates[kInstallRegulatorTask] = EArkObjectiveTaskState::INACTIVE;
+            alreadyRepaired.objectives.taskStates[kRepairRegulatorTask] = EArkObjectiveTaskState::COMPLETED;
+            for (const auto& event : pickingUp.sent)
+            {
+                alreadyRepaired.HandleStoryEvent(event);
+                assert(alreadyRepaired.lastApplyDetail == "cook_repair_task_already_terminal");
+            }
+            assert(alreadyRepaired.nativeApply.empty() && alreadyRepaired.m_storyEventFailures == 0);
+            assert(alreadyRepaired.objectives.taskStates[kInstallRegulatorTask] == EArkObjectiveTaskState::INACTIVE);
+        }
+
+        // 8. Guarded objective read fault fails closed without blindly mutating.
+        {
+            ModMain unreadable;
+            unreadable.m_networkMode = otherRole;
+            unreadable.m_localLevelName = kCrewQuartersLevel;
+            unreadable.m_localLevelId = crewQuartersLevelId;
+            initAssignedCookQuest(unreadable);
+            failGuardedCalls = true;
+            unreadable.HandleStoryEvent(pickingUp.sent.front());
+            failGuardedCalls = false;
+            assert(unreadable.lastApplyDetail == "cook_request_objective_state_unreadable");
+            assert(unreadable.nativeApply.empty() && unreadable.m_storyEventFailures == 0);
+        }
+
+        // 9. Cross-area Crew Quarters lifecycle -> Arboretum / Lobby:
+        //    (a) Install regulator + complete objective.
+        {
+            ModMain crewInstaller;
+            crewInstaller.m_networkMode = pickupRole;
+            crewInstaller.m_localLevelName = kCrewQuartersLevel;
+            crewInstaller.m_localLevelId = crewQuartersLevelId;
+            assert(crewInstaller.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kInstallRegulatorTask, taskCompleted, 0, "install regulator"));
+            assert(crewInstaller.QueueLocalStoryEventForHook(kStoryEventTaskDeactivated, kRepairRegulatorTask, taskInactive, 0, "deactivate repair"));
+            assert(crewInstaller.QueueLocalStoryEventForHook(kStoryEventObjectiveCompleted, kCookRequestObjective, objectiveCompleted, 0, "complete cook quest"));
+            assert(crewInstaller.sent.size() == 3);
+
+            ModMain arbPeer;
+            arbPeer.m_networkMode = otherRole;
+            arbPeer.m_localLevelName = kArboretumLevel;
+            arbPeer.m_localLevelId = arboretumLevelId;
+            arbPeer.objectives.objectiveStates[kCookRequestObjective] = EArkObjectiveState::ASSIGNED;
+            arbPeer.objectives.taskStates[kFindRegulatorTask] = EArkObjectiveTaskState::COMPLETED;
+            arbPeer.objectives.taskStates[kInstallRegulatorTask] = EArkObjectiveTaskState::ACTIVE;
+            arbPeer.objectives.taskStates[kRepairRegulatorTask] = EArkObjectiveTaskState::ACTIVE;
+            for (const auto& event : crewInstaller.sent)
+                arbPeer.HandleStoryEvent(event);
+            assert(arbPeer.nativeApply.size() == 3);
+            assert(arbPeer.objectives.taskStates[kInstallRegulatorTask] == EArkObjectiveTaskState::COMPLETED);
+            assert(arbPeer.objectives.taskStates[kRepairRegulatorTask] == EArkObjectiveTaskState::INACTIVE);
+            assert(arbPeer.objectives.objectiveStates[kCookRequestObjective] == EArkObjectiveState::COMPLETED);
+
+            // Late failure after completion must NOT overwrite COMPLETED!
+            ModMain lateFailSource;
+            lateFailSource.m_networkMode = pickupRole;
+            lateFailSource.m_localLevelName = kCrewQuartersLevel;
+            lateFailSource.m_localLevelId = crewQuartersLevelId;
+            assert(lateFailSource.QueueLocalStoryEventForHook(kStoryEventObjectiveFailed, kCookRequestObjective, objectiveFailed, 0, "late fail"));
+            auto lateFail = lateFailSource.sent.back();
+            lateFail.eventId += 100;
+            arbPeer.HandleStoryEvent(lateFail);
+            assert(arbPeer.lastApplyDetail == "cook_request_objective_already_completed");
+            assert(arbPeer.nativeApply.size() == 3);
+            assert(arbPeer.objectives.objectiveStates[kCookRequestObjective] == EArkObjectiveState::COMPLETED);
+        }
+
+        //    (b) Repair broken regulator directly in Crew Quarters -> clears FetchFromHydro in Arboretum.
+        {
+            ModMain crewRepairer;
+            crewRepairer.m_networkMode = pickupRole;
+            crewRepairer.m_localLevelName = kCrewQuartersLevel;
+            crewRepairer.m_localLevelId = crewQuartersLevelId;
+            assert(crewRepairer.QueueLocalStoryEventForHook(kStoryEventTaskDeactivated, kFindRegulatorTask, taskInactive, 0, "repair clears fetch"));
+            assert(crewRepairer.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kRepairRegulatorTask, taskCompleted, 0, "repair complete"));
+
+            ModMain arbPeer;
+            arbPeer.m_networkMode = otherRole;
+            arbPeer.m_localLevelName = kArboretumLevel;
+            arbPeer.m_localLevelId = arboretumLevelId;
+            initAssignedCookQuest(arbPeer);
+            for (const auto& event : crewRepairer.sent)
+                arbPeer.HandleStoryEvent(event);
+            assert(arbPeer.nativeApply.size() == 2);
+            assert(arbPeer.objectives.taskStates[kFindRegulatorTask] == EArkObjectiveTaskState::INACTIVE);
+            assert(arbPeer.objectives.taskStates[kRepairRegulatorTask] == EArkObjectiveTaskState::COMPLETED);
+        }
+
+        //    (c) Cook dies in Crew Quarters (ObjectiveFailed first, then TaskFailed) -> cleanly fails active task in Arboretum
+        //        and ignores inactive task fails and late pickup packets.
+        {
+            ModMain crewCookDeath;
+            crewCookDeath.m_networkMode = pickupRole;
+            crewCookDeath.m_localLevelName = kCrewQuartersLevel;
+            crewCookDeath.m_localLevelId = crewQuartersLevelId;
+            assert(crewCookDeath.QueueLocalStoryEventForHook(kStoryEventObjectiveFailed, kCookRequestObjective, objectiveFailed, 0, "cook killed"));
+            assert(crewCookDeath.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kFindRegulatorTask, taskFailed, 0, "fail active find"));
+            assert(crewCookDeath.QueueLocalStoryEventForHook(kStoryEventTaskFailed, kInstallRegulatorTask, taskFailed, 0, "fail inactive install"));
+
+            ModMain arbPeer;
+            arbPeer.m_networkMode = otherRole;
+            arbPeer.m_localLevelName = kArboretumLevel;
+            arbPeer.m_localLevelId = arboretumLevelId;
+            initAssignedCookQuest(arbPeer);
+            arbPeer.HandleStoryEvent(crewCookDeath.sent[0]);
+            arbPeer.HandleStoryEvent(crewCookDeath.sent[1]);
+            arbPeer.HandleStoryEvent(crewCookDeath.sent[2]);
+            assert(arbPeer.nativeApply.size() == 2);
+            assert(arbPeer.objectives.objectiveStates[kCookRequestObjective] == EArkObjectiveState::FAILED);
+            assert(arbPeer.objectives.taskStates[kFindRegulatorTask] == EArkObjectiveTaskState::FAILED);
+            assert(arbPeer.objectives.taskStates[kInstallRegulatorTask] == EArkObjectiveTaskState::INACTIVE);
+            assert(arbPeer.lastApplyDetail == "cook_request_objective_already_failed");
+
+            // Late Arboretum pickup after Cook death is safely skipped!
+            auto latePickup = pickingUp.sent.back();
+            latePickup.eventId += 200;
+            arbPeer.HandleStoryEvent(latePickup);
+            assert(arbPeer.lastApplyDetail == "cook_request_objective_already_failed");
+            assert(arbPeer.nativeApply.size() == 2);
+        }
+
+        // 10. Send-side guard: block outbound cookRegulator during ANY load state
+        //     (including m_saveLoadGuardActive && m_arkLevelTransitionLoadActive!).
+        pickingUp.m_saveLoadGuardActive = true;
+        pickingUp.m_arkLevelTransitionLoadActive = false;
+        assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kFindRegulatorTask, taskCompleted, 0, "save restore"));
+        pickingUp.m_arkLevelTransitionLoadActive = true;
+        assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kFindRegulatorTask, taskCompleted, 0, "transition + save load"));
+        assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskActivated, kInstallRegulatorTask, taskActive, 0, "transition + save load"));
+        pickingUp.m_saveLoadGuardActive = false;
+        assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kFindRegulatorTask, taskCompleted, 0, "transition load"));
+        pickingUp.m_arkLevelTransitionLoadActive = false;
+        pickingUp.m_pendingPostLoadResync = true;
+        assert(!pickingUp.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kFindRegulatorTask, taskCompleted, 0, "post load resync"));
+        pickingUp.m_pendingPostLoadResync = false;
+
+        // Crew Quarters send-side load guard as well.
+        ModMain crewLoading;
+        crewLoading.m_networkMode = pickupRole;
+        crewLoading.m_localLevelName = kCrewQuartersLevel;
+        crewLoading.m_localLevelId = crewQuartersLevelId;
+        crewLoading.m_saveLoadGuardActive = crewLoading.m_arkLevelTransitionLoadActive = true;
+        assert(!crewLoading.QueueLocalStoryEventForHook(kStoryEventTaskCompleted, kInstallRegulatorTask, taskCompleted, 0, "transition + save load"));
+        assert(!crewLoading.QueueLocalStoryEventForHook(kStoryEventObjectiveCompleted, kCookRequestObjective, objectiveCompleted, 0, "transition + save load"));
+
+        // Non-matching Cook mutations remain area-scoped and skip on other areas.
+        auto otherMutation = pickingUp.sent.front();
+        otherMutation.eventId += 50;
+        otherMutation.levelId = crewQuartersLevelId; // kFindRegulatorTask COMPLETED is only cross-area from Arboretum.
+        waiting.m_localLevelId = arboretumLevelId;
+        waiting.HandleStoryEvent(otherMutation);
+        assert(waiting.nativeApply.size() == 2 && waiting.m_lastStoryEvent == "skip_journal_update_other_area");
+    }
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -2211,7 +3755,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native roster deaths, native travel, Cargo arrival and early exit, unique Coral scans, Gathering Echoes, Deep Storage voice lock, Cook intro and rewind passed")
+    print("Story routing: shared access, native roster deaths, native travel, Cargo arrival/early exit, reactor completion, Cook regulator, unique Coral scans, Gathering Echoes, Deep Storage voice lock/lockdown/Data Vault, Cook intro, timed outcomes, oxygen world state, and rewind passed")
 
 
 if __name__ == "__main__":

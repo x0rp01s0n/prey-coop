@@ -2,14 +2,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
 #include <Xinput.h>
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <imgui.h>
@@ -943,16 +946,55 @@ void ModMain::DrawMultiplayerUi()
     ImGui::SameLine(ImGui::GetWindowWidth() - 300.0f);
     ImGui::TextDisabled("PROTOCOL %u  BUILD %u", CoopProtocol::kProtocolVersion, CoopProtocol::kModBuild);
 
-    ImGui::BeginDisabled(openingInputSuppressed);
+    static std::atomic<bool> s_reportBugsLaunchFailed{false};
+    static std::atomic<bool> s_reportBugsLaunchInFlight{false};
+    static bool s_hasReportBugsClick = false;
+    static std::chrono::steady_clock::time_point s_lastReportBugsClick{};
+
+    if (s_reportBugsLaunchFailed.exchange(false, std::memory_order_acq_rel))
+        QueueCoopHudFeedback("COULD NOT OPEN THE BUG REPORT PAGE", 4.0f);
+
+    const auto now = std::chrono::steady_clock::now();
+    const bool reportBugsCooldownActive = s_reportBugsLaunchInFlight.load(std::memory_order_acquire) ||
+        (s_hasReportBugsClick && (now - s_lastReportBugsClick) < std::chrono::seconds(1));
+
+    ImGui::BeginDisabled(openingInputSuppressed || reportBugsCooldownActive);
     const bool reportBugsPressed = ImGui::SmallButton("Report Bugs");
     trackUiItem("report_bugs");
     ImGui::EndDisabled();
     if (reportBugsPressed)
     {
-        const auto result = ShellExecuteW(nullptr, L"open", L"https://github.com/x0rp01s0n/prey-coop/issues/new",
-            nullptr, nullptr, SW_SHOWNORMAL);
-        if (reinterpret_cast<INT_PTR>(result) <= 32)
-            QueueCoopHudFeedback("COULD NOT OPEN THE BUG REPORT PAGE", 4.0f);
+        s_hasReportBugsClick = true;
+        s_lastReportBugsClick = now;
+        if (!s_reportBugsLaunchInFlight.exchange(true, std::memory_order_acq_rel))
+        {
+            try
+            {
+                std::thread([]()
+                {
+                    const HRESULT comResult = CoInitializeEx(
+                        nullptr,
+                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+                    const auto result = ShellExecuteW(
+                        nullptr,
+                        L"open",
+                        L"https://github.com/x0rp01s0n/prey-coop/issues/new",
+                        nullptr,
+                        nullptr,
+                        SW_SHOWNORMAL);
+                    if (SUCCEEDED(comResult))
+                        CoUninitialize();
+                    if (reinterpret_cast<INT_PTR>(result) <= 32)
+                        s_reportBugsLaunchFailed.store(true, std::memory_order_release);
+                    s_reportBugsLaunchInFlight.store(false, std::memory_order_release);
+                }).detach();
+            }
+            catch (...)
+            {
+                s_reportBugsLaunchInFlight.store(false, std::memory_order_release);
+                QueueCoopHudFeedback("COULD NOT OPEN THE BUG REPORT PAGE", 4.0f);
+            }
+        }
     }
 
     if (m_networkMode == CoopNetworkMode::Client && !m_sessionGameplayReady)

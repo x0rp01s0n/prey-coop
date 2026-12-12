@@ -549,17 +549,63 @@ bool ModMain::CaptureDialogueTriggerPacket(
                 return false;
             }
 
-            const size_t textLength = fact->value.str.size();
-            if (!CoopDialogueWire::AppendFactSize(wireSize, textLength))
+            struct CapturedFactHeader
+            {
+                uint64_t key = 0;
+                uint64_t numberBits = 0;
+                const char* textPtr = nullptr;
+                size_t textLength = 0;
+            };
+            CapturedFactHeader capturedFact;
+            if (!TryGuardedCall(
+                    "dialogue capture query fact fields",
+                    [fact]()
+                    {
+                        CapturedFactHeader out;
+                        out.key = fact->key;
+                        out.numberBits = fact->value.num.integer;
+                        out.textLength = fact->value.str.size();
+                        out.textPtr = out.textLength != 0 ? fact->value.str.c_str() : nullptr;
+                        return out;
+                    },
+                    capturedFact,
+                    &detail) ||
+                (capturedFact.textLength != 0 && !capturedFact.textPtr))
+            {
+                detail =
+                    "query_fact_encode_failed_" +
+                    std::to_string(index);
+                return false;
+            }
+
+            if (!CoopDialogueWire::AppendFactSize(wireSize, capturedFact.textLength))
             {
                 detail = "dialogue_query_exceeds_message_limit";
                 return false;
             }
+            std::string capturedText;
+            if (capturedFact.textLength != 0)
+            {
+                if (!TryGuardedCall(
+                        "dialogue capture query fact text",
+                        [&capturedFact]()
+                        {
+                            return std::string(capturedFact.textPtr, capturedFact.textLength);
+                        },
+                        capturedText,
+                        &detail))
+                {
+                    detail =
+                        "query_fact_encode_failed_" +
+                        std::to_string(index);
+                    return false;
+                }
+            }
             auto& target = packet.queryFacts.emplace_back();
-            target.key = fact->key;
-            target.numberBits = fact->value.num.integer;
-            if (textLength != 0)
-                target.stringValue.assign(fact->value.str.c_str(), textLength);
+            target.key = capturedFact.key;
+            target.numberBits = capturedFact.numberBits;
+            if (!capturedText.empty())
+                target.stringValue.assign(capturedText.data(), capturedText.size());
         }
     }
 

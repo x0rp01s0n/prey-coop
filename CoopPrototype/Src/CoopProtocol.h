@@ -8,7 +8,7 @@
 namespace CoopProtocol
 {
 constexpr uint32_t kPacketMagic = 0x504F4F43; // "COOP" on little endian
-constexpr uint16_t kProtocolVersion = 272;
+constexpr uint16_t kProtocolVersion = 273;
 constexpr uint32_t kModBuild = 20260725;
 constexpr size_t kUsernameSize = 32;
 constexpr size_t kPasswordSize = 32;
@@ -270,7 +270,10 @@ constexpr uint16_t kStoryEventFlagShowHud = 1u << 1;
 constexpr uint16_t kStoryEventFlagResponseWriteback = 1u << 2;
 constexpr uint16_t kStoryEventFlagResponseConversation = 1u << 3;
 constexpr uint16_t kStoryEventFlagResponseComplete = 1u << 4;
+constexpr uint16_t kStoryEventFlagDataVaultRelease = 1u << 5;
+constexpr uint16_t kStoryEventFlagDeepStorageLockdown = 1u << 6;
 constexpr uint16_t kStoryEventFlagCargoBayEarlyExit = 1u << 7;
+constexpr uint16_t kStoryEventFlagSharedTimerJournal = 1u << 8;
 constexpr uint16_t kAreaObjectEventDoorOpen = 1;
 constexpr uint16_t kAreaObjectEventDoorLocked = 2;
 constexpr uint16_t kAreaObjectEventDoorPowered = 3;
@@ -437,6 +440,7 @@ enum class PacketType : uint16_t
     TextChat = 0x25,
     EnemyInteraction = 0x26,
     NpcConsciousness = 0x27,
+    ObjectiveTimer = 0x28,
 };
 
 enum class EnemyMannequinActionCommand : uint16_t
@@ -534,6 +538,32 @@ struct PacketHeader
     uint16_t version = kProtocolVersion;
     uint16_t type = 0;
     uint32_t sequence = 0;
+};
+
+enum class ObjectiveTimerPhase : uint8_t
+{
+    Running,
+    Stopped,
+    Elapsed,
+};
+
+// Proposals go through the session router, but only the owner runs the native timer.
+struct ObjectiveTimerPacket
+{
+    uint32_t magic = kPacketMagic;
+    uint16_t version = kProtocolVersion;
+    uint16_t type = static_cast<uint16_t>(PacketType::ObjectiveTimer);
+    uint32_t sequence = 0;
+    uint64_t taskId = 0;
+    uint64_t owner = 0;
+    uint64_t originLevel = 0;
+    uint32_t worldEpoch = 0;
+    uint32_t generation = 0;
+    float remaining = 0.0f;
+    ObjectiveTimerPhase phase = ObjectiveTimerPhase::Running;
+    uint8_t showOnHud = 0;
+    uint8_t start = 0;
+    uint8_t reserved = 0;
 };
 
 struct PlayerPosePacket
@@ -1084,6 +1114,8 @@ struct DialogueLeasePacket
     uint16_t queryFactCount = 0;
 
     char conceptText[kDialogueConceptBytes] = {};
+    uint16_t reserved16 = 0;
+    uint32_t reserved32 = 0;
 };
 
 struct TimeDilationPacket
@@ -1670,6 +1702,10 @@ static_assert(sizeof(EnemyProjectileEventPacket) <= kMaxPacketSize);
 static_assert(sizeof(EnemyAbilityFxEventPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyMannequinActionPacket) <= kReliablePayloadSize);
 static_assert(sizeof(StoryEventPacket) <= kReliablePayloadSize);
+static_assert(std::is_standard_layout_v<ObjectiveTimerPacket>);
+static_assert(std::is_trivially_copyable_v<ObjectiveTimerPacket>);
+static_assert(sizeof(ObjectiveTimerPacket) == 52);
+static_assert(sizeof(ObjectiveTimerPacket) <= kReliablePayloadSize);
 static_assert(sizeof(AreaObjectEventPacket) <= kReliablePayloadSize);
 static_assert(sizeof(EnemyRosterPacket) <= kReliablePayloadSize);
 static_assert(sizeof(CorpsePhantomRequestPacket) <= kReliablePayloadSize);
@@ -1678,6 +1714,8 @@ static_assert(sizeof(SharedStoragePacket) <= kReliablePayloadSize);
 static_assert(sizeof(HazardEventPacket) <= kReliablePayloadSize);
 static_assert(std::is_standard_layout_v<DialogueLeasePacket>);
 static_assert(std::is_trivially_copyable_v<DialogueLeasePacket>);
+static_assert(sizeof(DialogueLeasePacket) == 232);
+static_assert(offsetof(DialogueLeasePacket, conceptText) == 130);
 static_assert(sizeof(DialogueLeasePacket) <= kReliablePayloadSize);
 static_assert(sizeof(TimeDilationPacket) <= kReliablePayloadSize);
 static_assert(sizeof(PeerPresencePacket) <= kReliablePayloadSize);

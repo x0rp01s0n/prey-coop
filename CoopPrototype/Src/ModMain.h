@@ -215,7 +215,11 @@ public:
     void StartClient();
     void StopNetwork();
     bool ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stage);
-    bool ShouldBlockRemoteProxyTransformWrite(IEntity* entity, const char* stage);
+    bool HasActiveNetworkForTransformHook() const { return m_networkMode != CoopNetworkMode::Off; }
+    bool ShouldBlockRemoteProxyTransformWrite(
+        IEntity* entity,
+        const char* stage,
+        EntityId preReadEntityId = INVALID_ENTITYID);
     bool ShouldSuppressProxyNpcNativeState(EntityId entityId, const char* stage);
     bool ShouldSuppressArkNpcHit(EntityId entityId, const HitInfo& hitInfo) const;
     void SanitizeArkNpcHitForOriginal(EntityId entityId, HitInfo& hitInfo) const;
@@ -434,7 +438,8 @@ public:
         bool overridePosition,
         bool overrideRotation,
         Vec3& ioPosition,
-        Quat& ioRotation);
+        Quat& ioRotation,
+        EntityId preReadEntityId = INVALID_ENTITYID);
     void RecordAuthorityEnemyMovementDesire(void* movementManagerPtr, const char* stage);
     void RecordAuthorityEnemyMovementRequest(void* movementManagerPtr, const MovementRequest& request, const char* stage);
     void RecordAuthorityEnemyMovementResult(
@@ -1713,6 +1718,9 @@ public:
     void RecordLocalCookIntroNodePlayed(uint16_t nodeId);
     bool IsCookIntroDialogue(uint64_t ruleId) const;
     void OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason);
+    void OnNativeObjectiveTimerSet(ArkObjectiveComponent* component, uint64_t taskId, float remaining, bool showOnHud);
+    bool OnNativeObjectiveTimerElapsed(const void* node);
+    void OnDeepStorageAlexStarted();
     void SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer);
     void ResetCoralQuestScans(ArkObjectiveComponent* component);
     bool RecordCoralQuestScan(uint64_t markerGuid, bool remote);
@@ -2055,6 +2063,8 @@ private:
     void HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
     void HandleEnemyMannequinAction(const CoopProtocol::EnemyMannequinActionPacket& packet);
     void HandleClientTurretStateRequest(const CoopProtocol::EnemyAbilityFxEventPacket& packet);
+    bool TryReadLocalBoolGameToken(int tokenId, bool& value) const;
+    size_t RefreshLockdownTransitionDoorsAfterReboot();
     void FlushPendingStoryEvents();
     void SeedCommittedStoryRosterDeathsFromLocalRoster();
     void HandleStoryEvent(const CoopProtocol::StoryEventPacket& packet);
@@ -2097,6 +2107,19 @@ private:
     bool IsLocalStoryFabricationPlanComponent(const ArkFabricationPlanComponent* component) const;
     bool IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* component) const;
     void ApplyPendingCoralQuestScans();
+    void ResetObjectiveTimers();
+    void TickObjectiveTimers(float frameTime);
+    void PublishObjectiveTimer(CoopProtocol::ObjectiveTimerPacket packet);
+    void HandleObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet);
+    void SendObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet, uint32_t address = 0, uint16_t port = 0);
+    void ApplyObjectiveTimer(uint64_t taskId);
+    bool IsTrackedTimedObjective(const ArkObjectiveComponent& component, uint16_t eventKind, uint64_t id) const;
+    void ResetDeepStoragePlot();
+    void PrepareAuthoredMissionTransition(const char* nextLevel);
+    bool EnsureDeepStorageForPlot();
+    bool ApplyPendingDeepStorageLockdown();
+    bool PlayPendingDataVaultRelease(float frameTime);
+    bool IsDataVaultWaitingForAlex(float frameTime);
     bool IsLocalStoryUtilityComponent(const ArkUtilityComponent* component) const;
     bool IsLocalStoryReadableComponent(const void* component, uint16_t eventKind) const;
     bool IsLocalStoryRosterComponent(const ArkRosterComponent* component) const;
@@ -3555,11 +3578,41 @@ private:
     };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
     uint16_t m_activePendingStoryRetryCount = 0;
+    struct ObjectiveTimerState
+    {
+        CoopProtocol::ObjectiveTimerPacket snapshot{};
+        uint32_t appliedGeneration = 0;
+        uint32_t appliedLevelEpoch = 0;
+        bool pendingApply = false;
+        bool pendingLocalStart = false;
+        bool pendingLocalStop = false;
+        bool pendingLocalElapsed = false;
+        bool pendingLocalUpdated = false;
+        uint32_t pendingStartBaseGeneration = 0;
+        float pendingLocalRemaining = 0.0f;
+        bool pendingLocalShowOnHud = false;
+    };
+    std::unordered_map<uint64_t, ObjectiveTimerState> m_objectiveTimers;
+    uint32_t m_objectiveTimerGeneration = 0;
+    float m_objectiveTimerSampleSeconds = 0.0f;
+    bool m_seededNativeObjectiveTimers = false;
+    bool m_applyingObjectiveTimer = false;
+    bool m_replayingObjectiveTimerExpiry = false;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;
     int m_gatheringEchoesSamples = 0;
     uint32_t m_cargoBayExitReplayEpoch = 0;
+    uint32_t m_deepStorageLockdownEpoch = 0;
+    bool m_pendingDeepStorageLockdown = false;
+    bool m_pendingDeepStorageLockdownBroadcast = false;
+    uint8_t m_deepStorageLockdownRetryCount = 0;
+    float m_deepStorageAlexStartWait = 0.0f;
+    bool m_deepStorageAlexPlaying = false;
+    uint32_t m_dataVaultReleaseEpoch = 0;
+    bool m_pendingDataVaultRelease = false;
+    bool m_dataVaultReleaseActivatedLocally = false;
+    uint8_t m_dataVaultReleaseRetryCount = 0;
     std::deque<CoopProtocol::StoryEventPacket> m_pendingDialogueWritebacks;
     float m_pendingDialogueWritebackRetrySeconds = 0.0f;
     std::string m_lastDialogueLeaseEvent = "-";
@@ -4900,6 +4953,8 @@ private:
     bool m_hostInternalSnapshotSaveActive = false;
     bool m_hostInternalSnapshotWriteCompleteReceived = false;
     bool m_hostInternalSnapshotWriteCompleteObserved = false;
+    std::string m_hostInternalSnapshotObservedPath;
+    uint32_t m_hostSnapshotConsecutiveTimeouts = 0;
     struct PendingHostCheckpointSave
     {
         std::string path;
