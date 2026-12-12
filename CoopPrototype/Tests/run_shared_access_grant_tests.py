@@ -2122,6 +2122,55 @@ int main()
             observer.HandleStoryEvent(packet);
         assert(observer.nativeApply.size() == 2);
     }
+
+    // Dahl oxygen world-state global int/bool tokens cross areas, defer during area load, and drop on save restore.
+    {
+        ModMain lifeSupportHost;
+        ModMain lobbyClient;
+        lifeSupportHost.m_localLevelId = exterior;
+        lobbyClient.m_localLevelId = labs;
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, 1, 0, "CargoBayOxygenOn restored"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1480792856ULL, 2, 0, "PowerSourceOxygenOn removed"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1052617007ULL, 2, 0, "PsychotronicsOxygenOn removed"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalBool, 672822999ULL, 1, 0, "CargoCrewAllDie timeout"));
+        // Out-of-range oxygen enum or unrelated global int must stay area-gated when session is split.
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, 4));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, -1));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1736200116ULL, 7));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalBool, 672822999ULL, 2));
+
+        assert(lifeSupportHost.sent.size() == 4);
+        for (const auto& pkt : lifeSupportHost.sent)
+        {
+            assert(IsTravelSafeStoryPayload(wireKind, &pkt, sizeof(pkt)));
+            lobbyClient.HandleStoryEvent(pkt);
+        }
+        assert(lobbyClient.nativeApply.size() == 4);
+        assert(lobbyClient.nativeApply[0].targetId == 1096463039ULL && lobbyClient.nativeApply[0].count == 1);
+
+        ModMain loadingClient;
+        loadingClient.m_localLevelId = labs;
+        loadingClient.m_saveLoadGuardActive = true;
+        loadingClient.m_arkLevelTransitionLoadActive = true;
+        loadingClient.HandleStoryEvent(lifeSupportHost.sent[0]);
+        assert(loadingClient.m_pendingStoryEvents.size() == 1 && loadingClient.nativeApply.empty());
+        assert(loadingClient.m_lastStoryEvent == "deferred_oxygen_world_state_during_area_load");
+        loadingClient.m_saveLoadGuardActive = false;
+        loadingClient.m_arkLevelTransitionLoadActive = false;
+        loadingClient.FlushPendingStoryEvents();
+        assert(loadingClient.m_pendingStoryEvents.empty() && loadingClient.nativeApply.size() == 1);
+
+        ModMain restoringClient;
+        restoringClient.m_localLevelId = labs;
+        restoringClient.m_saveLoadGuardActive = true;
+        restoringClient.HandleStoryEvent(lifeSupportHost.sent[0]);
+        assert(restoringClient.m_pendingStoryEvents.empty() && restoringClient.nativeApply.empty());
+        assert(restoringClient.m_lastStoryEvent == "drop_oxygen_world_state_during_save_load");
+    }
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:

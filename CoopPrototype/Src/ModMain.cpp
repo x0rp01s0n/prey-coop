@@ -3506,10 +3506,30 @@ bool IsSharedTimedJournal(uint16_t eventKind, uint16_t flags)
     return (flags & CoopProtocol::kStoryEventFlagSharedTimerJournal) != 0 && IsStoryJournalUpdate(eventKind);
 }
 
+bool IsSharedOxygenWorldState(uint16_t eventKind, uint64_t targetId, int32_t count)
+{
+    if (eventKind == CoopProtocol::kStoryEventGlobalInt)
+    {
+        return count >= 0 && count <= 3 &&
+            (targetId == 1096463039ULL || // WorldState.CargoBayOxygenOn
+             targetId == 1480792856ULL || // WorldState.PowerSourceOxygenOn
+             targetId == 1052617007ULL);  // WorldState.PsychotronicsOxygenOn
+    }
+    if (eventKind == CoopProtocol::kStoryEventGlobalBool)
+    {
+        return (count == 0 || count == 1) &&
+            (targetId == 672822999ULL || // CargoBay.CargoCrewAllDie
+             targetId == 239446249ULL || // WorldState.PowerPlantOxygenOffTooLong
+             targetId == 843504577ULL);  // WorldState.PsychotronicsOxygenOffTooLong
+    }
+    return false;
+}
+
 bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint16_t flags = 0)
 {
     return IsSharedAccessGrant(eventKind, targetId, count) ||
         IsSharedTimedJournal(eventKind, flags) ||
+        IsSharedOxygenWorldState(eventKind, targetId, count) ||
         (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId)) ||
         (eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && count == 1 && GatheringEchoesSampleBit(targetId));
 }
@@ -70629,6 +70649,8 @@ void ModMain::HandleStoryEvent(
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
     const bool sharedTimedJournal = IsSharedTimedJournal(packet.eventKind, packet.flags);
+    const bool sharedOxygenWorldState =
+        IsSharedOxygenWorldState(packet.eventKind, packet.targetId, packet.count);
     const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
     const bool journalUpdate = !crossAreaStory && !cargoBayEarlyExit && packet.levelId != 0 &&
@@ -70695,6 +70717,7 @@ void ModMain::HandleStoryEvent(
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
             sharedTimedJournal ? "drop_timed_journal_during_save_load" :
+            sharedOxygenWorldState ? "drop_oxygen_world_state_during_save_load" :
             cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
             journalUpdate ? "drop_journal_update_during_save_load" : "drop_coral_quest_scan_during_save_load";
         return;
@@ -70732,8 +70755,8 @@ void ModMain::HandleStoryEvent(
 
     const bool gatheringEchoesSample =
         packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
-    const bool defer = ((sharedAccessGrant || sharedTimedJournal || gatheringEchoesSample || cargoBayEarlyExit || journalUpdate) && loading) ||
-        ((sharedTimedJournal || journalUpdate || gatheringEchoesSample || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
+    const bool defer = ((sharedAccessGrant || sharedTimedJournal || sharedOxygenWorldState || gatheringEchoesSample || cargoBayEarlyExit || journalUpdate) && loading) ||
+        ((sharedTimedJournal || sharedOxygenWorldState || journalUpdate || gatheringEchoesSample || cargoBayEarlyExit) && !IsGameReady()) || (otherArea && keepUntilArea);
     if (defer && keepUntilArea)
     {
         const auto prior = std::find_if(m_pendingStoryEvents.begin(), m_pendingStoryEvents.end(), [&](const auto& pending)
@@ -70757,6 +70780,7 @@ void ModMain::HandleStoryEvent(
         m_pendingStoryEvents.push_back({packet, keepUntilArea, 0});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
             sharedTimedJournal ? "deferred_timed_journal_during_area_load" :
+            sharedOxygenWorldState ? "deferred_oxygen_world_state_during_area_load" :
             gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
             cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
             "deferred_journal_update_kind_" + std::to_string(packet.eventKind) + "_target_" + std::to_string(packet.targetId);
