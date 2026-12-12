@@ -15,6 +15,21 @@
 using CoopRuntimeGuards::TryGuardedCall;
 using CoopRuntimeGuards::TryGuardedVoidCall;
 
+namespace
+{
+bool IsLikelyIntentGateObjectFast(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        CoopRuntimeGuards::IsRuntimePointerInLoadedModule(vtable);
+}
+}
+
 namespace CoopEnemyIntentGate
 {
 namespace
@@ -759,7 +774,7 @@ bool ModMain::ShouldBlockRemoteDrivenEnemyIntent(
     }
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyIntentGateObjectFast(npc))
         return false;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -1030,7 +1045,7 @@ bool ModMain::RearmRemoteDrivenEnemyLocalCombatAfterEnd(
     }
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyIntentGateObjectFast(npc))
         return false;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -1158,7 +1173,7 @@ bool ModMain::ShouldConsumeRemoteDrivenEnemyAuthorityAbility(
     }
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyIntentGateObjectFast(npc))
         return false;
 
     EntityId entityId = INVALID_ENTITYID;

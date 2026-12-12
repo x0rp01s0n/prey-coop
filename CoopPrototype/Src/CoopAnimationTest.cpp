@@ -291,9 +291,21 @@ std::string MannequinKindFromText(std::string value)
     return "human";
 }
 
+bool IsLikelyRuntimeObjectFast(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        CoopRuntimeGuards::IsRuntimePointerInLoadedModule(vtable);
+}
+
 std::string MannequinKindFromEntity(IEntity* entity)
 {
-    if (!entity || !CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(entity))
         return "human";
 
     std::string text;
@@ -307,8 +319,7 @@ std::string MannequinKindFromEntity(IEntity* entity)
             [entity]() { return entity->GetArchetype(); },
             archetype,
             &guardReason) &&
-        archetype &&
-        CoopRuntimeGuards::IsLikelyRuntimeCppObject(archetype, sizeof(void*) * 4))
+        IsLikelyRuntimeObjectFast(archetype))
     {
         const char* archetypeName = nullptr;
         if (TryGuardedCall(
@@ -326,8 +337,7 @@ std::string MannequinKindFromEntity(IEntity* entity)
             [entity]() { return entity->GetClass(); },
             entityClass,
             &guardReason) &&
-        entityClass &&
-        CoopRuntimeGuards::IsLikelyRuntimeCppObject(entityClass, sizeof(void*) * 4))
+        IsLikelyRuntimeObjectFast(entityClass))
     {
         const char* className = nullptr;
         if (TryGuardedCall(
@@ -1649,7 +1659,7 @@ ActionBaseProbe ProbeActionBaseCandidate(const void* base)
 {
     ActionBaseProbe result;
     result.base = base;
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(base, kIActionAnimWeightOffset + sizeof(float)))
+    if (!base)
         return result;
 
     float speedBias = 0.0f;
@@ -1671,8 +1681,12 @@ ActionBaseProbe ProbeActionBaseCandidate(const void* base)
     int score = 0;
     if (CoopRuntimeGuards::IsRuntimePointerInLoadedModule(reinterpret_cast<const void*>(result.vtable)))
         score += 3;
-    if (result.context == 0 || CoopRuntimeGuards::IsReadableRuntimePointer(reinterpret_cast<const void*>(result.context), sizeof(void*)))
+    void* contextFirstWord = nullptr;
+    if (result.context == 0 ||
+        CoopRuntimeGuards::TryReadRuntimeValue(reinterpret_cast<void* const*>(result.context), contextFirstWord))
+    {
         score += 1;
+    }
     if (IsKnownMannequinFragmentId(result.fragmentId))
         score += 12;
     else if (result.fragmentId >= -1 && result.fragmentId < 100000)
@@ -1694,8 +1708,7 @@ ActionBaseProbe ProbeActionBaseCandidate(const void* base)
     // Fragment 0 is valid and can therefore make unrelated nearby memory
     // look like an IAction. ArkNpcAnimAction's native NPC member is the
     // unambiguous discriminator for the real object base.
-    if (result.npc &&
-        CoopRuntimeGuards::IsLikelyRuntimeCppObject(result.npc, sizeof(void*) * 4))
+    if (IsLikelyRuntimeObjectFast(result.npc))
     {
         score += 16;
     }
@@ -1713,9 +1726,15 @@ ActionBaseProbe FindBestActionBaseNear(const void* actionLikePointer)
     if (!actionLikePointer)
         return best;
 
+    best = ProbeActionBaseCandidate(actionLikePointer);
+    if (best.score >= 28)
+        return best;
+
     const auto* bytes = reinterpret_cast<const uint8_t*>(actionLikePointer);
     for (int offset = -0x80; offset <= 0x20; offset += 8)
     {
+        if (offset == 0)
+            continue;
         const void* candidate = bytes + offset;
         ActionBaseProbe probe = ProbeActionBaseCandidate(candidate);
         if (probe.score > best.score)
@@ -1727,7 +1746,7 @@ ActionBaseProbe FindBestActionBaseNear(const void* actionLikePointer)
 std::string DumpActionRawQwords(const void* pointer)
 {
     constexpr int kRawQwordCount = 20;
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(pointer, sizeof(std::uintptr_t) * kRawQwordCount))
+    if (!pointer)
         return "raw_unreadable";
 
     std::ostringstream out;
@@ -1736,7 +1755,11 @@ std::string DumpActionRawQwords(const void* pointer)
     {
         std::uintptr_t value = 0;
         if (!ReadFieldAt(pointer, i * sizeof(std::uintptr_t), value))
+        {
+            if (i == 0)
+                return "raw_unreadable";
             break;
+        }
         out << i << "=" << PointerHex(reinterpret_cast<void*>(value));
         if (i != kRawQwordCount - 1)
             out << ",";
@@ -1746,7 +1769,7 @@ std::string DumpActionRawQwords(const void* pointer)
 
 std::string DumpMannequinTagStateBytes(const void* tagState)
 {
-    if (!tagState || !CoopRuntimeGuards::IsReadableRuntimePointer(tagState, kMannequinTagStateByteCount))
+    if (!tagState)
         return "-";
 
     std::ostringstream hex;
@@ -1837,13 +1860,13 @@ MannequinActionSnapshot CaptureMannequinActionSnapshot(const void* actionLikePoi
     MannequinActionSnapshot snapshot;
     snapshot.input = actionLikePointer;
     snapshot.present = actionLikePointer != nullptr;
-    if (!actionLikePointer || !CoopRuntimeGuards::IsLikelyRuntimeCppObject(actionLikePointer, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(actionLikePointer))
         return snapshot;
 
     const ActionBaseProbe bestBase = FindBestActionBaseNear(actionLikePointer);
     snapshot.base = bestBase.score >= 8 ? bestBase.base : actionLikePointer;
     snapshot.baseScore = bestBase.score;
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(snapshot.base, kIActionAnimWeightOffset + sizeof(float)))
+    if (!snapshot.base)
         return snapshot;
 
     bool ok = true;
@@ -3143,7 +3166,7 @@ void ModMain::RecordNpcMannequinStoreAction(const char* stage, void* stateSlot, 
         return;
     }
 
-    if (!action || !CoopRuntimeGuards::IsLikelyRuntimeCppObject(action, kIActionFragmentIdOffset + sizeof(int)))
+    if (!IsLikelyRuntimeObjectFast(action))
     {
         ++m_npcMannequinActionTraceFailures;
         m_lastNpcMannequinActionTraceEvent =
@@ -3212,7 +3235,7 @@ void ModMain::RecordNpcMannequinStoreAction(const char* stage, void* stateSlot, 
     IEntity* entity = nullptr;
     std::string guardReason;
     ReadFieldAt(readBase, kArkNpcAnimActionNpcOffset, npc);
-    if (npc && CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (IsLikelyRuntimeObjectFast(npc))
     {
         TryGuardedCall("npc mannequin store GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &guardReason);
         if (entityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
@@ -3220,7 +3243,7 @@ void ModMain::RecordNpcMannequinStoreAction(const char* stage, void* stateSlot, 
         if (!entity)
             TryGuardedCall("npc mannequin store GetEntity", [npc]() { return npc->GetEntity(); }, entity, &guardReason);
     }
-    const bool entityValid = entity && CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4);
+    const bool entityValid = IsLikelyRuntimeObjectFast(entity);
 
     const std::string fragmentName = entityValid
         ? ResolveMannequinFragmentNameForKind(MannequinKindFromEntity(entity), fragmentId)
@@ -3274,7 +3297,7 @@ void ModMain::BindNpcSemanticAnimatedAction(void* npcPtr, const void* actionPtr,
         return;
 
     auto* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (!CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(npc))
         return;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -3382,7 +3405,7 @@ void ModMain::RecordNpcMannequinActionLifecycle(const char* stage, void* action,
     EntityId entityId = INVALID_ENTITYID;
     IEntity* entity = nullptr;
     std::string guardReason;
-    if (npc && CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (IsLikelyRuntimeObjectFast(npc))
     {
         TryGuardedCall("npc mannequin lifecycle GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &guardReason);
         if (entityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
@@ -3391,7 +3414,7 @@ void ModMain::RecordNpcMannequinActionLifecycle(const char* stage, void* action,
             TryGuardedCall("npc mannequin lifecycle GetEntity", [npc]() { return npc->GetEntity(); }, entity, &guardReason);
     }
 
-    const bool entityValid = entity && CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4);
+    const bool entityValid = IsLikelyRuntimeObjectFast(entity);
     const std::string fragmentName = entityValid
         ? ResolveMannequinFragmentNameForKind(MannequinKindFromEntity(entity), snapshot.fragmentId)
         : ResolveMannequinFragmentName(snapshot.fragmentId);
@@ -3514,7 +3537,7 @@ bool ModMain::ShouldBlockRemoteEnemyMannequinActionStart(
         return false;
 
     ArkNpc* npc = snapshot.npc;
-    if (!npc || !CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (!IsLikelyRuntimeObjectFast(npc))
         return false;
 
     EntityId entityId = INVALID_ENTITYID;
@@ -3878,14 +3901,14 @@ void ModMain::RecordNpcMannequinActionConstruct(
     IEntity* entity = nullptr;
     std::string guardReason;
     ArkNpc* npc = reinterpret_cast<ArkNpc*>(npcPtr);
-    if (npc && CoopRuntimeGuards::IsLikelyRuntimeCppObject(npc, sizeof(void*) * 4))
+    if (IsLikelyRuntimeObjectFast(npc))
     {
         TryGuardedCall("npc anim construct GetEntityId", [npc]() { return npc->GetEntityId(); }, entityId, &guardReason);
         if (entityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
             TryGuardedCall("npc anim construct entity system GetEntity", [entityId]() { return gEnv->pEntitySystem->GetEntity(entityId); }, entity, &guardReason);
         if (!entity)
             TryGuardedCall("npc anim construct GetEntity", [npc]() { return npc->GetEntity(); }, entity, &guardReason);
-        if (entity && CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4))
+        if (IsLikelyRuntimeObjectFast(entity))
         {
             const char* rawEntityName = nullptr;
             if (TryGuardedCall("npc anim construct entity GetName", [entity]() { return entity->GetName(); }, rawEntityName, &guardReason))
@@ -3897,7 +3920,7 @@ void ModMain::RecordNpcMannequinActionConstruct(
         }
     }
 
-    const bool entityValid = entity && CoopRuntimeGuards::IsLikelyRuntimeCppObject(entity, sizeof(void*) * 4);
+    const bool entityValid = IsLikelyRuntimeObjectFast(entity);
     const std::string fragmentName = entityValid
         ? ResolveMannequinFragmentNameForKind(MannequinKindFromEntity(entity), fragmentId)
         : ResolveMannequinFragmentName(fragmentId);
@@ -5030,20 +5053,23 @@ bool ModMain::ApplyRemotePlayerMotionParams(
             [&entity]() { return entity.GetCharacter(0); },
             character,
             reason) ||
-        !character ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(character, sizeof(void*)))
+        !character)
     {
         if (reason && reason->empty())
             *reason = "missing_character";
         return false;
     }
 
-    void** characterVtable = *reinterpret_cast<void***>(character);
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(
-            characterVtable,
-            (kCharacterGetSkeletonAnimVtableIndex + 1) * sizeof(void*)) ||
-        !CoopRuntimeGuards::IsExecutableRuntimePointer(
-            characterVtable[kCharacterGetSkeletonAnimVtableIndex]))
+    void* const* characterVtable = nullptr;
+    void* getSkeletonAnimRaw = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(
+            reinterpret_cast<void* const* const*>(character),
+            characterVtable) ||
+        !characterVtable ||
+        !CoopRuntimeGuards::TryReadRuntimeValue(
+            &characterVtable[kCharacterGetSkeletonAnimVtableIndex],
+            getSkeletonAnimRaw) ||
+        !CoopRuntimeGuards::IsRuntimePointerInLoadedModule(getSkeletonAnimRaw))
     {
         if (reason)
             *reason = "invalid_character_vtable";
@@ -5054,27 +5080,29 @@ bool ModMain::ApplyRemotePlayerMotionParams(
     void* skeletonAnim = nullptr;
     if (!TryGuardedCall(
             "remote player motion GetISkeletonAnim",
-            [character, characterVtable]()
+            [character, getSkeletonAnimRaw]()
             {
-                return reinterpret_cast<GetSkeletonAnimFn>(
-                    characterVtable[kCharacterGetSkeletonAnimVtableIndex])(character);
+                return reinterpret_cast<GetSkeletonAnimFn>(getSkeletonAnimRaw)(character);
             },
             skeletonAnim,
             reason) ||
-        !skeletonAnim ||
-        !CoopRuntimeGuards::IsLikelyRuntimeCppObject(skeletonAnim, sizeof(void*)))
+        !skeletonAnim)
     {
         if (reason && reason->empty())
             *reason = "missing_skeleton_anim";
         return false;
     }
 
-    void** skeletonVtable = *reinterpret_cast<void***>(skeletonAnim);
-    if (!CoopRuntimeGuards::IsReadableRuntimePointer(
-            skeletonVtable,
-            (kSkeletonSetDesiredMotionParamVtableIndex + 1) * sizeof(void*)) ||
-        !CoopRuntimeGuards::IsExecutableRuntimePointer(
-            skeletonVtable[kSkeletonSetDesiredMotionParamVtableIndex]))
+    void* const* skeletonVtable = nullptr;
+    void* setDesiredMotionRaw = nullptr;
+    if (!CoopRuntimeGuards::TryReadRuntimeValue(
+            reinterpret_cast<void* const* const*>(skeletonAnim),
+            skeletonVtable) ||
+        !skeletonVtable ||
+        !CoopRuntimeGuards::TryReadRuntimeValue(
+            &skeletonVtable[kSkeletonSetDesiredMotionParamVtableIndex],
+            setDesiredMotionRaw) ||
+        !CoopRuntimeGuards::IsRuntimePointerInLoadedModule(setDesiredMotionRaw))
     {
         if (reason)
             *reason = "invalid_skeleton_vtable";
@@ -5082,8 +5110,7 @@ bool ModMain::ApplyRemotePlayerMotionParams(
     }
 
     using SetDesiredMotionParamFn = void (*)(void*, int, float, float);
-    const auto setDesiredMotionParam = reinterpret_cast<SetDesiredMotionParamFn>(
-        skeletonVtable[kSkeletonSetDesiredMotionParamVtableIndex]);
+    const auto setDesiredMotionParam = reinterpret_cast<SetDesiredMotionParamFn>(setDesiredMotionRaw);
     return TryGuardedVoidCall(
         "remote player motion SetDesiredMotionParams",
         [skeletonAnim, setDesiredMotionParam, travelSpeed, travelAngle, frameTime]()
