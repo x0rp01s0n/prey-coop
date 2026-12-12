@@ -64,6 +64,7 @@ class ArkNoteComponent;
 class ArkAudioLogComponent;
 class ArkEmailComponent;
 class ArkRosterComponent;
+class CArkCharacterStatus;
 class ArkDoor;
 class ArkInteractiveScreen;
 class ArkStationWorldUI;
@@ -1730,6 +1731,7 @@ public:
     void OnLocalStoryUtilityStateChanged(ArkUtilityComponent* component, uint16_t eventKind, uint64_t id, bool value, bool changed, const char* reason);
     void OnLocalStoryReadableCollected(void* component, uint16_t eventKind, uint64_t id, bool changed, const char* reason);
     void OnLocalStoryRosterStateChanged(ArkRosterComponent* component, uint16_t eventKind, uint64_t id, bool changed, const char* reason);
+    void OnLocalStoryRosterStatusNotified(uint64_t id, const CArkCharacterStatus* status);
     void SetRemoteDoorTraversalPhysics(ArkDoor* door, bool open, const char* reason);
     bool TryGetAutomaticDoorOccupancy(ArkDoor* door, bool& occupied) const;
     bool ShouldDeferAutomaticDoorClose(ArkDoor* door) const;
@@ -2064,6 +2066,7 @@ private:
     bool TryReadLocalBoolGameToken(int tokenId, bool& value) const;
     size_t RefreshLockdownTransitionDoorsAfterReboot();
     void FlushPendingStoryEvents();
+    void SeedCommittedStoryRosterDeathsFromLocalRoster();
     void HandleStoryEvent(const CoopProtocol::StoryEventPacket& packet);
     void HandleAreaObjectEvent(const CoopProtocol::AreaObjectEventPacket& packet, uint64_t& doorOpenConfirmationGuid);
     void ResetStoryEventState(const char* lastEvent);
@@ -3334,6 +3337,7 @@ private:
     std::string m_lastStoryEvent = "-";
     std::unordered_set<uint64_t> m_appliedStoryEventIds;
     std::unordered_map<uint64_t, uint32_t> m_storyRemoteEventCounts;
+    std::unordered_set<uint64_t> m_committedStoryRosterDeaths;
     bool m_mirroringCookIntro = false;
     bool m_cookIntroStartedByRemote = false;
     std::unordered_set<uint16_t> m_cookIntroLocalNodesFired;

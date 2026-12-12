@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise travel-safe story routing with stubbed engine and transport calls."""
+"""Exercise travel-safe story routing, access grants, Cargo journal, and native roster deaths with engine stubs."""
 
 import os
 from pathlib import Path
@@ -21,7 +21,13 @@ def main():
     cargo_ids = section("constexpr char kCargoBayLevel[]", "constexpr uint64_t kCoopMainLiftOutageRemoteEventId")
     voice_ids = section("static constexpr uint64_t kDeepStorageVoiceUnlockEventId", "\n\n")
     access = section("bool IsSharedAccessGrant(", "bool IsReliableTransferStartPayload(")
+    dead_state = section("static bool IsStoryRosterDead(", "static void ArkRosterComponent_GivePassword_Hook(")
+    roster_notice = section("void ModMain::SeedCommittedStoryRosterDeathsFromLocalRoster(", "void ModMain::RestoreLiveExamWeaverBinding(")
+    application = section("        if (packet.eventKind == CoopProtocol::kStoryEventRosterKilled)\n        {",
+                          "        bool before = false;")
     coalescing = section("bool IsSupersedableStoryPacket(", "ReliableSemanticKey BuildReliableSemanticKey(")
+    send_story_actual = section("bool ModMain::SendStoryEventTo(", "bool ModMain::SendAreaObjectEventTo(").replace(
+        "bool ModMain::SendStoryEventTo(", "bool ModMain::SendStoryEventToActual(", 1)
     journal = section("bool ModMain::IsTrackedTimedObjective(",
                       "void ModMain::OnDeepStorageAlexStarted()")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
@@ -299,6 +305,42 @@ bool TryGuardedVoidCall(const char*, Func&& func, std::string* reason = nullptr)
     func();
     return true;
 }
+enum class EArkVitalSign { NoLifeSigns, Conscious };
+struct CArkCharacterStatus
+{
+    uint64_t m_id = 1;
+    bool m_bIsAlive = true;
+    EArkVitalSign m_vitalSign = EArkVitalSign::Conscious;
+};
+struct ArkRosterComponent
+{
+    std::vector<CArkCharacterStatus> m_characterStatus{CArkCharacterStatus{1, true, EArkVitalSign::Conscious}};
+    const CArkCharacterStatus* GetCharacterStatus(uint64_t id) const
+    {
+        for (const auto& entry : m_characterStatus)
+        {
+            if (entry.m_id == id)
+                return &entry;
+        }
+        return nullptr;
+    }
+    CArkCharacterStatus* FindMutable(uint64_t id)
+    {
+        for (auto& entry : m_characterStatus)
+        {
+            if (entry.m_id == id)
+                return &entry;
+        }
+        return nullptr;
+    }
+    void KillCharacter(uint64_t id);
+};
+struct ArkPlayer
+{
+    struct { std::unique_ptr<ArkRosterComponent> m_pRosterComponent = std::make_unique<ArkRosterComponent>(); } m_playerComponent;
+    static ArkPlayer* GetInstancePtr() { static ArkPlayer player; return &player; }
+};
+
 template <typename T>
 bool TryReadRuntimeValue(const T* ptr, T& outValue)
 {
@@ -756,6 +798,9 @@ struct ModMain
     bool applySucceeds = true;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
+    uint32_t resolvedHostAddress = 99;
+    uint16_t resolvedHostPort = 27015;
+    bool hostEndpointResolvable = true;
     uint32_t m_localWorldEpoch = 6;
     uint32_t m_cargoBayExitReplayEpoch = 0;
     uint64_t m_localLevelId = 0;
@@ -765,6 +810,7 @@ struct ModMain
     uint32_t m_storyRevision = 0;
     uint32_t m_reentrantStoryEventSkips = 0;
     uint32_t m_storyEventFailures = 0;
+    uint32_t m_sentStoryEventPackets = 0;
     uint32_t m_receivedStoryEventPackets = 0;
     uint32_t m_droppedStoryEventPackets = 0;
     uint32_t m_duplicateStoryEventPackets = 0;
@@ -794,6 +840,7 @@ struct ModMain
     std::set<uint64_t> m_appliedStoryEventIds;
     struct PendingStoryEvent { StoryEventPacket packet; bool keepUntilArea = false; uint16_t retryCount = 0; };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
+    std::set<uint64_t> m_committedStoryRosterDeaths;
     uint16_t m_activePendingStoryRetryCount = 0;
     std::vector<StoryEventPacket> sent;
     std::vector<StoryEventPacket> nativeApply;
@@ -809,6 +856,7 @@ struct ModMain
     std::vector<std::pair<uint16_t, uint64_t>> observedResponseUsages;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
     std::vector<uint32_t> queuedAddresses;
+    std::vector<uint16_t> queuedPorts;
     std::map<int, bool> mockBoolTokens;
     ArkObjectiveComponent& objectives = objective;
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
@@ -883,6 +931,14 @@ struct ModMain
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
     uint64_t GetLocalAccountToken() const { return 42; }
+    bool ResolveSessionHostEndpoint(uint32_t& address, uint16_t& port) const
+    {
+        if (!hostEndpointResolvable)
+            return false;
+        address = resolvedHostAddress;
+        port = resolvedHostPort;
+        return true;
+    }
     ArkLevelTransitionDoor* QueryLevelTransitionDoor(IEntity& entity) const { return entity.door; }
     bool TryReadLocalBoolGameToken(int tokenId, bool& value) const
     {
@@ -913,10 +969,12 @@ struct ModMain
         sent.push_back(p);
         return true;
     }
-    bool QueueReliablePayloadToEndpoint(uint16_t, const void*, uint16_t, uint32_t address, uint16_t,
+    bool SendStoryEventToActual(const StoryEventPacket&, uint32_t, uint16_t, const char*);
+    bool QueueReliablePayloadToEndpoint(uint16_t, const void*, uint16_t, uint32_t address, uint16_t port,
         uint64_t, const char*)
     {
         queuedAddresses.push_back(address);
+        queuedPorts.push_back(port);
         return true;
     }
     bool QueueLocalStoryEventForHook(uint16_t, uint64_t, int32_t, uint16_t, const char*,
@@ -925,15 +983,43 @@ struct ModMain
     void HandleStoryEvent(const StoryEventPacket&);
     void DispatchStoryEvent(PacketType, const uint8_t*, uint16_t);
     bool RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket&) const;
-    void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
+    void RelayTravelSafeStory(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
+    void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket& p, const RemotePeerSession& s)
+    {
+        RelayTravelSafeStory(p, s);
+    }
     size_t RefreshLockdownTransitionDoorsAfterReboot();
     void FlushPendingStoryEvents();
+    void SeedCommittedStoryRosterDeathsFromLocalRoster();
+    void OnLocalStoryRosterStatusNotified(uint64_t, const CArkCharacterStatus*);
+    bool ApplyRosterDeath(const StoryEventPacket&, std::string&);
     void EndCoopLoadGuardCoralCleanup(bool loadFailed);
     void EndCoopLoadGuardStoryCleanup(bool loadFailed);
     void EndCoopLoadGuardLevelUpdate(const std::string& nextLevelName);
     void ApplyRemoveRemotePeerEndpointState();
 };
 ModMain* gMod = nullptr;
+ModMain* activeRosterObserver = nullptr;
+void ArkRosterComponent::KillCharacter(uint64_t id)
+{
+    if (auto* entry = FindMutable(id))
+    {
+        entry->m_bIsAlive = false;
+        if (activeRosterObserver)
+            activeRosterObserver->OnLocalStoryRosterStatusNotified(id, entry);
+        entry->m_vitalSign = EArkVitalSign::NoLifeSigns;
+        if (activeRosterObserver)
+            activeRosterObserver->OnLocalStoryRosterStatusNotified(id, entry);
+    }
+}
+""" + dead_state + roster_notice + r"""
+bool ModMain::ApplyRosterDeath(const StoryEventPacket& packet, std::string& detail)
+{
+    std::string reason;
+    auto* component = ArkPlayer::GetInstancePtr()->m_playerComponent.m_pRosterComponent.get();
+""" + application + r"""
+    return false;
+}
 void IFlowGraph::ActivatePort(SFlowAddress addr, SFlowSystemVoid)
 {
     if (isCargoDoorGraph)
@@ -968,7 +1054,7 @@ void HookArkInteractiveObjectActivate::InvokeOrig(void*, bool, bool, bool)
         sawApplyingRemoteArea = activeTestMod->m_applyingRemoteAreaObjectEvent;
     }
 }
-""" + voice_box_pred + coral_topic_filter + gathering_echoes_filter + journal + send + coral + gathering_echoes + broadcast + remote_send + flow_hook + activate_remote_event + deep_storage_plot + alex_started + r"""
+""" + send_story_actual + voice_box_pred + coral_topic_filter + gathering_echoes_filter + journal + send + coral + gathering_echoes + broadcast + remote_send + flow_hook + activate_remote_event + deep_storage_plot + alex_started + r"""
 """ + load_guard_begin + r"""
     }
     m_saveLoadGuardActive = true;
@@ -1067,7 +1153,7 @@ bool ModMain::RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket& packe
     return false;
 }
 
-void ModMain::RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket& packet, const RemotePeerSession& sender)
+void ModMain::RelayTravelSafeStory(const CoopProtocol::ReliableEnvelopePacket& packet, const RemotePeerSession& sender)
 {
     const auto* sourcePeer = &sender;
     const auto fromAddress = sender.address;
@@ -1111,13 +1197,14 @@ int main()
     constexpr auto wireKind = static_cast<uint16_t>(PacketType::StoryEvent);
     constexpr uint64_t exterior = 11;
     constexpr uint64_t labs = 22;
-    const std::tuple<uint16_t, uint64_t, const char*> grants[] = {
+    const std::tuple<uint16_t, uint64_t, const char*> sharedEvents[] = {
         {kStoryEventGrantKeycard, 844024417264850262ULL, ""},
         {kStoryEventGrantKeycode, 761057047999439940ULL, "0197"},
         {kStoryEventRosterPassword, 761057047963313144ULL, ""},
+        {kStoryEventRosterKilled, 1, ""},
     };
 
-    for (const auto& [kind, id, code] : grants)
+    for (const auto& [kind, id, code] : sharedEvents)
     {
         ModMain source;
         source.m_localLevelId = exterior;
@@ -1159,18 +1246,21 @@ int main()
         assert(!observer.RetireDuringLoad(envelope));
         observer.queuedAddresses.clear();
         observer.m_remotePeers.push_back({1, sender});
-        observer.RelaySharedAccessGrant(envelope, sender);
+        observer.RelayTravelSafeStory(envelope, sender);
         assert(observer.queuedAddresses == std::vector<uint32_t>{12});
-        // A global shared access grant must still relay even when the sender's levelName is unknown/empty.
+        // A global shared access grant or roster death must still relay even when the sender's levelName is unknown/empty.
         observer.queuedAddresses.clear();
         const RemotePeerSession unknownLevelSender{11, 1, 6, false, 0, 1, "unknown"};
         observer.RelaySharedAccessGrant(envelope, unknownLevelSender);
         assert(observer.queuedAddresses == std::vector<uint32_t>{12});
+
+        // Defer during active native area transition load.
         observer.m_arkLevelTransitionLoadActive = true;
         observer.m_saveLoadGuardActive = true;
         observer.m_pendingPostLoadResync = true;
         observer.DispatchStoryEvent(PacketType::StoryEvent, envelope.payload, envelope.payloadSize);
-        assert(observer.m_lastStoryEvent == "deferred_access_grant_during_area_load");
+        assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
+            ? "deferred_roster_death_during_area_load" : "deferred_access_grant_during_area_load"));
         observer.FlushPendingStoryEvents();
         assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 1);
         observer.m_arkLevelTransitionLoadActive = false;
@@ -1185,25 +1275,67 @@ int main()
         observer.FlushPendingStoryEvents();
         assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 2);
 
-        // Live shared access grants arriving when !loading && !IsGameReady() must defer, not drop.
-        ++later.eventId;
-        gameReady = false;
-        observer.HandleStoryEvent(later);
+        // Defer during post-area-transition window (!m_arkLevelTransitionLoadActive && m_pendingPostLoadResync)
+        // AND while !IsGameReady(), instead of dropping permanently.
+        auto postTransition = later;
+        ++postTransition.eventId;
+        observer.m_saveLoadGuardActive = false;
+        observer.m_arkLevelTransitionLoadActive = false;
+        observer.m_pendingPostLoadResync = true;
+        observer.HandleStoryEvent(postTransition);
         assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 2);
-        assert(observer.m_lastStoryEvent == "deferred_access_grant_during_area_load");
-        gameReady = true;
+        assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
+            ? "deferred_roster_death_during_area_load" : "deferred_access_grant_during_area_load"));
+        observer.FlushPendingStoryEvents();
+        assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 2);
+        observer.m_pendingPostLoadResync = false;
         observer.FlushPendingStoryEvents();
         assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 3);
 
+        gameReady = false;
+        auto notReadyYet = postTransition;
+        ++notReadyYet.eventId;
+        observer.HandleStoryEvent(notReadyYet);
+        assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 3);
+        assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
+            ? "deferred_roster_death_during_area_load" : "deferred_access_grant_during_area_load"));
+        observer.FlushPendingStoryEvents();
+        assert(observer.m_pendingStoryEvents.size() == 1 && observer.nativeApply.size() == 3);
+        gameReady = true;
+        observer.FlushPendingStoryEvents();
+        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 4);
+
+        size_t expectedApplied = 4;
+        if (kind == kStoryEventRosterKilled)
+        {
+            // Simultaneous batch deaths of distinct crew members (e.g. Dahl Cargo Bay timeout) must all stay queued.
+            gameReady = false;
+            for (uint64_t crewOffset = 100; crewOffset < 107; ++crewOffset)
+            {
+                auto batchDeath = notReadyYet;
+                batchDeath.eventId = ++notReadyYet.eventId;
+                batchDeath.targetId = crewOffset;
+                observer.HandleStoryEvent(batchDeath);
+            }
+            assert(observer.m_pendingStoryEvents.size() == 7 && observer.nativeApply.size() == 4);
+            gameReady = true;
+            observer.FlushPendingStoryEvents();
+            assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 11);
+            expectedApplied = 11;
+        }
+
+        // Drop during genuine save load (m_saveLoadGuardActive && !m_arkLevelTransitionLoadActive) and on rewind.
+        later = notReadyYet;
         ++later.eventId;
         observer.m_saveLoadGuardActive = true;
         observer.HandleStoryEvent(later);
-        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == 3);
-        assert(observer.m_lastStoryEvent == "drop_access_grant_during_save_load");
+        assert(observer.m_pendingStoryEvents.empty() && observer.nativeApply.size() == expectedApplied);
+        assert(observer.m_lastStoryEvent == (kind == kStoryEventRosterKilled
+            ? "drop_roster_death_during_save_load" : "drop_access_grant_during_save_load"));
         observer.m_saveLoadGuardActive = false;
         ++observer.m_localWorldEpoch;
         observer.HandleStoryEvent(later); // Event from an old world after rewind.
-        assert(observer.nativeApply.size() == 3);
+        assert(observer.nativeApply.size() == expectedApplied);
 
         source.m_saveLoadGuardActive = true;
         assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "save restore"));
@@ -1221,9 +1353,28 @@ int main()
         assert(!source.QueueLocalStoryEventForHook(kind, id, 1, 0, "remote replay"));
     }
 
+    // Client SendStoryEventTo must route through the resolved session Host endpoint (3+ player safety).
+    {
+        ModMain client;
+        client.m_networkMode = CoopNetworkMode::Client;
+        client.resolvedHostAddress = 777;
+        client.resolvedHostPort = 27016;
+        StoryEventPacket packet = {};
+        packet.eventKind = kStoryEventRosterKilled;
+        packet.targetId = 1;
+        packet.count = 1;
+        assert(client.SendStoryEventToActual(packet, 123, 9999, "story send"));
+        assert(client.queuedAddresses == std::vector<uint32_t>{777});
+        assert(client.queuedPorts == std::vector<uint16_t>{27016});
+        assert(client.m_sentStoryEventPackets == 1);
+        client.hostEndpointResolvable = false;
+        assert(!client.SendStoryEventToActual(packet, 123, 9999, "story send"));
+        assert(client.m_sentStoryEventPackets == 1);
+    }
+
     ModMain mod;
     for (const auto kind : {kStoryEventGrantFabricationPlan, kStoryEventRosterDiscovered,
-            kStoryEventRosterKilled, kStoryEventUtilityHidden, kStoryEventConversationStatus,
+            kStoryEventUtilityHidden, kStoryEventConversationStatus,
             kStoryEventResponseUsed, kStoryEventRemoteEvent})
         assert(!mod.QueueLocalStoryEventForHook(kind, 123, 1, 0, "unrelated story action"));
     mod.sameAreaReady = true;
@@ -1833,7 +1984,7 @@ int main()
         envelope.payloadSize = sizeof(packet);
         std::memcpy(envelope.payload, &packet, sizeof(packet));
         router.m_remotePeers.push_back({1, sender});
-        router.RelaySharedAccessGrant(envelope, sender);
+        router.RelayTravelSafeStory(envelope, sender);
         assert(router.queuedAddresses == std::vector<uint32_t>{12});
 
         receiver.FlushPendingStoryEvents();
@@ -2393,6 +2544,81 @@ int main()
             hostInLobby.nativeApply.empty() &&
             hostInLobby.m_lastStoryEvent == "skip_live_exam_entered_other_area");
     }
+
+    // The authored nodes set vital signs and alive separately. Neither field alone commits a death.
+    ModMain rosterObserver;
+    activeRosterObserver = &rosterObserver;
+    auto& roster = *ArkPlayer::GetInstancePtr()->m_playerComponent.m_pRosterComponent;
+    roster.m_characterStatus = {
+        CArkCharacterStatus{1, true, EArkVitalSign::Conscious},
+        CArkCharacterStatus{2, false, EArkVitalSign::NoLifeSigns},
+    };
+    auto& status = roster.m_characterStatus[0];
+    const auto notify = [&] { rosterObserver.OnLocalStoryRosterStatusNotified(status.m_id, &status); };
+    status.m_vitalSign = EArkVitalSign::NoLifeSigns;
+    notify();
+    assert(rosterObserver.sent.empty());
+    status.m_bIsAlive = false;
+    notify();
+    notify();
+    assert(rosterObserver.sent.size() == 1 && rosterObserver.sent.front().eventKind == kStoryEventRosterKilled);
+
+    status = CArkCharacterStatus{1, true, EArkVitalSign::Conscious};
+    notify();
+    status.m_bIsAlive = false;
+    notify();
+    assert(rosterObserver.sent.size() == 1);
+    rosterObserver.m_saveLoadGuardActive = true;
+    status.m_vitalSign = EArkVitalSign::NoLifeSigns;
+    notify();
+    rosterObserver.m_saveLoadGuardActive = false;
+    CArkCharacterStatus unrelatedStatus = status;
+    rosterObserver.OnLocalStoryRosterStatusNotified(status.m_id, &unrelatedStatus);
+    rosterObserver.OnLocalStoryRosterStatusNotified(0, &status);
+    rosterObserver.OnLocalStoryRosterStatusNotified(status.m_id, nullptr);
+    assert(rosterObserver.sent.size() == 1);
+
+    // A partial local write isn't "already dead"; native KillCharacter completes it without an echo.
+    status.m_vitalSign = EArkVitalSign::Conscious;
+    const auto death = rosterObserver.sent.front();
+    rosterObserver.m_applyingRemoteStoryEvent = true;
+    std::string detail;
+    assert(rosterObserver.ApplyRosterDeath(death, detail) && detail == "applied_roster_killed");
+    assert(IsStoryRosterDead(status));
+    assert(rosterObserver.ApplyRosterDeath(death, detail) && detail == "already_roster_killed");
+    rosterObserver.m_applyingRemoteStoryEvent = false;
+    notify();
+    assert(rosterObserver.sent.size() == 1);
+
+    status = CArkCharacterStatus{1, true, EArkVitalSign::Conscious};
+    notify();
+    roster.KillCharacter(status.m_id);
+    assert(rosterObserver.sent.size() == 2);
+
+    // Seeding on save-load completion prevents spurious broadcasts for already-dead crew when
+    // NotifyListeners fires later (e.g., corpse discovery or security tracking), while still
+    // broadcasting live deaths of living characters and resurrected characters after save rewind.
+    roster.m_characterStatus = {
+        CArkCharacterStatus{1, true, EArkVitalSign::Conscious},     // Resurrected in loaded save!
+        CArkCharacterStatus{2, false, EArkVitalSign::NoLifeSigns},  // Already dead in loaded save!
+        CArkCharacterStatus{3, true, EArkVitalSign::Conscious},     // Living in loaded save!
+    };
+    rosterObserver.sent.clear();
+    rosterObserver.SeedCommittedStoryRosterDeathsFromLocalRoster();
+    assert(rosterObserver.m_committedStoryRosterDeaths.count(2) == 1);
+    assert(rosterObserver.m_committedStoryRosterDeaths.count(1) == 0);
+    assert(rosterObserver.m_committedStoryRosterDeaths.count(3) == 0);
+    // Corpse discovery / tracking triggers NotifyListeners on already-dead crew #2 -> must NOT broadcast.
+    rosterObserver.OnLocalStoryRosterStatusNotified(2, &roster.m_characterStatus[1]);
+    assert(rosterObserver.sent.empty());
+    // Resurrected crew #1 killed live -> MUST broadcast.
+    roster.KillCharacter(1);
+    assert(rosterObserver.sent.size() == 1 && rosterObserver.sent.back().targetId == 1);
+    // Living crew #3 killed live -> MUST broadcast once.
+    roster.KillCharacter(3);
+    assert(rosterObserver.sent.size() == 2 && rosterObserver.sent.back().targetId == 3);
+    rosterObserver.OnLocalStoryRosterStatusNotified(3, &roster.m_characterStatus[2]);
+    assert(rosterObserver.sent.size() == 2);
 
     ModMain timerOwner;
     ModMain timerObserver;
@@ -3529,7 +3755,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, Cargo arrival/early exit, reactor completion, Cook regulator, unique Coral scans, Gathering Echoes, Deep Storage voice lock/lockdown/Data Vault, Cook intro, timed outcomes, oxygen world state, and rewind passed")
+    print("Story routing: shared access, native roster deaths, native travel, Cargo arrival/early exit, reactor completion, Cook regulator, unique Coral scans, Gathering Echoes, Deep Storage voice lock/lockdown/Data Vault, Cook intro, timed outcomes, oxygen world state, and rewind passed")
 
 
 if __name__ == "__main__":

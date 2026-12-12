@@ -3621,12 +3621,18 @@ bool IsSharedOxygenWorldState(uint16_t eventKind, uint64_t targetId, int32_t cou
 bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint16_t flags = 0)
 {
     return IsSharedAccessGrant(eventKind, targetId, count) ||
+        (targetId != 0 && count == 1 && eventKind == CoopProtocol::kStoryEventRosterKilled) ||
         IsDeepStorageLockdown(eventKind, targetId, count, flags) ||
         IsDataVaultRelease(eventKind, targetId, flags) ||
         IsSharedTimedJournal(eventKind, flags) ||
         IsSharedOxygenWorldState(eventKind, targetId, count) ||
         (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId)) ||
         (eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && count == 1 && GatheringEchoesSampleBit(targetId));
+}
+
+bool IsCrossAreaStoryEvent(const CoopProtocol::StoryEventPacket& packet)
+{
+    return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
 }
 
 constexpr uint64_t HashNormalizedLevelName(std::string_view levelName)
@@ -3819,7 +3825,7 @@ bool IsTravelSafeStoryPayload(uint16_t payloadType, const void* payload, uint16_
         return false;
     CoopProtocol::StoryEventPacket packet = {};
     std::memcpy(&packet, payload, sizeof(packet));
-    return IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags) ||
+    return IsCrossAreaStoryEvent(packet) ||
         IsCargoBayEarlyExitStoryEvent(packet) ||
         IsReactorCompletionStoryEvent(packet) ||
         IsCookRegulatorStoryEvent(packet) ||
@@ -8398,7 +8404,7 @@ static auto s_hookArkEmailComponentGiveData = ArkEmailComponent::FGiveData.MakeH
 static auto s_hookArkEmailComponentGiveDownload = ArkEmailComponent::FGiveDownload.MakeHook();
 static auto s_hookArkRosterComponentGivePassword = ArkRosterComponent::FGivePassword.MakeHook();
 static auto s_hookArkRosterComponentSetCharacterWasDiscovered = ArkRosterComponent::FSetCharacterWasDiscovered.MakeHook();
-static auto s_hookArkRosterComponentKillCharacter = ArkRosterComponent::FKillCharacter.MakeHook();
+static auto s_hookArkCharacterStatusNotifyListeners = CArkCharacterStatus::FNotifyListeners.MakeHook();
 static auto s_hookArkDoorOpen = ArkDoor::FOpen.MakeHook();
 static auto s_hookArkDoorPostSerialize = ArkDoor::FPostSerialize.MakeHook();
 static auto s_hookArkDoorPostInit = ArkDoor::FPostInit.MakeHook();
@@ -23022,7 +23028,12 @@ static bool TryReadStoryRosterDiscoveredState(
         reason);
 }
 
-static bool TryReadStoryRosterAliveState(
+static bool IsStoryRosterDead(const CArkCharacterStatus& status)
+{
+    return !status.m_bIsAlive && status.m_vitalSign == EArkVitalSign::NoLifeSigns;
+}
+
+static bool TryReadStoryRosterDeadState(
     ArkRosterComponent* component,
     uint64_t characterId,
     bool& value,
@@ -23037,7 +23048,7 @@ static bool TryReadStoryRosterAliveState(
         [component, characterId]()
         {
             const CArkCharacterStatus* status = component->GetCharacterStatus(characterId);
-            return status && status->m_bIsAlive;
+            return status && IsStoryRosterDead(*status);
         },
         value,
         reason);
@@ -23088,24 +23099,20 @@ static void ArkRosterComponent_SetCharacterWasDiscovered_Hook(
             "ArkRosterComponent::SetCharacterWasDiscovered");
 }
 
-static void ArkRosterComponent_KillCharacter_Hook(ArkRosterComponent* component, const uint64_t characterId)
+static void ArkCharacterStatus_NotifyListeners_Hook(CArkCharacterStatus* status)
 {
-    bool before = true;
-    bool after = true;
-    std::string reason;
-    TryReadStoryRosterAliveState(component, characterId, before, "story roster alive before KillCharacter", &reason);
-
-    s_hookArkRosterComponentKillCharacter.InvokeOrig(component, characterId);
-
-    TryReadStoryRosterAliveState(component, characterId, after, "story roster alive after KillCharacter", &reason);
-
-    if (gMod && component)
-        gMod->OnLocalStoryRosterStateChanged(
-            component,
-            CoopProtocol::kStoryEventRosterKilled,
+    uint64_t characterId = 0;
+    if (status)
+    {
+        TryGuardedCall(
+            "story roster status m_id before NotifyListeners",
+            [status]() { return status->m_id; },
             characterId,
-            before && !after,
-            "ArkRosterComponent::KillCharacter");
+            nullptr);
+    }
+    s_hookArkCharacterStatusNotifyListeners.InvokeOrig(status);
+    if (gMod && status && characterId != 0)
+        gMod->OnLocalStoryRosterStatusNotified(characterId, status);
 }
 
 static bool TryReadStoryObjectiveState(
@@ -28505,6 +28512,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     {
         ResetObjectiveTimers();
         m_pendingStoryEvents.clear();
+        SeedCommittedStoryRosterDeathsFromLocalRoster();
         m_activePendingStoryRetryCount = 0;
         ResetDeepStoragePlot();
         m_storyRemoteEventCounts.erase(kDeepStorageVoiceUnlockEventId);
@@ -33957,7 +33965,7 @@ void ModMain::InitHooks()
         s_hookArkEmailComponentGiveDownload.SetHookFunc(&ArkEmailComponent_GiveDownload_Hook);
         s_hookArkRosterComponentGivePassword.SetHookFunc(&ArkRosterComponent_GivePassword_Hook);
         s_hookArkRosterComponentSetCharacterWasDiscovered.SetHookFunc(&ArkRosterComponent_SetCharacterWasDiscovered_Hook);
-        s_hookArkRosterComponentKillCharacter.SetHookFunc(&ArkRosterComponent_KillCharacter_Hook);
+        s_hookArkCharacterStatusNotifyListeners.SetHookFunc(&ArkCharacterStatus_NotifyListeners_Hook);
         s_hookArkObjectiveComponentAssignObjective.SetHookFunc(&ArkObjectiveComponent_AssignObjective_Hook);
         s_hookArkObjectiveComponentUnassignObjective.SetHookFunc(&ArkObjectiveComponent_UnassignObjective_Hook);
         s_hookArkObjectiveComponentCompleteObjective.SetHookFunc(&ArkObjectiveComponent_CompleteObjective_Hook);
@@ -55154,6 +55162,10 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_storyRemoteEventCounts.clear();
     ResetObjectiveTimers();
     m_pendingStoryEvents.clear();
+    if (!m_saveLoadGuardActive && !m_pendingPostLoadResync && !m_arkLevelTransitionLoadActive)
+        SeedCommittedStoryRosterDeathsFromLocalRoster();
+    else
+        m_committedStoryRosterDeaths.clear();
     m_activePendingStoryRetryCount = 0;
     m_mirroringCookIntro = false;
     m_cookIntroStartedByRemote = false;
@@ -62249,6 +62261,12 @@ bool ModMain::SendEnemyMannequinActionTo(
 
 bool ModMain::SendStoryEventTo(const CoopProtocol::StoryEventPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix)
 {
+    if (m_networkMode == CoopNetworkMode::Client &&
+        !ResolveSessionHostEndpoint(address, port))
+    {
+        return false;
+    }
+
     if (!SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::StoryEvent), &packet, sizeof(packet), address, port, failurePrefix))
         return false;
 
@@ -63550,8 +63568,7 @@ void ModMain::OnLocalStoryRosterStateChanged(
         return;
 
     if (eventKind != CoopProtocol::kStoryEventRosterPassword &&
-        eventKind != CoopProtocol::kStoryEventRosterDiscovered &&
-        eventKind != CoopProtocol::kStoryEventRosterKilled)
+        eventKind != CoopProtocol::kStoryEventRosterDiscovered)
     {
         m_lastStoryEvent =
             "story_event_skip_unknown_roster_kind_" + std::to_string(eventKind) +
@@ -63560,6 +63577,85 @@ void ModMain::OnLocalStoryRosterStateChanged(
     }
 
     QueueLocalStoryEventForHook(eventKind, id, 1, 0, reason);
+}
+
+void ModMain::SeedCommittedStoryRosterDeathsFromLocalRoster()
+{
+    m_committedStoryRosterDeaths.clear();
+    if (!IsGameReady())
+        return;
+
+    std::vector<uint64_t> deadCharacterIds;
+    bool seeded = false;
+    std::string reason;
+    if (!TryGuardedCall(
+            "seed committed story roster deaths",
+            [&deadCharacterIds]()
+            {
+                const ArkPlayer* player = ArkPlayer::GetInstancePtr();
+                const ArkRosterComponent* roster =
+                    player ? player->m_playerComponent.m_pRosterComponent.get() : nullptr;
+                if (!roster)
+                    return false;
+                for (const CArkCharacterStatus& status : roster->m_characterStatus)
+                {
+                    if (status.m_id != 0 && IsStoryRosterDead(status))
+                        deadCharacterIds.push_back(status.m_id);
+                }
+                return true;
+            },
+            seeded,
+            &reason) ||
+        !seeded)
+    {
+        return;
+    }
+
+    for (const uint64_t id : deadCharacterIds)
+        m_committedStoryRosterDeaths.insert(id);
+}
+
+void ModMain::OnLocalStoryRosterStatusNotified(uint64_t id, const CArkCharacterStatus* status)
+{
+    if (id == 0 || !status || m_networkMode == CoopNetworkMode::Off || m_saveLoadGuardActive ||
+        m_pendingPostLoadResync || m_arkLevelTransitionLoadActive)
+        return;
+
+    bool ownedByLocalRoster = false;
+    bool dead = false;
+    std::string reason;
+    if (!TryGuardedCall(
+            "story roster status notify check",
+            [id, status, &dead]()
+            {
+                const ArkPlayer* player = ArkPlayer::GetInstancePtr();
+                const ArkRosterComponent* roster =
+                    player ? player->m_playerComponent.m_pRosterComponent.get() : nullptr;
+                if (!roster)
+                    return false;
+                const CArkCharacterStatus* ownedStatus = roster->GetCharacterStatus(id);
+                if (ownedStatus != status)
+                    return false;
+                dead = IsStoryRosterDead(*ownedStatus);
+                return true;
+            },
+            ownedByLocalRoster,
+            &reason) ||
+        !ownedByLocalRoster)
+    {
+        return;
+    }
+
+    // Both KillCharacter and authored flowgraph nodes notify as they set the two fields.
+    if (!dead)
+    {
+        m_committedStoryRosterDeaths.erase(id);
+        return;
+    }
+    if (m_committedStoryRosterDeaths.find(id) == m_committedStoryRosterDeaths.end() &&
+        (m_applyingRemoteStoryEvent || QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventRosterKilled, id, 1, 0, "native roster death")))
+        m_committedStoryRosterDeaths.insert(id);
 }
 
 void ModMain::RestoreLiveExamWeaverBinding()
@@ -71155,11 +71251,11 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
 
         if (packet.eventKind == CoopProtocol::kStoryEventRosterKilled)
         {
-            bool before = true;
-            bool after = true;
-            TryReadStoryRosterAliveState(component, packet.targetId, before, "story apply roster alive before", &reason);
-            if (!before)
+            bool dead = false;
+            TryReadStoryRosterDeadState(component, packet.targetId, dead, "story apply roster death before", &reason);
+            if (dead)
             {
+                m_committedStoryRosterDeaths.insert(packet.targetId);
                 detail = "already_roster_killed";
                 return true;
             }
@@ -71168,11 +71264,13 @@ bool ModMain::ApplyStoryEventMutation(const CoopProtocol::StoryEventPacket& pack
                 "story apply roster KillCharacter",
                 [component, &packet]() { component->KillCharacter(packet.targetId); },
                 &reason);
-            TryReadStoryRosterAliveState(component, packet.targetId, after, "story apply roster alive after", &reason);
-            detail = ok && !after
+            TryReadStoryRosterDeadState(component, packet.targetId, dead, "story apply roster death after", &reason);
+            if (ok && dead)
+                m_committedStoryRosterDeaths.insert(packet.targetId);
+            detail = ok && dead
                 ? "applied_roster_killed"
                 : "failed_roster_killed_" + StatusToken(reason.empty() ? std::string("-") : reason);
-            return ok && !after;
+            return ok && dead;
         }
 
         bool before = false;
@@ -71618,7 +71716,12 @@ void ModMain::HandleStoryEvent(
     const bool sharedTimedJournal = IsSharedTimedJournal(packet.eventKind, packet.flags);
     const bool sharedOxygenWorldState =
         IsSharedOxygenWorldState(packet.eventKind, packet.targetId, packet.count);
-    const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
+    const bool crossAreaStory = IsCrossAreaStoryEvent(packet);
+    const bool rosterDeath = crossAreaStory && packet.eventKind == CoopProtocol::kStoryEventRosterKilled;
+    const bool coralQuestScan =
+        packet.eventKind == CoopProtocol::kStoryEventCoralQuestScan && crossAreaStory;
+    const bool gatheringEchoesSample =
+        packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
     const bool reactorCompletion = IsReactorCompletionStoryEvent(packet);
     const bool cookRegulator = IsCookRegulatorStoryEvent(packet);
@@ -71681,13 +71784,13 @@ void ModMain::HandleStoryEvent(
         return;
     }
 
-    const bool gatheringEchoesSample =
-        packet.eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && crossAreaStory;
     const bool loading = m_saveLoadGuardActive || m_arkLevelTransitionLoadActive || m_pendingPostLoadResync;
-    if (travelSafeStory && loading && !m_arkLevelTransitionLoadActive)
+    const bool genuineSaveLoad = m_saveLoadGuardActive && !m_arkLevelTransitionLoadActive;
+    if (travelSafeStory && genuineSaveLoad)
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
+            rosterDeath ? "drop_roster_death_during_save_load" :
             sharedTimedJournal ? "drop_timed_journal_during_save_load" :
             sharedOxygenWorldState ? "drop_oxygen_world_state_during_save_load" :
             cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
@@ -71695,7 +71798,7 @@ void ModMain::HandleStoryEvent(
             cookRegulator ? "drop_cook_regulator_during_save_load" :
             gatheringEchoesSample ? "drop_gathering_echoes_sample_during_save_load" :
             journalUpdate ? "drop_journal_update_during_save_load" :
-            packet.eventKind == CoopProtocol::kStoryEventCoralQuestScan ? "drop_coral_quest_scan_during_save_load" :
+            coralQuestScan ? "drop_coral_quest_scan_during_save_load" :
             "drop_cross_area_story_during_save_load";
         return;
     }
@@ -71731,8 +71834,7 @@ void ModMain::HandleStoryEvent(
     }
 
     const bool defer =
-        ((sharedAccessGrant || sharedTimedJournal || sharedOxygenWorldState || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && loading) ||
-        ((sharedAccessGrant || sharedTimedJournal || sharedOxygenWorldState || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && !IsGameReady()) ||
+        ((sharedAccessGrant || rosterDeath || sharedTimedJournal || sharedOxygenWorldState || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && (loading || !IsGameReady())) ||
         (otherArea && keepUntilArea);
     if (defer)
     {
@@ -71769,6 +71871,7 @@ void ModMain::HandleStoryEvent(
 
         m_pendingStoryEvents.push_back({packet, keepUntilArea, 0});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
+            rosterDeath ? "deferred_roster_death_during_area_load" :
             sharedTimedJournal ? "deferred_timed_journal_during_area_load" :
             sharedOxygenWorldState ? "deferred_oxygen_world_state_during_area_load" :
             gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
