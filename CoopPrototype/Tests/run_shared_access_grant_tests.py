@@ -69,6 +69,7 @@ def main():
     dispatch_start = source.index("void ModMain::HandleReliablePayload(")
     dispatch_start = source.index("    case CoopProtocol::PacketType::StoryEvent:", dispatch_start)
     dispatch = source[dispatch_start:source.index("    case CoopProtocol::PacketType::AreaObjectEvent:", dispatch_start)]
+    refresh_doors = section("size_t ModMain::RefreshLockdownTransitionDoorsAfterReboot()", "void ModMain::FlushPendingStoryEvents()")
     flush = section("void ModMain::FlushPendingStoryEvents()", "void ModMain::HandleStoryEvent(")
     fixture = r"""
 #include "CoopProtocol.h"
@@ -246,6 +247,14 @@ bool TryGuardedVoidCall(const char*, Func&& func, std::string* = nullptr)
     func();
     return true;
 }
+template <typename T>
+bool TryReadRuntimeValue(const T* ptr, T& outValue)
+{
+    if (!ptr || failGuardedCalls)
+        return false;
+    outValue = *ptr;
+    return true;
+}
 bool TryReadStoryTaskState(const ArkObjectiveComponent* objectives, uint64_t, int& state, const char*, void*)
 {
     state = static_cast<int>(objectives->taskState);
@@ -376,9 +385,21 @@ bool FlowInputMatches(IFlowGraph&, int node, const char* port, const std::string
 {
     return node != 23 && std::string(port) == "task_Task" && value == std::to_string(kCargoBayEliminateTyphonTask);
 }
+struct ArkLevelTransitionDoor
+{
+    bool m_bInaccessible = true;
+    bool locked = true;
+    int refreshes = 0;
+    void SetInaccessible(bool value)
+    {
+        m_bInaccessible = value;
+        ++refreshes;
+    }
+};
 struct IEntityFlowGraphProxy
 {
     IFlowGraph* graph = nullptr;
+    ArkLevelTransitionDoor* door = nullptr;
     IFlowGraph* GetFlowGraph() { return graph; }
     IEntityFlowGraphProxy* GetProxy(int type) { return type == ENTITY_PROXY_FLOWGRAPH ? this : nullptr; }
 };
@@ -386,9 +407,38 @@ using IEntity = IEntityFlowGraphProxy;
 IFlowGraph cargoGraph;
 struct EntitySystem
 {
-    IEntityFlowGraphProxy proxy{&cargoGraph};
-    EntityId FindEntityByGuid(uint64_t guid) { return guid == kCargoBayLifeSupportDoor ? 7 : guid == kCargoBayTransitionsGraph ? 8 : 0; }
-    IEntity* GetEntity(EntityId id) { return id == 8 ? &proxy : nullptr; }
+    IEntityFlowGraphProxy proxy{&cargoGraph, nullptr};
+    std::map<uint64_t, EntityId> doorIds;
+    std::map<EntityId, IEntity> doorEntities;
+    EntityId nextDoorId = 100;
+    void ClearDoors()
+    {
+        doorIds.clear();
+        doorEntities.clear();
+        nextDoorId = 100;
+    }
+    void RegisterDoor(uint64_t guid, ArkLevelTransitionDoor* door)
+    {
+        const EntityId id = nextDoorId++;
+        doorIds[guid] = id;
+        doorEntities[id] = IEntity{nullptr, door};
+    }
+    EntityId FindEntityByGuid(uint64_t guid)
+    {
+        if (guid == kCargoBayLifeSupportDoor)
+            return 7;
+        if (guid == kCargoBayTransitionsGraph)
+            return 8;
+        const auto it = doorIds.find(guid);
+        return it != doorIds.end() ? it->second : INVALID_ENTITYID;
+    }
+    IEntity* GetEntity(EntityId id)
+    {
+        if (id == 8)
+            return &proxy;
+        const auto it = doorEntities.find(id);
+        return it != doorEntities.end() ? &it->second : nullptr;
+    }
 } entities;
 struct GameEnvironment
 {
@@ -507,6 +557,7 @@ struct ModMain
     bool m_loadControlNetworkPumpActive = false;
     bool replayingRemoteDialogue = false;
     bool sameAreaReady = false;
+    bool applySucceeds = true;
     uint16_t m_remotePort = 1;
     uint32_t m_remoteAddress = 1;
     uint32_t m_localWorldEpoch = 6;
@@ -548,6 +599,7 @@ struct ModMain
     std::vector<std::pair<uint16_t, uint64_t>> observedResponseUsages;
     std::vector<std::pair<int, RemotePeerSession>> m_remotePeers;
     std::vector<uint32_t> queuedAddresses;
+    std::map<int, bool> mockBoolTokens;
     ArkObjectiveComponent& objectives = objective;
     struct { void RecordStoryCommit(bool, const std::string&) {} } m_coverageDiscovery;
 
@@ -605,6 +657,15 @@ struct ModMain
     bool IsSessionGameplayReady() const { return sameAreaReady; }
     uint64_t CurrentHostSaveKeyHash() const { return save; }
     uint64_t GetLocalAccountToken() const { return 42; }
+    ArkLevelTransitionDoor* QueryLevelTransitionDoor(IEntity& entity) const { return entity.door; }
+    bool TryReadLocalBoolGameToken(int tokenId, bool& value) const
+    {
+        const auto it = mockBoolTokens.find(tokenId);
+        if (it == mockBoolTokens.end())
+            return false;
+        value = it->second;
+        return true;
+    }
     bool BuildStoryEventPacket(StoryEventPacket& p, uint16_t kind, uint64_t id, int32_t count,
         uint16_t flags, const char*, const char* text)
     {
@@ -639,6 +700,7 @@ struct ModMain
     void DispatchStoryEvent(PacketType, const uint8_t*, uint16_t);
     bool RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket&) const;
     void RelaySharedAccessGrant(const CoopProtocol::ReliableEnvelopePacket&, const RemotePeerSession&);
+    size_t RefreshLockdownTransitionDoorsAfterReboot();
     void FlushPendingStoryEvents();
     void EndCoopLoadGuardCoralCleanup(bool loadFailed);
     void EndCoopLoadGuardStoryCleanup(bool loadFailed);
@@ -658,6 +720,11 @@ ModMain* gMod = nullptr;
 """ + dialogue_play_hook + conversation_status_cb + coral_receive + r"""
 """ + remote_event_apply + r"""
     assert(m_applyingRemoteStoryEvent);
+    if (!applySucceeds)
+    {
+        detail = "apply_failed";
+        return false;
+    }
     if (IsCargoBayJournalPrerequisite(packet.eventKind, packet.targetId, packet.levelId))
         nativeTurretsReady = packet.count != 0;
     if (packet.eventKind == CoopProtocol::kStoryEventTaskCompleted && packet.targetId == kCargoBayOpenBayBTask)
@@ -743,7 +810,7 @@ void ModMain::ApplyRemoveRemotePeerEndpointState()
 """ + remove_peer_cook_clear + r"""
 }
 
-""" + flush + coalescing + r"""
+""" + refresh_doors + flush + coalescing + r"""
 int main()
 {
     SyncRegisteredRemoteEvents();
@@ -1985,6 +2052,324 @@ int main()
             hostInLobby.nativeApply.empty() &&
             hostInLobby.m_lastStoryEvent == "skip_live_exam_entered_other_area");
     }
+
+    // Reactor reboot completion crosses areas, survives native travel / !IsGameReady(),
+    // validates counts strictly, blocks outbound emits during any load, and refreshes
+    // every lockdown-gated transition door in the current level whose other native gates are clear.
+    constexpr uint64_t powerPlantLevelId = HashNormalizedLevelName(kPowerPlantLevel);
+    constexpr uint64_t lifeSupportLevelId = HashNormalizedLevelName(kLifeSupportLevel);
+    constexpr auto taskCompleted = static_cast<int32_t>(EArkObjectiveTaskState::COMPLETED);
+    constexpr auto objectiveCompleted = static_cast<int32_t>(EArkObjectiveState::COMPLETED);
+    const std::tuple<uint16_t, uint64_t, int32_t> completion[] = {
+        {kStoryEventGlobalBool, kDeepStorageLockdownToken, 0},
+        {kStoryEventGlobalBool, kReactorRebootedToken, 1},
+        {kStoryEventGlobalBool, kPowerPlantRebootedToken, 1},
+        {kStoryEventObjectiveCompleted, kRebootObjective, objectiveCompleted},
+        {kStoryEventObjectiveDescription, kRebootCompletionDescription, 1},
+        {kStoryEventTaskCompleted, kRebootPlantTask, taskCompleted},
+        {kStoryEventTaskCompleted, kCompleteReactorSequenceTask, taskCompleted},
+    };
+
+    // Strict count and source-level validation in IsReactorCompletionStoryEvent.
+    for (const auto& [kind, id, value] : completion)
+    {
+        assert(IsReactorCompletionStoryEvent(kind, id, value, powerPlantLevelId));
+        assert(!IsReactorCompletionStoryEvent(kind, id, value, lifeSupportLevelId));
+        assert(!IsReactorCompletionStoryEvent(kind, id, value + 1, powerPlantLevelId));
+        assert(!IsReactorCompletionStoryEvent(kind, id, value - 1, powerPlantLevelId));
+    }
+    assert(!IsReactorCompletionStoryEvent(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventGlobalBool, kReactorRebootedToken, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventGlobalBool, kPowerPlantRebootedToken, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventObjectiveCompleted, kRebootObjective, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventObjectiveDescription, kRebootCompletionDescription, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventTaskCompleted, kRebootPlantTask, 0, powerPlantLevelId));
+    assert(!IsReactorCompletionStoryEvent(kStoryEventTaskCompleted, kCompleteReactorSequenceTask, 3, powerPlantLevelId));
+
+    for (const bool hostReboots : {true, false})
+    {
+        ModMain powerPlant;
+        powerPlant.m_networkMode = hostReboots ? CoopNetworkMode::Host : CoopNetworkMode::Client;
+        powerPlant.m_localLevelName = kPowerPlantLevel;
+        powerPlant.m_localLevelId = powerPlantLevelId;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 1, 0, "lockdown starts"));
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, 123, 1, 0, "unrelated breaker"));
+        for (const auto& [kind, id, value] : completion)
+            assert(powerPlant.QueueLocalStoryEventForHook(kind, id, value, 0, "native reboot completion"));
+        assert(powerPlant.sent.size() == 7);
+
+        // Verify host broadcast and relay reach off-area / loading peers in the same world epoch.
+        {
+            ModMain hostRouter;
+            hostRouter.m_networkMode = CoopNetworkMode::Host;
+            const RemotePeerSession rebootSender{11, 1, 6, false, 0, 1, kPowerPlantLevel};
+            hostRouter.m_remotePeers = {
+                {2, {12, 1, 6, false, 0, 2, kArboretumLevel}},
+                {3, {34, 1, 5, true, 0, 3, kLifeSupportLevel}},
+            };
+            const auto& lockdownClear = powerPlant.sent.front();
+            assert(IsTravelSafeStoryPayload(wireKind, &lockdownClear, sizeof(lockdownClear)));
+            assert(hostRouter.SendReliablePayloadTo(wireKind, &lockdownClear, sizeof(lockdownClear), 1, 1, "reboot"));
+            assert(hostRouter.queuedAddresses == std::vector<uint32_t>{12});
+            hostRouter.queuedAddresses.clear();
+            ReliableEnvelopePacket relayEnv;
+            relayEnv.payloadType = wireKind;
+            relayEnv.payloadSize = sizeof(lockdownClear);
+            std::memcpy(relayEnv.payload, &lockdownClear, sizeof(lockdownClear));
+            hostRouter.m_remotePeers.push_back({1, rebootSender});
+            hostRouter.RelaySharedAccessGrant(relayEnv, rebootSender);
+            assert(hostRouter.queuedAddresses == std::vector<uint32_t>{12});
+        }
+
+        // 1. Life Support: deferred during area transition load AND !IsGameReady(), then flushed & refreshed.
+        ArkLevelTransitionDoor lifeSupportDoor;
+        ArkLevelTransitionDoor unrelatedQuestDoor;
+        entities.ClearDoors();
+        entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &lifeSupportDoor);
+        entities.RegisterDoor(0x1111222233334444ULL, &unrelatedQuestDoor);
+
+        ModMain lifeSupport;
+        lifeSupport.m_networkMode = hostReboots ? CoopNetworkMode::Client : CoopNetworkMode::Host;
+        lifeSupport.m_localLevelName = kLifeSupportLevel;
+        lifeSupport.m_localLevelId = lifeSupportLevelId;
+        lifeSupport.m_arkLevelTransitionLoadActive = true;
+        lifeSupport.m_saveLoadGuardActive = true;
+        lifeSupport.m_pendingPostLoadResync = true;
+        lifeSupport.save += 1;
+        for (const auto& event : powerPlant.sent)
+        {
+            ReliableEnvelopePacket env;
+            env.payloadType = wireKind;
+            env.payloadSize = sizeof(event);
+            std::memcpy(env.payload, &event, sizeof(event));
+            assert(!lifeSupport.RetireDuringLoad(env));
+            lifeSupport.DispatchStoryEvent(PacketType::StoryEvent, env.payload, env.payloadSize);
+            assert(lifeSupport.m_lastStoryEvent == "deferred_reactor_completion_during_area_load");
+        }
+        assert(lifeSupport.m_pendingStoryEvents.size() == 7);
+        assert(lifeSupport.nativeApply.empty() && lifeSupportDoor.m_bInaccessible && lifeSupportDoor.refreshes == 0);
+
+        lifeSupport.m_arkLevelTransitionLoadActive = false;
+        lifeSupport.m_saveLoadGuardActive = false;
+        lifeSupport.FlushPendingStoryEvents();
+        assert(lifeSupport.nativeApply.empty() && lifeSupportDoor.m_bInaccessible);
+        lifeSupport.m_pendingPostLoadResync = false;
+        gameReady = false;
+        lifeSupport.FlushPendingStoryEvents();
+        assert(lifeSupport.nativeApply.empty() && lifeSupport.m_pendingStoryEvents.size() == 7 && lifeSupportDoor.m_bInaccessible);
+        gameReady = true;
+        lifeSupport.FlushPendingStoryEvents();
+        assert(lifeSupport.m_pendingStoryEvents.empty() && lifeSupport.nativeApply.size() == 7);
+        assert(!lifeSupportDoor.m_bInaccessible && lifeSupportDoor.locked && lifeSupportDoor.refreshes == 1);
+        assert(unrelatedQuestDoor.m_bInaccessible && unrelatedQuestDoor.refreshes == 0);
+        for (size_t i = 0; i < powerPlant.sent.size(); ++i)
+        {
+            assert(lifeSupport.nativeApply[i].eventId == powerPlant.sent[i].eventId);
+            lifeSupport.HandleStoryEvent(powerPlant.sent[i]);
+        }
+        assert(lifeSupport.nativeApply.size() == 7 && lifeSupportDoor.refreshes == 1);
+
+        // Direct arrival while !IsGameReady() (not loading) must defer, not drop the door refresh.
+        {
+            ArkLevelTransitionDoor deferredReadyDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &deferredReadyDoor);
+            ModMain notReadyYet;
+            notReadyYet.m_localLevelName = kLifeSupportLevel;
+            notReadyYet.m_localLevelId = lifeSupportLevelId;
+            gameReady = false;
+            notReadyYet.HandleStoryEvent(powerPlant.sent.front());
+            assert(notReadyYet.m_lastStoryEvent == "deferred_reactor_completion_during_area_load");
+            assert(notReadyYet.m_pendingStoryEvents.size() == 1 && notReadyYet.nativeApply.empty());
+            assert(deferredReadyDoor.m_bInaccessible && deferredReadyDoor.refreshes == 0);
+            gameReady = true;
+            notReadyYet.FlushPendingStoryEvents();
+            assert(notReadyYet.m_pendingStoryEvents.empty() && notReadyYet.nativeApply.size() == 1);
+            assert(!deferredReadyDoor.m_bInaccessible && deferredReadyDoor.locked && deferredReadyDoor.refreshes == 1);
+        }
+
+        // 2. Arboretum: refreshes Main Lift unconditionally; respects Apex/InternalLock/fail-closed on Airlock.
+        {
+            ArkLevelTransitionDoor arboretumLift;
+            ArkLevelTransitionDoor arboretumAirlock;
+            entities.ClearDoors();
+            entities.RegisterDoor(kArboretumLobbyDoorGuid, &arboretumLift);
+            entities.RegisterDoor(kArboretumExteriorDoorGuid, &arboretumAirlock);
+
+            // Airlock internally sealed -> Main Lift unlocks, Airlock stays inaccessible!
+            ModMain arbSealed;
+            arbSealed.m_localLevelName = kArboretumLevel;
+            arbSealed.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbSealed.mockBoolTokens[kApexIsHereToken] = false;
+            arbSealed.mockBoolTokens[kAirlockSealedInternallyArboretumToken] = true;
+            arbSealed.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.locked && arboretumLift.refreshes == 1);
+            assert(arboretumAirlock.m_bInaccessible && arboretumAirlock.refreshes == 0);
+
+            // Token missing (fail-closed) -> Airlock stays inaccessible!
+            arboretumLift = {};
+            arboretumAirlock = {};
+            ModMain arbMissingToken;
+            arbMissingToken.m_localLevelName = kArboretumLevel;
+            arbMissingToken.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbMissingToken.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.refreshes == 1);
+            assert(arboretumAirlock.m_bInaccessible && arboretumAirlock.refreshes == 0);
+
+            // Apex active -> Airlock stays inaccessible!
+            arboretumLift = {};
+            arboretumAirlock = {};
+            ModMain arbApex;
+            arbApex.m_localLevelName = kArboretumLevel;
+            arbApex.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbApex.mockBoolTokens[kApexIsHereToken] = true;
+            arbApex.mockBoolTokens[kAirlockSealedInternallyArboretumToken] = false;
+            arbApex.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.refreshes == 1);
+            assert(arboretumAirlock.m_bInaccessible && arboretumAirlock.refreshes == 0);
+
+            // Both gates clear -> BOTH Arboretum Main Lift and Arboretum Airlock unlock!
+            arboretumLift = {};
+            arboretumAirlock = {};
+            ModMain arbClear;
+            arbClear.m_localLevelName = kArboretumLevel;
+            arbClear.m_localLevelId = HashNormalizedLevelName(kArboretumLevel);
+            arbClear.mockBoolTokens[kApexIsHereToken] = false;
+            arbClear.mockBoolTokens[kAirlockSealedInternallyArboretumToken] = false;
+            arbClear.HandleStoryEvent(powerPlant.sent.front());
+            assert(!arboretumLift.m_bInaccessible && arboretumLift.refreshes == 1);
+            assert(!arboretumAirlock.m_bInaccessible && arboretumAirlock.locked && arboretumAirlock.refreshes == 1);
+        }
+
+        // 3. Hardware Labs: Airlock requires Artax Propulsion System (27997929) in addition to !Apex && !InternalLock.
+        {
+            ArkLevelTransitionDoor hwAirlock;
+            entities.ClearDoors();
+            entities.RegisterDoor(kHardwareLabsExteriorDoorGuid, &hwAirlock);
+
+            ModMain hwNoPropulsion;
+            hwNoPropulsion.m_localLevelName = kHardwareLabsLevel;
+            hwNoPropulsion.m_localLevelId = HashNormalizedLevelName(kHardwareLabsLevel);
+            hwNoPropulsion.mockBoolTokens[kApexIsHereToken] = false;
+            hwNoPropulsion.mockBoolTokens[kAirlockSealedInternallyHardwareLabsToken] = false;
+            hwNoPropulsion.mockBoolTokens[kPlayerHasPropulsionSystemToken] = false;
+            hwNoPropulsion.HandleStoryEvent(powerPlant.sent.front());
+            assert(hwAirlock.m_bInaccessible && hwAirlock.refreshes == 0);
+
+            ModMain hwWithPropulsion;
+            hwWithPropulsion.m_localLevelName = kHardwareLabsLevel;
+            hwWithPropulsion.m_localLevelId = HashNormalizedLevelName(kHardwareLabsLevel);
+            hwWithPropulsion.mockBoolTokens[kApexIsHereToken] = false;
+            hwWithPropulsion.mockBoolTokens[kAirlockSealedInternallyHardwareLabsToken] = false;
+            hwWithPropulsion.mockBoolTokens[kPlayerHasPropulsionSystemToken] = true;
+            hwWithPropulsion.HandleStoryEvent(powerPlant.sent.front());
+            assert(!hwAirlock.m_bInaccessible && hwAirlock.refreshes == 1);
+        }
+
+        // 4. Exterior: unlocks only airlocks whose internal lock is false; leaves sealed ones locked.
+        {
+            ArkLevelTransitionDoor exPowerPlant;
+            ArkLevelTransitionDoor exShuttleBay;
+            entities.ClearDoors();
+            entities.RegisterDoor(kExteriorPowerPlantDoorGuid, &exPowerPlant);
+            entities.RegisterDoor(kExteriorShuttleBayDoorGuid, &exShuttleBay);
+
+            ModMain exteriorPeer;
+            exteriorPeer.m_localLevelName = kExteriorLevel;
+            exteriorPeer.m_localLevelId = HashNormalizedLevelName(kExteriorLevel);
+            exteriorPeer.mockBoolTokens[kApexIsHereToken] = false;
+            exteriorPeer.mockBoolTokens[kAirlockSealedInternallyPowerSourceToken] = false;
+            exteriorPeer.mockBoolTokens[kAirlockSealedInternallyShuttleBayToken] = true;
+            exteriorPeer.HandleStoryEvent(powerPlant.sent.front());
+            assert(!exPowerPlant.m_bInaccessible && exPowerPlant.refreshes == 1);
+            assert(exShuttleBay.m_bInaccessible && exShuttleBay.refreshes == 0);
+        }
+
+        // 5. Lobby: applies cross-area reactor completion cleanly without touching non-lockdown transition doors.
+        {
+            ArkLevelTransitionDoor lobbyTransitionDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(0x4D9C80B7264C5C56ULL, &lobbyTransitionDoor);
+
+            ModMain lobbyPeer;
+            lobbyPeer.m_localLevelName = "campaign/research/lobby";
+            lobbyPeer.m_localLevelId = HashNormalizedLevelName("campaign/research/lobby");
+            for (const auto& event : powerPlant.sent)
+                lobbyPeer.HandleStoryEvent(event);
+            assert(lobbyPeer.nativeApply.size() == 7);
+            assert(lobbyTransitionDoor.m_bInaccessible && lobbyTransitionDoor.refreshes == 0);
+        }
+
+        // 6. Older save load & world epoch rewind drop reactor completion (live and deferred).
+        {
+            ArkLevelTransitionDoor rewindDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &rewindDoor);
+
+            ModMain olderSave;
+            olderSave.m_localLevelName = kLifeSupportLevel;
+            olderSave.m_localLevelId = lifeSupportLevelId;
+            olderSave.m_saveLoadGuardActive = true;
+            olderSave.HandleStoryEvent(powerPlant.sent.front());
+            assert(olderSave.m_lastStoryEvent == "drop_reactor_completion_during_save_load");
+            assert(olderSave.nativeApply.empty() && olderSave.m_pendingStoryEvents.empty());
+            olderSave.m_saveLoadGuardActive = false;
+            ++olderSave.m_localWorldEpoch;
+            olderSave.HandleStoryEvent(powerPlant.sent.front());
+            assert(olderSave.nativeApply.empty() && olderSave.m_pendingStoryEvents.empty() && rewindDoor.refreshes == 0);
+
+            // Already-deferred reactor completion invalidated by an older-save epoch bump.
+            ModMain deferredRewind;
+            deferredRewind.m_localLevelName = kLifeSupportLevel;
+            deferredRewind.m_localLevelId = lifeSupportLevelId;
+            deferredRewind.m_arkLevelTransitionLoadActive = true;
+            deferredRewind.HandleStoryEvent(powerPlant.sent.front());
+            assert(deferredRewind.m_pendingStoryEvents.size() == 1);
+            ++deferredRewind.m_localWorldEpoch;
+            deferredRewind.m_arkLevelTransitionLoadActive = false;
+            deferredRewind.FlushPendingStoryEvents();
+            assert(deferredRewind.m_pendingStoryEvents.empty() && deferredRewind.nativeApply.empty() && rewindDoor.refreshes == 0);
+        }
+
+        // 7. Failed ApplyStoryEventMutation does not refresh doors; guarded call fault leaves door intact.
+        {
+            ArkLevelTransitionDoor readyDoor;
+            entities.ClearDoors();
+            entities.RegisterDoor(kLifeSupportLobbyDoorGuid, &readyDoor);
+
+            ModMain ready;
+            ready.m_localLevelName = kLifeSupportLevel;
+            ready.m_localLevelId = lifeSupportLevelId;
+            ready.applySucceeds = false;
+            ready.HandleStoryEvent(powerPlant.sent.front());
+            assert(readyDoor.m_bInaccessible && readyDoor.refreshes == 0);
+            ready.applySucceeds = true;
+            failGuardedCalls = true;
+            ready.HandleStoryEvent(powerPlant.sent.front());
+            assert(readyDoor.m_bInaccessible && readyDoor.refreshes == 0);
+            failGuardedCalls = false;
+            auto retry = powerPlant.sent.front();
+            ++retry.eventId;
+            ready.HandleStoryEvent(retry);
+            assert(!readyDoor.m_bInaccessible && readyDoor.locked && readyDoor.refreshes == 1);
+        }
+
+        // 8. Send-side guard: block outbound reactorCompletion during ANY load state
+        // (including m_saveLoadGuardActive && m_arkLevelTransitionLoadActive!).
+        powerPlant.m_saveLoadGuardActive = true;
+        powerPlant.m_arkLevelTransitionLoadActive = false;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "save restore"));
+        powerPlant.m_arkLevelTransitionLoadActive = true;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "transition + save load"));
+        powerPlant.m_saveLoadGuardActive = false;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "transition load"));
+        powerPlant.m_arkLevelTransitionLoadActive = false;
+        powerPlant.m_pendingPostLoadResync = true;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "post load resync"));
+        powerPlant.m_pendingPostLoadResync = false;
+        powerPlant.m_localLevelId = lifeSupportLevelId;
+        assert(!powerPlant.QueueLocalStoryEventForHook(kStoryEventGlobalBool, kDeepStorageLockdownToken, 0, 0, "wrong source area"));
+    }
 }
 """
     with tempfile.TemporaryDirectory(prefix="prey-shared-access-grants-") as directory:
@@ -1996,7 +2381,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, Cargo arrival and early exit, unique Coral scans, Gathering Echoes, Deep Storage voice lock, Cook intro and rewind passed")
+    print("Story routing: shared access, native travel, Cargo arrival/early exit, reactor completion, unique Coral scans, Gathering Echoes, Deep Storage voice lock, Cook intro, and rewind passed")
 
 
 if __name__ == "__main__":
