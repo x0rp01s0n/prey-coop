@@ -104,6 +104,8 @@ struct ModMain
     void ObserveLocalDialogueActivity(uint64_t dialogueId, uint64_t lineId, const char* reason);
     bool IsReplayingRemoteDialogue() const { return replaying; }
     bool IsCookIntroDialogue(uint64_t) const { return false; }
+    void OnDeepStorageAlexStarted() { ++alexStarted; }
+    int alexStarted = 0;
     uint64_t GetLocalAccountToken() const { return localAccountToken; }
     bool ShouldSuppressRemoteDialogueRetrigger(uint64_t rule) const { return rule == duplicateRule; }
     void RememberDialogueSpeakerForHook(ArkSpeakerBase*, const char*) {}
@@ -202,6 +204,12 @@ uint16_t BuildStoryResponseUsageFlags(const ArkResponseRule*, const ArkResponse*
 
 bool EnvFlagEnabled(const char*) { return false; }
 void LogCoop(const std::string&) {}
+constexpr uint64_t kDeepStorageLockdownPa = 13680621263392408540ULL;
+constexpr uint64_t kDeepStorageLockdownAlex = 13680621263372532993ULL;
+bool IsDeepStorageLockdownDialogue(uint64_t ruleId)
+{
+    return ruleId == kDeepStorageLockdownPa || ruleId == kDeepStorageLockdownAlex;
+}
 """ + runtime + trigger + play_response + observe_activity + r"""
 int main()
 {

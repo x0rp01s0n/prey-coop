@@ -270,6 +270,8 @@ constexpr uint16_t kStoryEventFlagShowHud = 1u << 1;
 constexpr uint16_t kStoryEventFlagResponseWriteback = 1u << 2;
 constexpr uint16_t kStoryEventFlagResponseConversation = 1u << 3;
 constexpr uint16_t kStoryEventFlagResponseComplete = 1u << 4;
+constexpr uint16_t kStoryEventFlagDataVaultRelease = 1u << 5;
+constexpr uint16_t kStoryEventFlagDeepStorageLockdown = 1u << 6;
 constexpr uint16_t kStoryEventFlagCargoBayEarlyExit = 1u << 7;
 constexpr uint16_t kStoryEventFlagSharedTimerJournal = 1u << 8;
 constexpr uint16_t kAreaObjectEventDoorOpen = 1;
@@ -1112,6 +1114,8 @@ struct DialogueLeasePacket
     uint16_t queryFactCount = 0;
 
     char conceptText[kDialogueConceptBytes] = {};
+    uint16_t reserved16 = 0;
+    uint32_t reserved32 = 0;
 };
 
 struct TimeDilationPacket
@@ -1710,6 +1714,8 @@ static_assert(sizeof(SharedStoragePacket) <= kReliablePayloadSize);
 static_assert(sizeof(HazardEventPacket) <= kReliablePayloadSize);
 static_assert(std::is_standard_layout_v<DialogueLeasePacket>);
 static_assert(std::is_trivially_copyable_v<DialogueLeasePacket>);
+static_assert(sizeof(DialogueLeasePacket) == 232);
+static_assert(offsetof(DialogueLeasePacket, conceptText) == 130);
 static_assert(sizeof(DialogueLeasePacket) <= kReliablePayloadSize);
 static_assert(sizeof(TimeDilationPacket) <= kReliablePayloadSize);
 static_assert(sizeof(PeerPresencePacket) <= kReliablePayloadSize);

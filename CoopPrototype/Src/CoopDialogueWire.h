@@ -54,7 +54,11 @@ inline bool Encode(const CoopProtocol::DialogueLease& lease, std::vector<uint8_t
 {
     using CoopProtocol::DialogueLeaseCommand;
     bytes.clear();
-    auto header = static_cast<const CoopProtocol::DialogueLeasePacket&>(lease);
+    CoopProtocol::DialogueLeasePacket header{};
+    std::memset(static_cast<void*>(&header), 0, sizeof(header));
+    std::memcpy(static_cast<void*>(&header), static_cast<const void*>(static_cast<const CoopProtocol::DialogueLeasePacket*>(&lease)), sizeof(header));
+    header.reserved16 = 0;
+    header.reserved32 = 0;
     const auto command = static_cast<DialogueLeaseCommand>(header.command);
     const bool carriesQuery = command == DialogueLeaseCommand::Request || command == DialogueLeaseCommand::Grant;
     const size_t factCount = carriesQuery ? lease.queryFacts.size() : 0;
@@ -96,8 +100,10 @@ inline bool Decode(const uint8_t* data, size_t size, CoopProtocol::DialogueLease
     if (size < sizeof(DialogueLeasePacket) || size > kMaxMessageSize)
         return false;
 
-    DialogueLease lease;
+    DialogueLease lease{};
     std::memcpy(static_cast<DialogueLeasePacket*>(&lease), data, sizeof(DialogueLeasePacket));
+    lease.reserved16 = 0;
+    lease.reserved32 = 0;
     data += sizeof(DialogueLeasePacket);
     size -= sizeof(DialogueLeasePacket);
     if (lease.queryFactCount > size / kFactHeaderSize)
@@ -110,6 +116,8 @@ inline bool Decode(const uint8_t* data, size_t size, CoopProtocol::DialogueLease
             return false;
         auto& fact = lease.queryFacts.emplace_back();
         std::memcpy(&fact.key, data, sizeof(fact.key));
+        if (fact.key == 0)
+            return false;
         std::memcpy(&fact.numberBits, data + sizeof(fact.key), sizeof(fact.numberBits));
         uint16_t length = 0;
         std::memcpy(&length, data + kFactHeaderSize - sizeof(length), sizeof(length));
@@ -142,7 +150,7 @@ inline bool Split(const CoopProtocol::DialogueLease& lease, Fragments& fragments
     if (!Encode(lease, bytes))
         return false;
 
-    FragmentHeader header;
+    FragmentHeader header{};
     header.packet.type = lease.type;
     header.packet.sequence = lease.sequence;
     header.totalSize = static_cast<uint16_t>(bytes.size());
@@ -167,7 +175,7 @@ public:
         if (size <= sizeof(FragmentHeader) || size > kReliablePayloadSize)
             return false;
 
-        FragmentHeader header;
+        FragmentHeader header{};
         std::memcpy(&header, payload, sizeof(header));
         const auto* data = static_cast<const uint8_t*>(payload) + sizeof(header);
         size -= sizeof(header);

@@ -165,6 +165,51 @@ void TestIncompleteAndMalformed()
     assert(!CoopDialogueWire::Decode(encoded, received));
     encoded.resize(encoded.size() - 2);
     assert(!CoopDialogueWire::Decode(encoded, received));
+
+    // Zero-key query facts must be rejected on decode and receive.
+    auto zeroKey = MakeLease(21, 42, 2, 4);
+    zeroKey.queryFacts[1].key = 0;
+    assert(CoopDialogueWire::Encode(zeroKey, encoded));
+    assert(!CoopDialogueWire::Decode(encoded, received));
+    const auto zeroKeyFragments = Split(zeroKey);
+    assert(zeroKeyFragments.size() == 1);
+    assert(!Consume(receiver, zeroKeyFragments.front(), zeroKey.sourcePeerHash, received));
+
+    // Receiver must reject mismatched sourcePeerHash (single- and multi-fragment).
+    assert(!Consume(receiver, currentFragments.front(), current.sourcePeerHash + 1, received));
+    for (size_t i = 0; i < oldFragments.size(); ++i)
+        assert(!Consume(receiver, oldFragments[i], old.sourcePeerHash + 1, received));
+
+    // Receiver must reject mismatched eventId between FragmentHeader and DialogueLeasePacket.
+    auto mismatchedEvent = currentFragments.front();
+    CoopDialogueWire::FragmentHeader badHeader{};
+    std::memcpy(&badHeader, mismatchedEvent.data(), sizeof(badHeader));
+    badHeader.eventId += 99;
+    std::memcpy(mismatchedEvent.data(), &badHeader, sizeof(badHeader));
+    assert(!Consume(receiver, mismatchedEvent, current.sourcePeerHash, received));
+
+    auto mismatchedMulti = oldFragments;
+    for (auto& fragment : mismatchedMulti)
+    {
+        CoopDialogueWire::FragmentHeader header{};
+        std::memcpy(&header, fragment.data(), sizeof(header));
+        header.eventId += 99;
+        std::memcpy(fragment.data(), &header, sizeof(header));
+    }
+    for (const auto& fragment : mismatchedMulti)
+        assert(!Consume(receiver, fragment, old.sourcePeerHash, received));
+
+    // Trailing reserved fields must always serialize deterministically as zero.
+    auto clean = MakeLease(21, 43, 1, 5);
+    auto dirty = clean;
+    dirty.reserved16 = 0xBEEF;
+    dirty.reserved32 = 0xDEADBEEF;
+    std::vector<uint8_t> cleanBytes;
+    std::vector<uint8_t> dirtyBytes;
+    assert(CoopDialogueWire::Encode(clean, cleanBytes));
+    assert(CoopDialogueWire::Encode(dirty, dirtyBytes));
+    assert(cleanBytes.size() == dirtyBytes.size());
+    assert(std::memcmp(cleanBytes.data(), dirtyBytes.data(), cleanBytes.size()) == 0);
 }
 
 void TestControlCommands()

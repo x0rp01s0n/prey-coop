@@ -128,6 +128,7 @@ if(COOP_ESCROW_NATIVE_TEST_CONTROLS)
 endif()
 target_link_libraries(${MOD_NAME}
 	CommonMod
+	ole32
 	shell32
 	ws2_32
 )
