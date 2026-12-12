@@ -29063,6 +29063,8 @@ void ModMain::OnActiveSaveWriteComplete(void* activeSave, const char* saveName, 
     {
         m_hostInternalSnapshotWriteCompleteReceived = true;
         m_hostInternalSnapshotWriteCompleteObserved = result;
+        if (result && !safeSaveName.empty())
+            m_hostInternalSnapshotObservedPath = safeSaveName;
         LogCoop(
             std::string("host snapshot write-complete observed result=") +
             (result ? "1" : "0") +
@@ -54641,7 +54643,9 @@ void ModMain::ResetSaveTransferState(const char* lastEvent)
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_lastSaveTransferEvent = lastEvent ? lastEvent : "-";
 }
 
@@ -78201,7 +78205,9 @@ bool ModMain::BeginHostSaveTransfer()
     m_saveTransferSnapshotPending = true;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78233,6 +78239,7 @@ bool ModMain::RequestHostSaveTransferSnapshot()
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_lastSaveTransferEvent = "host snapshot requested";
     LogCoop(m_lastSaveTransferEvent);
 
@@ -78340,7 +78347,9 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_saveTransferSnapshotPending = false;
     m_hostInternalSnapshotWriteCompleteReceived = false;
     m_hostInternalSnapshotWriteCompleteObserved = false;
+    m_hostInternalSnapshotObservedPath.clear();
     m_hostInternalSnapshotRetryPending = false;
+    m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
@@ -78481,6 +78490,8 @@ void ModMain::TickSaveTransfer(float frameTime)
         }
 
         const bool foundSave =
+            (!m_hostInternalSnapshotObservedPath.empty() &&
+                ResolveReadableSaveFile(m_hostInternalSnapshotObservedPath, resolvedPath)) ||
             ResolveReadableSaveFile(m_saveTransferSourcePath, resolvedPath) ||
             (!internalHostSnapshot && m_saveTransferSnapshotWaitSeconds >= 1.0f && FindNewestSaveCsf(resolvedPath));
         if (foundSave)
@@ -78501,10 +78512,19 @@ void ModMain::TickSaveTransfer(float frameTime)
 
         if (m_saveTransferSnapshotWaitSeconds >= kHostSnapshotPollTimeoutSeconds)
         {
+            static constexpr uint32_t kMaxConsecutiveSnapshotTimeouts = 3;
+            ++m_hostSnapshotConsecutiveTimeouts;
             m_saveTransferSnapshotPending = false;
             m_saveTransferStarted = false;
-            m_hasPendingHostWorldOffer = true;
-            m_lastSaveTransferEvent = "host snapshot wait timed out";
+            if (m_hostSnapshotConsecutiveTimeouts < kMaxConsecutiveSnapshotTimeouts)
+                m_hasPendingHostWorldOffer = true;
+            const std::filesystem::path saveRoot = GetPreySaveGamesRoot();
+            m_lastSaveTransferEvent =
+                "host snapshot wait timed out"
+                " observed=" + StatusToken(m_hostInternalSnapshotObservedPath.empty() ? std::string("-") : m_hostInternalSnapshotObservedPath) +
+                " source=" + StatusToken(m_saveTransferSourcePath.empty() ? std::string("-") : m_saveTransferSourcePath) +
+                " saveRoot=" + StatusToken(saveRoot.empty() ? std::string("-") : CoopFilesystem::ToUtf8(saveRoot)) +
+                " attempts=" + std::to_string(m_hostSnapshotConsecutiveTimeouts);
             LogCoop(m_lastSaveTransferEvent);
             return;
         }

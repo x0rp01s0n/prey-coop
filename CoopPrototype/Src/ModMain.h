@@ -4898,6 +4898,8 @@ private:
     bool m_hostInternalSnapshotSaveActive = false;
     bool m_hostInternalSnapshotWriteCompleteReceived = false;
     bool m_hostInternalSnapshotWriteCompleteObserved = false;
+    std::string m_hostInternalSnapshotObservedPath;
+    uint32_t m_hostSnapshotConsecutiveTimeouts = 0;
     struct PendingHostCheckpointSave
     {
         std::string path;
