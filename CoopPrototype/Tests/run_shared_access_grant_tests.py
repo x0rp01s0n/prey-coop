@@ -22,6 +22,8 @@ def main():
     voice_ids = section("static constexpr uint64_t kDeepStorageVoiceUnlockEventId", "\n\n")
     access = section("bool IsSharedAccessGrant(", "bool IsReliableTransferStartPayload(")
     coalescing = section("bool IsSupersedableStoryPacket(", "ReliableSemanticKey BuildReliableSemanticKey(")
+    journal = section("bool ModMain::IsTrackedTimedObjective(",
+                      "void ModMain::OnDeepStorageAlexStarted()")
     send = section("bool ModMain::QueueLocalStoryEventForHook(", "std::vector<Vec3> ModMain::GetDoorPlayerPositions(")
     receive = section("void ModMain::HandleStoryEvent(", "    // A remote peer may commit conversation completion")
     broadcast = section("bool ModMain::SendReliablePayloadTo(", "bool ModMain::QueueReliablePayloadToEndpoint(")
@@ -77,7 +79,7 @@ def main():
         "bool ModMain::ApplyAreaObjectEventMutation(",
         "    if (packet.eventKind == CoopProtocol::kAreaObjectEventNpcPerformedNotice)")
     load_guard_story_clear = section(
-        "    if (!loadFailed && !arkLevelTransitionComplete)\n    {\n        m_pendingStoryEvents.clear();",
+        "    if (!loadFailed && !arkLevelTransitionComplete)\n    {\n        ResetObjectiveTimers();\n        m_pendingStoryEvents.clear();",
         "        // A native save load starts a different save timeline.") + "    }\n"
     load_guard_level_exit = section(
         "    m_localLevelName = nextLevelName;\n    m_localLevelId = HashLevelName(m_localLevelName);",
@@ -229,10 +231,25 @@ struct TSerialize
             data = value;
     }
 };
+namespace ArkObjectiveUtils
+{
+struct CArkObjectiveData
+{
+    struct Task { int64_t m_id; };
+    struct Description { int64_t m_id; };
+    int64_t m_id;
+    std::vector<Task> m_tasks;
+    std::vector<Description> m_descriptions;
+};
+}
+struct ArkObjective { const ArkObjectiveUtils::CArkObjectiveData* m_pData; };
 struct ArkObjectiveComponent
 {
     EArkObjectiveTaskState state = EArkObjectiveTaskState::ACTIVE;
     EArkObjectiveTaskState taskState = EArkObjectiveTaskState::ACTIVE;
+    std::vector<ArkObjective> objectives;
+    const auto& GetObjectives() const { return objectives; }
+    float GetTaskTimeRemaining(int64_t) const { return 0.0f; }
     std::map<uint64_t, EArkObjectiveState> objectiveStates;
     std::map<uint64_t, EArkObjectiveTaskState> taskStates;
     EArkObjectiveTaskState GetTaskState(uint64_t id) const
@@ -756,6 +773,7 @@ struct ModMain
     std::string m_lastStoryEvent;
     std::string lastApplyDetail;
     ArkObjectiveComponent objective;
+    std::unordered_map<uint64_t, bool> m_objectiveTimers;
     IGameTokenSystem tokenSystem;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
@@ -838,6 +856,11 @@ struct ModMain
     void ResetCoralQuestScans(ArkObjectiveComponent*);
     bool RecordCoralQuestScan(uint64_t, bool);
     void ApplyPendingCoralQuestScans();
+    void ResetObjectiveTimers() { m_objectiveTimers.clear(); }
+    bool IsTrackedTimedObjective(const ArkObjectiveComponent&, uint16_t, uint64_t) const;
+    void OnLocalStoryObjectiveStateChanged(ArkObjectiveComponent*, uint64_t, int, bool, bool, const char*);
+    void OnLocalStoryTaskStateChanged(ArkObjectiveComponent*, uint64_t, int, bool, const char*);
+    void OnLocalStoryObjectiveDescriptionChanged(ArkObjectiveComponent*, uint64_t, bool, const char*);
     void SerializeGatheringEchoesSamples(ArkObjectiveComponent*, TSerialize);
     void ResetGatheringEchoesSamples(ArkObjectiveComponent*);
     bool RecordGatheringEchoesSample(uint64_t, bool);
@@ -945,7 +968,7 @@ void HookArkInteractiveObjectActivate::InvokeOrig(void*, bool, bool, bool)
         sawApplyingRemoteArea = activeTestMod->m_applyingRemoteAreaObjectEvent;
     }
 }
-""" + voice_box_pred + coral_topic_filter + gathering_echoes_filter + send + coral + gathering_echoes + broadcast + remote_send + flow_hook + activate_remote_event + deep_storage_plot + alex_started + r"""
+""" + voice_box_pred + coral_topic_filter + gathering_echoes_filter + journal + send + coral + gathering_echoes + broadcast + remote_send + flow_hook + activate_remote_event + deep_storage_plot + alex_started + r"""
 """ + load_guard_begin + r"""
     }
     m_saveLoadGuardActive = true;
@@ -1038,6 +1061,7 @@ bool ModMain::RetireDuringLoad(const CoopProtocol::ReliableEnvelopePacket& packe
     const bool enemyReplicationReceiveReady = false;
     const bool sharedDropReplayReceiveReady = false;
     const bool m_loadControlNetworkPumpActive = true;
+    const auto reliablePayloadType = static_cast<PacketType>(packet.payloadType);
 """ + envelope + r"""
         return true;
     return false;
@@ -2370,6 +2394,168 @@ int main()
             hostInLobby.m_lastStoryEvent == "skip_live_exam_entered_other_area");
     }
 
+    ModMain timerOwner;
+    ModMain timerObserver;
+    timerOwner.m_localLevelId = exterior;
+    timerObserver.m_localLevelId = labs;
+    timerOwner.m_arkLevelTransitionLoadActive = true;
+    assert(timerOwner.QueueLocalStoryEventForHook(kStoryEventTaskFailed, 17, 0,
+        kStoryEventFlagSharedTimerJournal, "authored timeout outcome"));
+    const auto timedTask = timerOwner.sent.back();
+    assert(IsTravelSafeStoryPayload(wireKind, &timedTask, sizeof(timedTask)));
+    auto areaOnly = timedTask;
+    areaOnly.flags = 0;
+    timerObserver.HandleStoryEvent(areaOnly);
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.empty());
+    ReliableEnvelopePacket timerEnvelope;
+    timerEnvelope.payloadType = static_cast<uint16_t>(PacketType::ObjectiveTimer);
+    timerEnvelope.payloadSize = sizeof(ObjectiveTimerPacket);
+    assert(!timerObserver.RetireDuringLoad(timerEnvelope));
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.m_arkLevelTransitionLoadActive = true;
+    timerObserver.HandleStoryEvent(timedTask);
+    assert(timerObserver.m_pendingStoryEvents.size() == 1 && timerObserver.nativeApply.empty());
+    assert(!timerObserver.m_pendingStoryEvents.front().keepUntilArea);
+    assert(timerObserver.m_lastStoryEvent == "deferred_timed_journal_during_area_load");
+    timerObserver.m_saveLoadGuardActive = false;
+    timerObserver.m_arkLevelTransitionLoadActive = false;
+    ++timerObserver.save;
+    timerObserver.FlushPendingStoryEvents();
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    assert(timerObserver.nativeApply.front().eventId == timedTask.eventId);
+    auto later = timedTask;
+    ++later.eventId;
+    timerObserver.m_saveLoadGuardActive = true;
+    timerObserver.HandleStoryEvent(later);
+    assert(timerObserver.m_pendingStoryEvents.empty() && timerObserver.nativeApply.size() == 1);
+    assert(timerObserver.m_lastStoryEvent == "drop_timed_journal_during_save_load");
+
+    const ArkObjectiveUtils::CArkObjectiveData timedObjective{51, {{52}}, {{53}, {54}}};
+    const ArkObjectiveUtils::CArkObjectiveData unrelatedObjective{61, {{62}}, {{63}}};
+    for (bool repaired : {true, false})
+    {
+        ModMain author;
+        ModMain observer;
+        author.m_localLevelId = exterior;
+        observer.m_localLevelId = labs;
+        author.objective.objectives = {{&unrelatedObjective}, {&timedObjective}};
+        author.m_objectiveTimers.emplace(52, true);
+        const auto descriptionId = repaired ? 53u : 54u;
+        const auto description = [&] {
+            author.OnLocalStoryObjectiveDescriptionChanged(&author.objective, descriptionId, true, "native description");
+        };
+
+        // The native repair sets the description before completing the task.
+        if (repaired)
+            description();
+        author.OnLocalStoryTaskStateChanged(&author.objective, 52, static_cast<int>(repaired ?
+            EArkObjectiveTaskState::COMPLETED : EArkObjectiveTaskState::FAILED), true, "native task");
+        author.OnLocalStoryObjectiveStateChanged(&author.objective, 51, static_cast<int>(repaired ?
+            EArkObjectiveState::COMPLETED : EArkObjectiveState::FAILED), true, true, "native objective");
+        if (!repaired)
+            description();
+        author.OnLocalStoryObjectiveDescriptionChanged(&author.objective, 63, true, "unrelated description");
+        author.OnLocalStoryObjectiveStateChanged(&author.objective, 61,
+            static_cast<int>(EArkObjectiveState::COMPLETED), true, true, "unrelated objective");
+        assert(author.sent.size() == 5);
+        assert(author.sent[repaired ? 2 : 1].flags & kStoryEventFlagShowHud);
+
+        for (const auto& packet : author.sent)
+            observer.HandleStoryEvent(packet);
+        assert(observer.nativeApply.size() == 3 && "timed objective and its description must cross areas");
+        assert(observer.nativeApply[0].targetId == (repaired ? descriptionId : 52u));
+        assert(observer.nativeApply[1].targetId == (repaired ? 52u : 51u));
+        assert(observer.nativeApply[2].targetId == (repaired ? 51u : descriptionId));
+
+        ModMain loading;
+        loading.m_localLevelId = labs;
+        loading.m_arkLevelTransitionLoadActive = loading.m_saveLoadGuardActive = true;
+        for (size_t i = 0; i < 3; ++i)
+            loading.HandleStoryEvent(author.sent[i]);
+        assert(loading.m_pendingStoryEvents.size() == 3 && loading.nativeApply.empty());
+        loading.m_arkLevelTransitionLoadActive = loading.m_saveLoadGuardActive = false;
+        loading.FlushPendingStoryEvents();
+        assert(loading.m_pendingStoryEvents.empty() && loading.nativeApply.size() == 3);
+        for (size_t i = 0; i < loading.nativeApply.size(); ++i)
+            assert(loading.nativeApply[i].eventId == observer.nativeApply[i].eventId);
+
+        ModMain restoring;
+        restoring.m_localLevelId = labs;
+        restoring.m_saveLoadGuardActive = true;
+        for (size_t i = 0; i < 3; ++i)
+            restoring.HandleStoryEvent(author.sent[i]);
+        assert(restoring.m_pendingStoryEvents.empty() && restoring.nativeApply.empty());
+        assert(restoring.m_droppedStoryEventPackets == 3);
+    }
+
+    // Initial ObjectiveAssigned + ObjectiveDescription while a provisional timer entry is tracked.
+    {
+        ModMain starter;
+        ModMain observer;
+        starter.m_localLevelId = exterior;
+        observer.m_localLevelId = labs;
+        starter.objective.objectives = {{&unrelatedObjective}, {&timedObjective}};
+        starter.m_objectiveTimers.emplace(52, true);
+        starter.OnLocalStoryObjectiveStateChanged(&starter.objective, 51,
+            static_cast<int>(EArkObjectiveState::ASSIGNED), true, true, "native assign");
+        starter.OnLocalStoryObjectiveDescriptionChanged(&starter.objective, 53, true, "native initial description");
+        assert(starter.sent.size() == 2);
+        assert((starter.sent[0].flags & kStoryEventFlagSharedTimerJournal) != 0);
+        assert((starter.sent[1].flags & kStoryEventFlagSharedTimerJournal) != 0);
+        for (const auto& packet : starter.sent)
+            observer.HandleStoryEvent(packet);
+        assert(observer.nativeApply.size() == 2);
+    }
+
+    // Dahl oxygen world-state global int/bool tokens cross areas, defer during area load, and drop on save restore.
+    {
+        ModMain lifeSupportHost;
+        ModMain lobbyClient;
+        lifeSupportHost.m_localLevelId = exterior;
+        lobbyClient.m_localLevelId = labs;
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, 1, 0, "CargoBayOxygenOn restored"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1480792856ULL, 2, 0, "PowerSourceOxygenOn removed"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalInt, 1052617007ULL, 2, 0, "PsychotronicsOxygenOn removed"));
+        assert(lifeSupportHost.QueueLocalStoryEventForHook(
+            CoopProtocol::kStoryEventGlobalBool, 672822999ULL, 1, 0, "CargoCrewAllDie timeout"));
+        // Out-of-range oxygen enum or unrelated global int must stay area-gated when session is split.
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, 4));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1096463039ULL, -1));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalInt, 1736200116ULL, 7));
+        assert(!IsCrossAreaStoryEvent(CoopProtocol::kStoryEventGlobalBool, 672822999ULL, 2));
+
+        assert(lifeSupportHost.sent.size() == 4);
+        for (const auto& pkt : lifeSupportHost.sent)
+        {
+            assert(IsTravelSafeStoryPayload(wireKind, &pkt, sizeof(pkt)));
+            lobbyClient.HandleStoryEvent(pkt);
+        }
+        assert(lobbyClient.nativeApply.size() == 4);
+        assert(lobbyClient.nativeApply[0].targetId == 1096463039ULL && lobbyClient.nativeApply[0].count == 1);
+
+        ModMain loadingClient;
+        loadingClient.m_localLevelId = labs;
+        loadingClient.m_saveLoadGuardActive = true;
+        loadingClient.m_arkLevelTransitionLoadActive = true;
+        loadingClient.HandleStoryEvent(lifeSupportHost.sent[0]);
+        assert(loadingClient.m_pendingStoryEvents.size() == 1 && loadingClient.nativeApply.empty());
+        assert(loadingClient.m_lastStoryEvent == "deferred_oxygen_world_state_during_area_load");
+        loadingClient.m_saveLoadGuardActive = false;
+        loadingClient.m_arkLevelTransitionLoadActive = false;
+        loadingClient.FlushPendingStoryEvents();
+        assert(loadingClient.m_pendingStoryEvents.empty() && loadingClient.nativeApply.size() == 1);
+
+        ModMain restoringClient;
+        restoringClient.m_localLevelId = labs;
+        restoringClient.m_saveLoadGuardActive = true;
+        restoringClient.HandleStoryEvent(lifeSupportHost.sent[0]);
+        assert(restoringClient.m_pendingStoryEvents.empty() && restoringClient.nativeApply.empty());
+        assert(restoringClient.m_lastStoryEvent == "drop_oxygen_world_state_during_save_load");
+    }
+
     // Deep Storage lockdown, Alex-before-cabin ordering, FlowGraph guards, and save-load isolation.
     {
         IFlowGraph lockdownGraph;
@@ -3343,7 +3529,7 @@ int main()
             "-I", str(source_dir), str(test), "-o", str(binary),
         ], check=True)
         subprocess.run([str(binary)], check=True)
-    print("Story routing: shared access, native travel, Cargo arrival/early exit, reactor completion, Cook regulator, unique Coral scans, Gathering Echoes, Deep Storage voice lock/lockdown/Data Vault, Cook intro, and rewind passed")
+    print("Story routing: shared access, native travel, Cargo arrival/early exit, reactor completion, Cook regulator, unique Coral scans, Gathering Echoes, Deep Storage voice lock/lockdown/Data Vault, Cook intro, timed outcomes, oxygen world state, and rewind passed")
 
 
 if __name__ == "__main__":

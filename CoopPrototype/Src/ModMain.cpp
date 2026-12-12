@@ -3575,15 +3575,6 @@ bool IsDataVaultRelease(uint16_t eventKind, uint64_t targetId, uint16_t flags)
         (flags & CoopProtocol::kStoryEventFlagDataVaultRelease) != 0;
 }
 
-bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint16_t flags = 0)
-{
-    return IsSharedAccessGrant(eventKind, targetId, count) ||
-        IsDeepStorageLockdown(eventKind, targetId, count, flags) ||
-        IsDataVaultRelease(eventKind, targetId, flags) ||
-        (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId)) ||
-        (eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && count == 1 && GatheringEchoesSampleBit(targetId));
-}
-
 bool IsStoryJournalUpdate(uint16_t kind)
 {
     switch (kind)
@@ -3601,6 +3592,41 @@ bool IsStoryJournalUpdate(uint16_t kind)
     default:
         return false;
     }
+}
+
+bool IsSharedTimedJournal(uint16_t eventKind, uint16_t flags)
+{
+    return (flags & CoopProtocol::kStoryEventFlagSharedTimerJournal) != 0 && IsStoryJournalUpdate(eventKind);
+}
+
+bool IsSharedOxygenWorldState(uint16_t eventKind, uint64_t targetId, int32_t count)
+{
+    if (eventKind == CoopProtocol::kStoryEventGlobalInt)
+    {
+        return count >= 0 && count <= 3 &&
+            (targetId == 1096463039ULL || // WorldState.CargoBayOxygenOn
+             targetId == 1480792856ULL || // WorldState.PowerSourceOxygenOn
+             targetId == 1052617007ULL);  // WorldState.PsychotronicsOxygenOn
+    }
+    if (eventKind == CoopProtocol::kStoryEventGlobalBool)
+    {
+        return (count == 0 || count == 1) &&
+            (targetId == 672822999ULL || // CargoBay.CargoCrewAllDie
+             targetId == 239446249ULL || // WorldState.PowerPlantOxygenOffTooLong
+             targetId == 843504577ULL);  // WorldState.PsychotronicsOxygenOffTooLong
+    }
+    return false;
+}
+
+bool IsCrossAreaStoryEvent(uint16_t eventKind, uint64_t targetId, int32_t count, uint16_t flags = 0)
+{
+    return IsSharedAccessGrant(eventKind, targetId, count) ||
+        IsDeepStorageLockdown(eventKind, targetId, count, flags) ||
+        IsDataVaultRelease(eventKind, targetId, flags) ||
+        IsSharedTimedJournal(eventKind, flags) ||
+        IsSharedOxygenWorldState(eventKind, targetId, count) ||
+        (eventKind == CoopProtocol::kStoryEventCoralQuestScan && count == 1 && CoralScanBit(targetId)) ||
+        (eventKind == CoopProtocol::kStoryEventGatheringEchoesSample && count == 1 && GatheringEchoesSampleBit(targetId));
 }
 
 constexpr uint64_t HashNormalizedLevelName(std::string_view levelName)
@@ -8533,6 +8559,10 @@ static auto s_hookArkObjectiveComponentDeactivateTask = ArkObjectiveComponent::F
 static auto s_hookArkObjectiveComponentCompleteTask = ArkObjectiveComponent::FCompleteTask.MakeHook();
 static auto s_hookArkObjectiveComponentFailTask = ArkObjectiveComponent::FFailTask.MakeHook();
 static auto s_hookArkObjectiveComponentSetObjectiveDescription = ArkObjectiveComponent::FSetObjectiveDescription.MakeHook();
+static auto s_hookArkObjectiveTimerSet = ArkObjectiveComponent::FSetTaskTimeRemaining.MakeHook();
+// ArkDelegate.h documents this native timer callback.
+static PreyFunction<void(void*)> s_funcArkObjectiveTimerElapsed(0x14BE670);
+static auto s_hookArkObjectiveTimerElapsed = s_funcArkObjectiveTimerElapsed.MakeHook();
 static auto s_hookArkSpeakerBaseTriggerRule = ArkSpeakerBase::FTriggerRule.MakeHook();
 static auto s_hookArkSpeakerBasePlayResponse = ArkSpeakerBase::FPlayResponse.MakeHook();
 static auto s_hookArkSpeakerBaseSetCharacter = ArkSpeakerBase::FSetCharacter.MakeHook();
@@ -23314,6 +23344,19 @@ static void ArkObjectiveComponent_FailTask_Hook(ArkObjectiveComponent* component
             "ArkObjectiveComponent::FailTask");
 }
 
+static void ArkObjectiveTimerSet_Hook(ArkObjectiveComponent* component, int64_t taskId, float remaining, bool showOnHud)
+{
+    s_hookArkObjectiveTimerSet.InvokeOrig(component, taskId, remaining, showOnHud);
+    if (gMod)
+        gMod->OnNativeObjectiveTimerSet(component, static_cast<uint64_t>(taskId), remaining, showOnHud);
+}
+
+static void ArkObjectiveTimerElapsed_Hook(void* node)
+{
+    if (!gMod || !node || gMod->OnNativeObjectiveTimerElapsed(node))
+        s_hookArkObjectiveTimerElapsed.InvokeOrig(node);
+}
+
 static bool TryReadStoryObjectiveDescriptionState(
     ArkObjectiveComponent* component,
     const int64_t descriptionId,
@@ -28460,6 +28503,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     }
     if (!loadFailed && !arkLevelTransitionComplete)
     {
+        ResetObjectiveTimers();
         m_pendingStoryEvents.clear();
         m_activePendingStoryRetryCount = 0;
         ResetDeepStoragePlot();
@@ -33923,6 +33967,8 @@ void ModMain::InitHooks()
         s_hookArkObjectiveComponentCompleteTask.SetHookFunc(&ArkObjectiveComponent_CompleteTask_Hook);
         s_hookArkObjectiveComponentFailTask.SetHookFunc(&ArkObjectiveComponent_FailTask_Hook);
         s_hookArkObjectiveComponentSetObjectiveDescription.SetHookFunc(&ArkObjectiveComponent_SetObjectiveDescription_Hook);
+        s_hookArkObjectiveTimerSet.SetHookFunc(&ArkObjectiveTimerSet_Hook);
+        s_hookArkObjectiveTimerElapsed.SetHookFunc(&ArkObjectiveTimerElapsed_Hook);
         s_hookArkSpeakerBaseTriggerRule.SetHookFunc(&ArkSpeakerBase_TriggerRule_CoopHook);
         s_hookArkSpeakerBasePlayResponse.SetHookFunc(&ArkSpeakerBase_PlayResponse_Hook);
         s_hookArkSpeakerBaseSetCharacter.SetHookFunc(&ArkSpeakerBase_SetCharacter_CoopHook);
@@ -38157,6 +38203,7 @@ void ModMain::MainUpdate(unsigned updateFlags)
     TickRemoteEnemySmoothing(frameTime, realFrameTime);
     tracePostProxyStep("after TickRemoteEnemySmoothing");
     TickAreaLease(frameTime);
+    TickObjectiveTimers(frameTime);
     tracePostProxyStep("after TickAreaLease");
     TickHostProxyCombatStimulus(frameTime);
     tracePostProxyStep("after TickHostProxyCombatStimulus");
@@ -48238,6 +48285,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             int objectiveState = static_cast<int>(EArkObjectiveState::UNASSIGNED);
             bool taskKnown = false;
             int taskState = static_cast<int>(EArkObjectiveTaskState::INACTIVE);
+            float taskSecondsRemaining = -1.0f;
             bool objectiveDescriptionKnown = false;
             bool objectiveDescriptionActive = false;
             int conversationStatus = static_cast<int>(EArkConversationStatus::not_started);
@@ -48388,6 +48436,18 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                             &reason))
                     {
                         taskState = static_cast<int>(task);
+                    }
+                    if (taskKnown)
+                    {
+                        TryGuardedCall(
+                            "runtime story probe task GetTimeRemaining",
+                            [objectiveComponent, signedId]() -> float
+                            {
+                                const auto* foundTask = objectiveComponent->FindTask(signedId);
+                                return foundTask ? foundTask->GetTimeRemaining() : -1.0f;
+                            },
+                            taskSecondsRemaining,
+                            &reason);
                     }
 
                     TryReadStoryObjectiveDescriptionState(
@@ -48554,6 +48614,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 "_objective_" + std::to_string(objectiveState) +
                 "_taskKnown_" + std::to_string(taskKnown ? 1 : 0) +
                 "_task_" + std::to_string(taskState) +
+                "_taskSecondsRemaining_" + std::to_string(taskSecondsRemaining) +
                 "_objectiveDescriptionKnown_" + std::to_string(objectiveDescriptionKnown ? 1 : 0) +
                 "_objectiveDescription_" + std::to_string(objectiveDescriptionActive ? 1 : 0) +
                 "_conversationStatus_" + std::to_string(conversationStatus) +
@@ -55091,6 +55152,7 @@ void ModMain::ResetStoryEventState(const char* lastEvent)
     m_lastStoryEvent = lastEvent ? lastEvent : "-";
     m_appliedStoryEventIds.clear();
     m_storyRemoteEventCounts.clear();
+    ResetObjectiveTimers();
     m_pendingStoryEvents.clear();
     m_activePendingStoryRetryCount = 0;
     m_mirroringCookIntro = false;
@@ -62843,6 +62905,31 @@ void ModMain::OnLocalStoryFabricationPlanGranted(
     QueueLocalStoryEventForHook(CoopProtocol::kStoryEventGrantFabricationPlan, id, std::max(1, count), flags, reason);
 }
 
+bool ModMain::IsTrackedTimedObjective(
+    const ArkObjectiveComponent& component, uint16_t eventKind, uint64_t id) const
+{
+    if (m_objectiveTimers.empty())
+        return false;
+
+    // The native graph can set its description before the timed task completes.
+    for (const auto& objective : component.GetObjectives())
+    {
+        const auto* data = objective.m_pData;
+        if (!data)
+            continue;
+
+        const auto matchesId = [id](const auto& entry) { return static_cast<uint64_t>(entry.m_id) == id; };
+        const bool matches = eventKind == CoopProtocol::kStoryEventObjectiveDescription
+            ? std::any_of(data->m_descriptions.begin(), data->m_descriptions.end(), matchesId)
+            : matchesId(*data);
+        if (matches)
+            return std::any_of(data->m_tasks.begin(), data->m_tasks.end(), [this](const auto& task) {
+                return m_objectiveTimers.find(static_cast<uint64_t>(task.m_id)) != m_objectiveTimers.end();
+            });
+    }
+    return false;
+}
+
 void ModMain::OnLocalStoryObjectiveStateChanged(
     ArkObjectiveComponent* component,
     uint64_t id,
@@ -62878,7 +62965,9 @@ void ModMain::OnLocalStoryObjectiveStateChanged(
         return;
     }
 
-    const uint16_t flags = showOnHud ? CoopProtocol::kStoryEventFlagShowHud : 0;
+    uint16_t flags = showOnHud ? CoopProtocol::kStoryEventFlagShowHud : 0;
+    if (IsTrackedTimedObjective(*component, eventKind, id))
+        flags |= CoopProtocol::kStoryEventFlagSharedTimerJournal;
     QueueLocalStoryEventForHook(eventKind, id, state, flags, reason);
 }
 
@@ -62919,7 +63008,13 @@ void ModMain::OnLocalStoryTaskStateChanged(
         IsKnownSameLevel(m_localLevelName, kDeepStorageLevel);
     if (releasedVault && m_dataVaultReleaseEpoch == m_localWorldEpoch)
         return;
-    const uint16_t flags = releasedVault ? CoopProtocol::kStoryEventFlagDataVaultRelease : 0;
+    uint16_t flags = releasedVault ? CoopProtocol::kStoryEventFlagDataVaultRelease : 0;
+    if (m_objectiveTimers.find(id) != m_objectiveTimers.end() ||
+        (eventKind == CoopProtocol::kStoryEventTaskActivated &&
+            component->GetTaskTimeRemaining(static_cast<int64_t>(id)) > 0.0f))
+    {
+        flags |= CoopProtocol::kStoryEventFlagSharedTimerJournal;
+    }
     if (QueueLocalStoryEventForHook(eventKind, id, state, flags, reason) && releasedVault)
     {
         m_dataVaultReleaseEpoch = m_localWorldEpoch;
@@ -62936,7 +63031,9 @@ void ModMain::OnLocalStoryObjectiveDescriptionChanged(
     if (!changed || !IsLocalStoryObjectiveComponent(component))
         return;
 
-    QueueLocalStoryEventForHook(CoopProtocol::kStoryEventObjectiveDescription, id, 1, 0, reason);
+    constexpr auto kind = CoopProtocol::kStoryEventObjectiveDescription;
+    const uint16_t flags = IsTrackedTimedObjective(*component, kind, id) ? CoopProtocol::kStoryEventFlagSharedTimerJournal : 0;
+    QueueLocalStoryEventForHook(kind, id, 1, flags, reason);
 }
 
 void ModMain::OnDeepStorageAlexStarted()
@@ -71518,6 +71615,9 @@ void ModMain::HandleStoryEvent(
     ++m_receivedStoryEventPackets;
 
     const bool sharedAccessGrant = IsSharedAccessGrant(packet);
+    const bool sharedTimedJournal = IsSharedTimedJournal(packet.eventKind, packet.flags);
+    const bool sharedOxygenWorldState =
+        IsSharedOxygenWorldState(packet.eventKind, packet.targetId, packet.count);
     const bool crossAreaStory = IsCrossAreaStoryEvent(packet.eventKind, packet.targetId, packet.count, packet.flags);
     const bool cargoBayEarlyExit = IsCargoBayEarlyExitStoryEvent(packet);
     const bool reactorCompletion = IsReactorCompletionStoryEvent(packet);
@@ -71588,6 +71688,8 @@ void ModMain::HandleStoryEvent(
     {
         ++m_droppedStoryEventPackets;
         m_lastStoryEvent = sharedAccessGrant ? "drop_access_grant_during_save_load" :
+            sharedTimedJournal ? "drop_timed_journal_during_save_load" :
+            sharedOxygenWorldState ? "drop_oxygen_world_state_during_save_load" :
             cargoBayEarlyExit ? "drop_cargo_bay_exit_during_save_load" :
             reactorCompletion ? "drop_reactor_completion_during_save_load" :
             cookRegulator ? "drop_cook_regulator_during_save_load" :
@@ -71629,8 +71731,8 @@ void ModMain::HandleStoryEvent(
     }
 
     const bool defer =
-        ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && loading) ||
-        ((sharedAccessGrant || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && !IsGameReady()) ||
+        ((sharedAccessGrant || sharedTimedJournal || sharedOxygenWorldState || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && loading) ||
+        ((sharedAccessGrant || sharedTimedJournal || sharedOxygenWorldState || gatheringEchoesSample || cargoBayEarlyExit || crossAreaProgress || journalUpdate) && !IsGameReady()) ||
         (otherArea && keepUntilArea);
     if (defer)
     {
@@ -71667,6 +71769,8 @@ void ModMain::HandleStoryEvent(
 
         m_pendingStoryEvents.push_back({packet, keepUntilArea, 0});
         m_lastStoryEvent = sharedAccessGrant ? "deferred_access_grant_during_area_load" :
+            sharedTimedJournal ? "deferred_timed_journal_during_area_load" :
+            sharedOxygenWorldState ? "deferred_oxygen_world_state_during_area_load" :
             gatheringEchoesSample ? "deferred_gathering_echoes_sample_during_area_load" :
             cargoBayEarlyExit ? "deferred_cargo_bay_exit_during_area_load" :
             reactorCompletion ? "deferred_reactor_completion_during_area_load" :
@@ -72437,9 +72541,10 @@ bool ModMain::QueueReliablePayloadToEndpoint(
                 bytes + sequenceEnd,
                 payloadSize - sequenceEnd) == 0;
     };
-    // A start/stop/start can queue before the first start is acknowledged.
-    const auto duplicate = payloadType == static_cast<uint16_t>(CoopProtocol::PacketType::NpcConsciousness) ?
-        m_reliableSendQueue.rend() : std::find_if(
+    // ObjectiveTimer and NpcConsciousness transitions can rearm before prior packets are acknowledged.
+    const auto duplicate = (payloadType == static_cast<uint16_t>(CoopProtocol::PacketType::ObjectiveTimer) ||
+        payloadType == static_cast<uint16_t>(CoopProtocol::PacketType::NpcConsciousness))
+        ? m_reliableSendQueue.rend() : std::find_if(
         m_reliableSendQueue.rbegin(),
         m_reliableSendQueue.rend(),
         [&](const PendingReliablePacket& pending)
@@ -72951,6 +73056,7 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         packet.payloadSize == sizeof(CoopProtocol::SharedDropPacket) && IsSharedDropServiceReady();
     if (!isCrossWorldControlPayload &&
         !IsTravelSafeStoryPayload(packet.payloadType, packet.payload, packet.payloadSize) &&
+        reliablePayloadType != CoopProtocol::PacketType::ObjectiveTimer &&
         !sharedDropServiceReceiveReady &&
         (m_loadControlNetworkPumpActive ||
             (!IsSessionGameplayReady() &&
@@ -73391,6 +73497,13 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
         {
             HandleDialogueLease(packet);
         }
+        return;
+    }
+    case CoopProtocol::PacketType::ObjectiveTimer:
+    {
+        CoopProtocol::ObjectiveTimerPacket packet{};
+        if (CopyReliablePayload(payload, payloadSize, packet))
+            HandleObjectiveTimer(packet);
         return;
     }
     case CoopProtocol::PacketType::TimeDilation:
@@ -75846,6 +75959,14 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
             m_networkStatus = std::to_string(m_remotePeers.size() + 1) + " players connected";
             LogCoop(m_networkStatus);
         }
+    }
+
+    if (m_networkMode == CoopNetworkMode::Host && (newPeer || remoteBecameAvailable || remoteWorldChanged) &&
+        packetWorldEpoch == m_localWorldEpoch)
+    {
+        for (const auto& entry : m_objectiveTimers)
+            if (entry.second.snapshot.generation != 0)
+                SendObjectiveTimer(entry.second.snapshot, fromAddress, fromPort);
     }
 
     if (packet.accountToken == m_primaryRemotePeerToken &&

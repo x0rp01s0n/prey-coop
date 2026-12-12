@@ -1717,6 +1717,8 @@ public:
     void RecordLocalCookIntroNodePlayed(uint16_t nodeId);
     bool IsCookIntroDialogue(uint64_t ruleId) const;
     void OnLocalStoryRemoteEventTriggered(uint64_t id, const char* reason);
+    void OnNativeObjectiveTimerSet(ArkObjectiveComponent* component, uint64_t taskId, float remaining, bool showOnHud);
+    bool OnNativeObjectiveTimerElapsed(const void* node);
     void OnDeepStorageAlexStarted();
     void SerializeCoralQuestScans(ArkObjectiveComponent* component, TSerialize serializer);
     void ResetCoralQuestScans(ArkObjectiveComponent* component);
@@ -2102,6 +2104,13 @@ private:
     bool IsLocalStoryFabricationPlanComponent(const ArkFabricationPlanComponent* component) const;
     bool IsLocalStoryObjectiveComponent(const ArkObjectiveComponent* component) const;
     void ApplyPendingCoralQuestScans();
+    void ResetObjectiveTimers();
+    void TickObjectiveTimers(float frameTime);
+    void PublishObjectiveTimer(CoopProtocol::ObjectiveTimerPacket packet);
+    void HandleObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet);
+    void SendObjectiveTimer(const CoopProtocol::ObjectiveTimerPacket& packet, uint32_t address = 0, uint16_t port = 0);
+    void ApplyObjectiveTimer(uint64_t taskId);
+    bool IsTrackedTimedObjective(const ArkObjectiveComponent& component, uint16_t eventKind, uint64_t id) const;
     void ResetDeepStoragePlot();
     void PrepareAuthoredMissionTransition(const char* nextLevel);
     bool EnsureDeepStorageForPlot();
@@ -3565,6 +3574,26 @@ private:
     };
     std::vector<PendingStoryEvent> m_pendingStoryEvents;
     uint16_t m_activePendingStoryRetryCount = 0;
+    struct ObjectiveTimerState
+    {
+        CoopProtocol::ObjectiveTimerPacket snapshot{};
+        uint32_t appliedGeneration = 0;
+        uint32_t appliedLevelEpoch = 0;
+        bool pendingApply = false;
+        bool pendingLocalStart = false;
+        bool pendingLocalStop = false;
+        bool pendingLocalElapsed = false;
+        bool pendingLocalUpdated = false;
+        uint32_t pendingStartBaseGeneration = 0;
+        float pendingLocalRemaining = 0.0f;
+        bool pendingLocalShowOnHud = false;
+    };
+    std::unordered_map<uint64_t, ObjectiveTimerState> m_objectiveTimers;
+    uint32_t m_objectiveTimerGeneration = 0;
+    float m_objectiveTimerSampleSeconds = 0.0f;
+    bool m_seededNativeObjectiveTimers = false;
+    bool m_applyingObjectiveTimer = false;
+    bool m_replayingObjectiveTimerExpiry = false;
     int m_coralQuestScans = 0;
     int m_pendingCoralQuestScans = 0;
     uint32_t m_pendingCoralQuestScansEpoch = 0;

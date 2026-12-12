@@ -32,6 +32,7 @@ set(SOURCE_FILES
 	CoopDoorRangePolicy.h
 	CoopEntityLifecycle.cpp
 	CoopLivePropSync.cpp
+	CoopObjectiveTimerSync.cpp
 	CoopMultiplayerUi.cpp
 	CoopPortraits.cpp
 	CoopPortraitAssets.generated.h
