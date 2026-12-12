@@ -39,10 +39,23 @@ namespace
 using CoopRuntimeGuards::GetRuntimeModulePath;
 using CoopRuntimeGuards::GetRuntimeGuardSnapshot;
 using CoopRuntimeGuards::IsLikelyRuntimeCppObject;
+using CoopRuntimeGuards::IsRuntimePointerInLoadedModule;
 using CoopRuntimeGuards::ReadRuntimeCString;
 using CoopRuntimeGuards::TryGuardedCall;
 using CoopRuntimeGuards::TryGuardedVoidCall;
 using CoopRuntimeGuards::TryReadRuntimeValue;
+
+bool IsLikelyRuntimeObjectFast(const void* object)
+{
+    if (!object)
+        return false;
+    const void* vtable = nullptr;
+    if (!TryReadRuntimeValue(reinterpret_cast<const void* const*>(object), vtable) || !vtable)
+        return false;
+    const void* firstSlot = nullptr;
+    return TryReadRuntimeValue(reinterpret_cast<const void* const*>(vtable), firstSlot) &&
+        IsRuntimePointerInLoadedModule(vtable);
+}
 
 constexpr float kCommandPollSeconds = 0.25f;
 
@@ -266,7 +279,7 @@ std::string CoopRuntimeExtractor::GetCurrentLevelName() const
     std::string guardReason;
     if (!gEnv || !gEnv->pGame ||
         !TryGuardedCall("IGame::GetIGameFramework", []() { return gEnv->pGame->GetIGameFramework(); }, framework, &guardReason) ||
-        !IsLikelyRuntimeCppObject(framework))
+        !IsLikelyRuntimeObjectFast(framework))
     {
         return "unknown";
     }
@@ -602,7 +615,7 @@ bool CoopRuntimeExtractor::ProbeExtensionAcrossSnapshot(const std::string& exten
     IGameFramework* framework = nullptr;
     if (!gEnv || !gEnv->pGame ||
         !TryGuardedCall("IGame::GetIGameFramework", []() { return gEnv->pGame->GetIGameFramework(); }, framework, &guardReason) ||
-        !IsLikelyRuntimeCppObject(framework))
+        !IsLikelyRuntimeObjectFast(framework))
     {
         if (!guardReason.empty())
             m_lastGuardFailure = guardReason;
