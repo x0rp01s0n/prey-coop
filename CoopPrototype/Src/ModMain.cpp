@@ -32338,7 +32338,12 @@ void ModMain::OnCryActionLoadGameFinished(const char* path, int result)
         m_lastSaveLoadPath = path;
 
     m_lastSaveLoadEvent = "LoadGame returned " + std::to_string(result);
-    if (result != eLGR_Ok && result != eLGR_Streaming)
+    if (result == eLGR_CantQuick_NeedFullLoad)
+    {
+        LogCoop("LoadGame requested full reload (eLGR_CantQuick_NeedFullLoad); keeping host load guard and peer preload active");
+        return;
+    }
+    if (result != eLGR_Ok && result != eLGR_Streaming && result != eLGR_CantQuick_NeedFullLoad)
     {
         if (m_networkMode == CoopNetworkMode::Host && m_hostManualLoadPreloadTransferStarted)
         {
