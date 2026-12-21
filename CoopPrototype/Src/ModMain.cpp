@@ -8622,7 +8622,6 @@ static auto s_hookArkLauncherMenuOnOptionMenuClose = ArkLauncherMenu::FOnOptionM
 static auto s_hookArkLauncherMenuOnUnload = ArkLauncherMenu::FOnUnload.MakeHook();
 static auto s_hookArkLauncherMenuOnInputEvent = ArkLauncherMenu::FOnInputEvent.MakeHook();
 static auto s_hookArkLauncherMenuOnAction = ArkLauncherMenu::FOnAction.MakeHook();
-static auto s_hookArkUIOptionMenuBaseInitEventSystem = ArkUIOptionMenuBase::FInitEventSystem.MakeHook();
 static auto s_hookArkPauseMenuSetMode = ArkPauseMenu::FSetMode.MakeHook();
 static auto s_hookArkPauseMenuOnPauseSelect = ArkPauseMenu::FOnPauseSelect.MakeHook();
 static auto s_hookArkPauseMenuOnInputEvent = ArkPauseMenu::FOnInputEvent.MakeHook();
@@ -26672,19 +26671,6 @@ static void ArkLauncherMenu_OnUnload_Hook(ArkLauncherMenu* menu, IUIElement* sen
     s_hookArkLauncherMenuOnUnload.InvokeOrig(menu, sender);
 }
 
-static void ArkUIOptionMenuBase_InitEventSystem_Hook(ArkUIOptionMenuBase* menu)
-{
-    s_hookArkUIOptionMenuBaseInitEventSystem.InvokeOrig(menu);
-    if (gMod && menu)
-    {
-        const char* elementName = menu->m_UIElementName.c_str();
-        if (elementName && (std::strstr(elementName, "Option") != nullptr || std::strstr(elementName, "option") != nullptr))
-        {
-            gMod->SetNativeOptionMenuInstance(static_cast<ArkUIOptionMenu*>(menu));
-        }
-    }
-}
-
 static bool ArkLauncherMenu_OnInputEvent_Hook(ArkLauncherMenu* menu, const SInputEvent& event)
 {
     if (gMod && gMod->ShouldBlockNativeLauncherInput())
@@ -34005,7 +33991,6 @@ void ModMain::InitHooks()
     s_hookArkLauncherMenuOnUnload.SetHookFunc(&ArkLauncherMenu_OnUnload_Hook);
     s_hookArkLauncherMenuOnInputEvent.SetHookFunc(&ArkLauncherMenu_OnInputEvent_Hook);
     s_hookArkLauncherMenuOnAction.SetHookFunc(&ArkLauncherMenu_OnAction_Hook);
-    s_hookArkUIOptionMenuBaseInitEventSystem.SetHookFunc(&ArkUIOptionMenuBase_InitEventSystem_Hook);
     s_hookArkPauseMenuOnPauseSelect.SetHookFunc(&ArkPauseMenu_OnPauseSelect_Hook);
     s_hookArkPauseMenuOnInputEvent.SetHookFunc(&ArkPauseMenu_OnInputEvent_Hook);
     s_hookArkPauseMenuOnAction.SetHookFunc(&ArkPauseMenu_OnAction_Hook);
