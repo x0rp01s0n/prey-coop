@@ -565,6 +565,7 @@ bool ModMain::ShouldBlockJoinInput() const
         m_saveLoadGuardActive &&
         !m_waitingForPostLoadContinue;
     const bool awaitingInitialHostState =
+        m_hasRemoteSession &&
         m_clientAwaitingHostPlayerState &&
         !m_sessionGameplayReady &&
         !m_waitingForPostLoadContinue &&

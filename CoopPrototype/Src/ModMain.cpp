@@ -38128,6 +38128,14 @@ void ModMain::MainUpdate(unsigned updateFlags)
         m_multiplayerKickRequestedToken = 0;
         KickRemotePeer(accountToken);
     }
+    if (IsClientWaitingInHostMainMenuLobby() && !m_multiplayerInNativeOptions && !m_showMultiplayerUi)
+    {
+        m_showMultiplayerUi = true;
+        m_multiplayerOpenedFromNativeMainMenu = !IsGameReady();
+        m_multiplayerOpenedFromNativePauseMenu = false;
+        m_multiplayerUiTab = 4;
+        ArmMultiplayerUiInputGuard();
+    }
     if (m_multiplayerRestartRequired &&
         !m_sharedDropDeliveryRecoveryRequired &&
         m_networkMode == CoopNetworkMode::Off &&

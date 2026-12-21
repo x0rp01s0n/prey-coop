@@ -96,35 +96,6 @@ void DrawSectionLabel(const char* label)
     ImGui::Separator();
 }
 
-float GetMultiplayerUiDpiScale(const ImGuiViewport* viewport)
-{
-    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
-    static GetDpiForWindowFn getDpiForWindow = []() -> GetDpiForWindowFn
-    {
-        if (HMODULE user32 = GetModuleHandleW(L"user32.dll"))
-        {
-            if (auto* fn = GetProcAddress(user32, "GetDpiForWindow"))
-                return reinterpret_cast<GetDpiForWindowFn>(fn);
-        }
-        return nullptr;
-    }();
-    float detected = 0.0f;
-    if (getDpiForWindow)
-    {
-        if (HWND hwnd = GetActiveWindow())
-        {
-            const UINT dpi = getDpiForWindow(hwnd);
-            if (dpi > 0)
-                detected = static_cast<float>(dpi) / 96.0f;
-        }
-    }
-    if (detected <= 0.0f && viewport && viewport->DpiScale > 0.0f)
-        detected = viewport->DpiScale;
-    if (detected <= 0.0f)
-        detected = 1.0f;
-    return std::clamp(detected, 1.0f, 3.0f);
-}
-
 struct GamepadButtonEdges
 {
     bool connected = false;
@@ -223,10 +194,9 @@ void ModMain::DrawMultiplayerUi()
     }
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float dpiScale = GetMultiplayerUiDpiScale(viewport);
     const float baseFontPx = std::max(1.0f, ImGui::GetFont() ? ImGui::GetFont()->FontSize : 16.0f);
-    const float minReadablePx = (10.0f * (96.0f / 72.0f)) * dpiScale;
-    const float minFontScale = std::clamp(minReadablePx / baseFontPx, 0.85f, 2.25f);
+    const float minReadablePx = 13.5f;
+    const float minFontScale = std::clamp(minReadablePx / baseFontPx, 0.85f, 1.0f);
     const float uiScale = std::clamp(std::min(viewport->Size.x / 1920.0f, viewport->Size.y / 1080.0f), 0.65f, 2.25f);
     const float fontScale = std::clamp(std::max(uiScale, minFontScale), 0.85f, 2.25f);
     const float controlScale = std::max(uiScale, fontScale);
@@ -988,13 +958,18 @@ void ModMain::DrawMultiplayerUi()
             const RemotePeerSession& peer = entry.second;
             ImGui::PushID(static_cast<int>(peer.accountToken ^ (peer.accountToken >> 32)));
             ImGui::Separator();
+            const bool peerWorldReady = (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
+            const char* peerArea = (!peerWorldReady || peer.levelName.empty() || peer.levelName == "unknown")
+                ? "Main Menu"
+                : peer.levelName.c_str();
             ImGui::Text("%s", peer.username.empty() ? "Coop Player" : peer.username.c_str());
+            ImGui::SameLine(0.0f, S(8.0f));
+            ImGui::TextDisabled("%s", peerArea);
             const auto friendIt = std::find_if(
                 identity.friends.begin(),
                 identity.friends.end(),
                 [&](const CoopFriendEntry& f) { return f.accountToken == peer.accountToken; });
             const bool isFriend = friendIt != identity.friends.end();
-            ImGui::SameLine(std::max(S(140.0f), ImGui::GetWindowWidth() - S(190.0f)));
             if (ImGui::SmallButton(isFriend ? "UNFRIEND" : "ADD FRIEND"))
             {
                 if (isFriend)
@@ -1011,7 +986,7 @@ void ModMain::DrawMultiplayerUi()
             trackUiItem("host_friend_" + FormatAccountToken(peer.accountToken));
             if (m_networkMode == CoopNetworkMode::Host)
             {
-                ImGui::SameLine(std::max(S(230.0f), ImGui::GetWindowWidth() - S(82.0f)));
+                ImGui::SameLine(0.0f, S(8.0f));
                 ImGui::BeginDisabled(m_multiplayerKickRequestedToken != 0);
                 const bool kickPressed = ImGui::SmallButton("KICK");
                 trackUiItem("host_kick_" + FormatAccountToken(peer.accountToken));
@@ -1020,7 +995,6 @@ void ModMain::DrawMultiplayerUi()
                 ImGui::EndDisabled();
             }
             ImGui::TextDisabled("%s", FormatAccountToken(peer.accountToken).c_str());
-            ImGui::TextDisabled("%s", peer.levelName.empty() ? "-" : peer.levelName.c_str());
             ImGui::PopID();
         }
         ImGui::EndChild();
@@ -1209,7 +1183,8 @@ void ModMain::DrawMultiplayerUi()
                 ImGui::PushID(static_cast<int>(fi) + 10000);
                 ImGui::Separator();
                 ImGui::Text("%s", f.name.c_str());
-                ImGui::SameLine(std::max(S(160.0f), ImGui::GetWindowWidth() - S(96.0f)));
+                const float removeWidth = ImGui::CalcTextSize("REMOVE").x + ImGui::GetStyle().FramePadding.x * 2.0f + S(16.0f);
+                ImGui::SameLine(std::max(ImGui::GetCursorPosX() + S(12.0f), ImGui::GetWindowWidth() - removeWidth));
                 if (ImGui::SmallButton("REMOVE"))
                 {
                     identity.friends.erase(identity.friends.begin() + static_cast<std::ptrdiff_t>(fi));
@@ -1382,13 +1357,18 @@ void ModMain::DrawMultiplayerUi()
             const RemotePeerSession& peer = entry.second;
             ImGui::PushID(static_cast<int>(peer.accountToken ^ (peer.accountToken >> 32)));
             ImGui::Separator();
+            const bool peerWorldReady = (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
+            const char* peerArea = (!peerWorldReady || peer.levelName.empty() || peer.levelName == "unknown")
+                ? "Main Menu"
+                : peer.levelName.c_str();
             ImGui::Text("%s", peer.username.empty() ? "Coop Player" : peer.username.c_str());
+            ImGui::SameLine(0.0f, S(8.0f));
+            ImGui::TextDisabled("%s", peerArea);
             const auto friendIt = std::find_if(
                 identity.friends.begin(),
                 identity.friends.end(),
                 [&](const CoopFriendEntry& f) { return f.accountToken == peer.accountToken; });
             const bool isFriend = friendIt != identity.friends.end();
-            ImGui::SameLine(std::max(S(130.0f), ImGui::GetWindowWidth() - S(186.0f)));
             if (ImGui::SmallButton(isFriend ? "UNFRIEND" : "ADD FRIEND"))
             {
                 if (isFriend)
@@ -1405,7 +1385,7 @@ void ModMain::DrawMultiplayerUi()
             trackUiItem("session_friend_" + FormatAccountToken(peer.accountToken));
             if (m_networkMode == CoopNetworkMode::Host)
             {
-                ImGui::SameLine(std::max(S(210.0f), ImGui::GetWindowWidth() - S(76.0f)));
+                ImGui::SameLine(0.0f, S(8.0f));
                 ImGui::BeginDisabled(m_multiplayerKickRequestedToken != 0);
                 const bool kickPressed = ImGui::SmallButton("KICK");
                 trackUiItem("session_kick_" + FormatAccountToken(peer.accountToken));
@@ -1413,13 +1393,7 @@ void ModMain::DrawMultiplayerUi()
                     m_multiplayerKickRequestedToken = peer.accountToken;
                 ImGui::EndDisabled();
             }
-            const bool peerWorldReady = (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
-            const char* peerArea = (!peerWorldReady || peer.levelName.empty())
-                ? "Main Menu"
-                : peer.levelName.c_str();
             ImGui::TextDisabled("%s", FormatAccountToken(peer.accountToken).c_str());
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", peerArea);
             ImGui::PopID();
         }
         ImGui::EndChild();
