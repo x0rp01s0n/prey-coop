@@ -1500,6 +1500,8 @@ private:
         EntityId muzzleEffectEntityId = INVALID_ENTITYID;
         std::vector<unsigned> muzzleEffectIds;
         float muzzleEffectSeconds = 0.0f;
+        float muzzleEffectEmitSeconds = 0.0f;
+        bool muzzleEffectKillOnClear = false;
         uint16_t lastPoseFireSerial = 0;
         uint16_t lastPoseReloadSerial = 0;
         uint16_t lastPoseMeleeSerial = 0;
@@ -4947,6 +4949,8 @@ private:
     EntityId m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     std::vector<unsigned> m_proxyWeaponMuzzleEffectIds;
     float m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    float m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    bool m_proxyWeaponMuzzleEffectKillOnClear = false;
     std::string m_lastProxyWeaponMuzzleEvent = "-";
     struct PendingWorldParticleEffect
     {

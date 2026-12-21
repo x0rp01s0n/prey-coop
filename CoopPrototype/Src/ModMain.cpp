@@ -75385,6 +75385,8 @@ void ModMain::ApplyAdditionalRemotePose(
         peer.muzzleEffectIds.clear();
         peer.muzzleEffectEntityId = INVALID_ENTITYID;
         peer.muzzleEffectSeconds = 0.0f;
+        peer.muzzleEffectEmitSeconds = 0.0f;
+        peer.muzzleEffectKillOnClear = false;
         peer.lastPoseFireSerial = 0;
         peer.lastPoseReloadSerial = 0;
         peer.lastPoseMeleeSerial = 0;
@@ -87201,29 +87203,123 @@ bool ModMain::ApplyRemoteMimicVisual(IEntity& proxyEntity, const CoopProtocol::P
     return true;
 }
 
+namespace
+{
+void StopEffectsControllerEmission(
+    EntityEffects::CEffectsController& controller,
+    const std::vector<unsigned>& effectIds,
+    EntityId expectedEntityId)
+{
+    if (effectIds.empty() || expectedEntityId == INVALID_ENTITYID || !gEnv || !gEnv->pEntitySystem)
+        return;
+
+    IEntity* liveEntity = gEnv->pEntitySystem->GetEntity(expectedEntityId);
+    if (!liveEntity || controller.m_pOwnerEntity != liveEntity)
+        return;
+
+    for (unsigned effectId : effectIds)
+    {
+        if (effectId == 0)
+            continue;
+        IParticleEmitter* emitter = nullptr;
+        if (!TryGuardedCall(
+                "stop muzzle effect GetEffectEmitter",
+                [&controller, effectId]() { return controller.GetEffectEmitter(effectId); },
+                emitter,
+                nullptr))
+        {
+            continue;
+        }
+        if (!emitter || !IsLikelyRuntimeObjectFastInModMain(emitter))
+            continue;
+        TryGuardedVoidCall(
+            "stop muzzle effect Activate(false)",
+            [emitter]() { emitter->Activate(false); },
+            nullptr);
+    }
+}
+
+void KillEffectsControllerEmitters(
+    EntityEffects::CEffectsController& controller,
+    const std::vector<unsigned>& effectIds,
+    EntityId expectedEntityId)
+{
+    if (effectIds.empty() || expectedEntityId == INVALID_ENTITYID || !gEnv || !gEnv->pEntitySystem)
+        return;
+
+    IEntity* liveEntity = gEnv->pEntitySystem->GetEntity(expectedEntityId);
+    if (!liveEntity || controller.m_pOwnerEntity != liveEntity)
+        return;
+
+    for (unsigned effectId : effectIds)
+    {
+        if (effectId == 0)
+            continue;
+        IParticleEmitter* emitter = nullptr;
+        if (!TryGuardedCall(
+                "kill muzzle effect GetEffectEmitter",
+                [&controller, effectId]() { return controller.GetEffectEmitter(effectId); },
+                emitter,
+                nullptr))
+        {
+            continue;
+        }
+        if (!emitter || !IsLikelyRuntimeObjectFastInModMain(emitter))
+            continue;
+        TryGuardedVoidCall(
+            "kill muzzle effect Kill",
+            [emitter]() { emitter->Kill(); },
+            nullptr);
+    }
+}
+} // namespace
+
 void ModMain::ClearProxyWeaponMuzzleEffects(const char* reason)
 {
     const bool hadEffects =
         !m_proxyWeaponMuzzleEffectIds.empty() ||
         m_proxyWeaponMuzzleEffectEntityId != INVALID_ENTITYID ||
-        m_proxyWeaponMuzzleEffectSeconds > 0.0f;
+        m_proxyWeaponMuzzleEffectSeconds > 0.0f ||
+        m_proxyWeaponMuzzleEffectEmitSeconds > 0.0f;
     if (!hadEffects)
         return;
 
-    try
+    IEntity* liveEntity =
+        (m_proxyWeaponMuzzleEffectEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            ? gEnv->pEntitySystem->GetEntity(m_proxyWeaponMuzzleEffectEntityId)
+            : nullptr;
+    if (liveEntity && m_proxyWeaponMuzzleEffects.m_pOwnerEntity == liveEntity)
     {
-        m_proxyWeaponMuzzleEffects.FreeAllEffects();
+        if (m_proxyWeaponMuzzleEffectKillOnClear)
+        {
+            KillEffectsControllerEmitters(
+                m_proxyWeaponMuzzleEffects,
+                m_proxyWeaponMuzzleEffectIds,
+                m_proxyWeaponMuzzleEffectEntityId);
+        }
+        try
+        {
+            m_proxyWeaponMuzzleEffects.FreeAllEffects();
+        }
+        catch (...)
+        {
+            m_proxyWeaponMuzzleEffectsDisabled = true;
+            ++m_proxyWeaponMuzzleEffectFailures;
+            m_lastProxyWeaponMuzzleEvent = "muzzle_effect_clear_exception disabled";
+        }
     }
-    catch (...)
+    else
     {
-        m_proxyWeaponMuzzleEffectsDisabled = true;
-        ++m_proxyWeaponMuzzleEffectFailures;
-        m_lastProxyWeaponMuzzleEvent = "muzzle_effect_clear_exception disabled";
+        m_proxyWeaponMuzzleEffects.m_pOwnerEntity = nullptr;
+        m_proxyWeaponMuzzleEffects.m_attachedEffects.clear();
+        m_proxyWeaponMuzzleEffects.m_effectGeneratorId = 0;
     }
 
     m_proxyWeaponMuzzleEffectIds.clear();
     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectKillOnClear = false;
     ++m_proxyWeaponMuzzleEffectClears;
     if (!m_proxyWeaponMuzzleEffectsDisabled)
     {
@@ -87335,6 +87431,8 @@ bool ModMain::TriggerProxyParticleEffect(
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectKillOnClear = false;
         m_lastProxyWeaponMuzzleEvent = "proxy_particle_exception disabled";
         return false;
     }
@@ -87956,6 +88054,8 @@ void ModMain::ResetWorldPresentationForLoad(const char* reason, bool allowNative
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectKillOnClear = false;
         for (auto& entry : m_remotePeers)
         {
             RemotePeerSession& peer = entry.second;
@@ -87965,6 +88065,8 @@ void ModMain::ResetWorldPresentationForLoad(const char* reason, bool allowNative
             peer.muzzleEffectIds.clear();
             peer.muzzleEffectEntityId = INVALID_ENTITYID;
             peer.muzzleEffectSeconds = 0.0f;
+            peer.muzzleEffectEmitSeconds = 0.0f;
+            peer.muzzleEffectKillOnClear = false;
             peer.lastPoseFireSerial = 0;
             peer.lastPoseReloadSerial = 0;
             peer.lastPoseMeleeSerial = 0;
@@ -89059,6 +89161,16 @@ bool ModMain::TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* w
         m_proxyWeaponMuzzleEffectFailures += failedLayers;
         m_proxyWeaponMuzzleEffectSeconds = ClampProxyFxDuration(
             maxDuration > 0.0f ? maxDuration : GetProxyWeaponMuzzleEffectDuration(weaponClass));
+        if (weaponClass == CoopProtocol::kPlayerPoseWeaponClassLaser)
+        {
+            m_proxyWeaponMuzzleEffectEmitSeconds = 0.03f;
+            m_proxyWeaponMuzzleEffectKillOnClear = true;
+        }
+        else
+        {
+            m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+            m_proxyWeaponMuzzleEffectKillOnClear = false;
+        }
         ++m_proxyWeaponMuzzleEffectTriggers;
         m_lastProxyWeaponMuzzleEvent =
             "muzzle_effect_trigger entity=" + std::to_string(proxyEntity->GetId()) +
@@ -89080,6 +89192,8 @@ bool ModMain::TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* w
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectKillOnClear = false;
         m_lastProxyWeaponMuzzleEvent = "muzzle_effect_exception disabled";
         if (!wasDisabled)
             LogCoop(m_lastProxyWeaponMuzzleEvent);
@@ -89093,6 +89207,7 @@ void ModMain::ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, c
         !peer.muzzleEffectIds.empty() ||
         peer.muzzleEffectEntityId != INVALID_ENTITYID ||
         peer.muzzleEffectSeconds > 0.0f ||
+        peer.muzzleEffectEmitSeconds > 0.0f ||
         !peer.muzzleEffects.m_attachedEffects.empty();
     if (!hadEffects)
         return;
@@ -89103,6 +89218,13 @@ void ModMain::ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, c
             : nullptr;
     if (liveEntity && peer.muzzleEffects.m_pOwnerEntity == liveEntity)
     {
+        if (peer.muzzleEffectKillOnClear)
+        {
+            KillEffectsControllerEmitters(
+                peer.muzzleEffects,
+                peer.muzzleEffectIds,
+                peer.muzzleEffectEntityId);
+        }
         try
         {
             peer.muzzleEffects.FreeAllEffects();
@@ -89127,6 +89249,8 @@ void ModMain::ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, c
     peer.muzzleEffectIds.clear();
     peer.muzzleEffectEntityId = INVALID_ENTITYID;
     peer.muzzleEffectSeconds = 0.0f;
+    peer.muzzleEffectEmitSeconds = 0.0f;
+    peer.muzzleEffectKillOnClear = false;
     ++m_proxyWeaponMuzzleEffectClears;
     if (!m_proxyWeaponMuzzleEffectsDisabled)
     {
@@ -89203,6 +89327,8 @@ bool ModMain::TriggerAdditionalProxyParticleEffect(
         peer.muzzleEffectIds.clear();
         peer.muzzleEffectEntityId = INVALID_ENTITYID;
         peer.muzzleEffectSeconds = 0.0f;
+        peer.muzzleEffectEmitSeconds = 0.0f;
+        peer.muzzleEffectKillOnClear = false;
         m_lastProxyWeaponMuzzleEvent = "additional_proxy_particle_exception disabled";
         if (!wasDisabled)
             LogCoop(m_lastProxyWeaponMuzzleEvent);
@@ -89392,6 +89518,16 @@ bool ModMain::TriggerAdditionalProxyWeaponMuzzleEffect(
         m_proxyWeaponMuzzleEffectFailures += failedLayers;
         peer.muzzleEffectSeconds = ClampProxyFxDuration(
             maxDuration > 0.0f ? maxDuration : GetProxyWeaponMuzzleEffectDuration(weaponClass));
+        if (weaponClass == CoopProtocol::kPlayerPoseWeaponClassLaser)
+        {
+            peer.muzzleEffectEmitSeconds = 0.03f;
+            peer.muzzleEffectKillOnClear = true;
+        }
+        else
+        {
+            peer.muzzleEffectEmitSeconds = 0.0f;
+            peer.muzzleEffectKillOnClear = false;
+        }
         ++m_proxyWeaponMuzzleEffectTriggers;
         m_lastProxyWeaponMuzzleEvent =
             "additional_muzzle_effect_trigger peer=" + std::to_string(peer.accountToken) +
@@ -89414,6 +89550,8 @@ bool ModMain::TriggerAdditionalProxyWeaponMuzzleEffect(
         peer.muzzleEffectIds.clear();
         peer.muzzleEffectEntityId = INVALID_ENTITYID;
         peer.muzzleEffectSeconds = 0.0f;
+        peer.muzzleEffectEmitSeconds = 0.0f;
+        peer.muzzleEffectKillOnClear = false;
         m_lastProxyWeaponMuzzleEvent = "additional_muzzle_effect_exception disabled";
         if (!wasDisabled)
             LogCoop(m_lastProxyWeaponMuzzleEvent);
@@ -89424,6 +89562,17 @@ bool ModMain::TriggerAdditionalProxyWeaponMuzzleEffect(
 void ModMain::TickProxyWeaponMuzzleEffects(float frameTime)
 {
     const float dt = std::min(std::max(frameTime, 0.0f), 0.1f);
+    if (m_proxyWeaponMuzzleEffectEmitSeconds > 0.0f)
+    {
+        m_proxyWeaponMuzzleEffectEmitSeconds = std::max(0.0f, m_proxyWeaponMuzzleEffectEmitSeconds - dt);
+        if (m_proxyWeaponMuzzleEffectEmitSeconds <= 0.0f)
+        {
+            StopEffectsControllerEmission(
+                m_proxyWeaponMuzzleEffects,
+                m_proxyWeaponMuzzleEffectIds,
+                m_proxyWeaponMuzzleEffectEntityId);
+        }
+    }
     if (m_proxyWeaponMuzzleEffectSeconds > 0.0f)
     {
         m_proxyWeaponMuzzleEffectSeconds = std::max(0.0f, m_proxyWeaponMuzzleEffectSeconds - dt);
@@ -89435,6 +89584,17 @@ void ModMain::TickProxyWeaponMuzzleEffects(float frameTime)
     {
         RemotePeerSession& peer = entry.second;
         peer.poseFireCooldownSeconds = std::max(0.0f, peer.poseFireCooldownSeconds - dt);
+        if (peer.muzzleEffectEmitSeconds > 0.0f)
+        {
+            peer.muzzleEffectEmitSeconds = std::max(0.0f, peer.muzzleEffectEmitSeconds - dt);
+            if (peer.muzzleEffectEmitSeconds <= 0.0f)
+            {
+                StopEffectsControllerEmission(
+                    peer.muzzleEffects,
+                    peer.muzzleEffectIds,
+                    peer.muzzleEffectEntityId);
+            }
+        }
         if (peer.muzzleEffectSeconds <= 0.0f)
             continue;
         peer.muzzleEffectSeconds = std::max(0.0f, peer.muzzleEffectSeconds - dt);
@@ -91934,6 +92094,8 @@ void ModMain::RemoveProxyOnly()
     m_proxyWeaponMuzzleEffectIds.clear();
     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectKillOnClear = false;
     m_remoteMimicVisualEntityId = INVALID_ENTITYID;
     m_remoteMimicVisualSlotIndex = -1;
     m_remoteMimicHiddenSlotIndex = -1;
@@ -91987,6 +92149,8 @@ IEntity* ModMain::SpawnProxyOnly(const Vec3& position, const Quat& rotation)
     m_proxyWeaponMuzzleEffectIds.clear();
     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectKillOnClear = false;
     m_remoteMimicVisualEntityId = INVALID_ENTITYID;
     m_remoteMimicVisualSlotIndex = -1;
     m_remoteMimicHiddenSlotIndex = -1;
@@ -93744,6 +93908,8 @@ void ModMain::RemoveRuntimeEntitiesBeforeNativeTransition(const char* reason)
                     m_proxyWeaponMuzzleEffectIds.clear();
                     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
                     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+                    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+                    m_proxyWeaponMuzzleEffectKillOnClear = false;
                     m_remoteMimicVisualEntityId = INVALID_ENTITYID;
                     m_remoteMimicVisualSlotIndex = -1;
                     m_remoteMimicHiddenSlotIndex = -1;
