@@ -86,13 +86,25 @@ bool CoopChat::HandleNativeWindowMessage(unsigned message, uint64_t wParam, int6
     const bool keyDown = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     const bool keyUp = message == WM_KEYUP || message == WM_SYSKEYUP;
     const uint32_t key = static_cast<uint32_t>(wParam & 0xffffu);
-    const bool chatOpenKey = key == VK_OEM_5;
+    const uint32_t scanCode = static_cast<uint32_t>((static_cast<uint64_t>(lParam) >> 16) & 0xffu);
+    const bool extended = (static_cast<uint64_t>(lParam) & (1ull << 24)) != 0;
+    const bool chatOpenKey =
+        key == VK_OEM_5 ||
+        (!extended && scanCode == 0x2Bu);
 
     // The opening key is also delivered as WM_CHAR by the native window.
     // Consume that character so it cannot leak into the first chat line.
     if (message == WM_CHAR && m_ignoreNextChar)
     {
         m_ignoreNextChar = false;
+        return true;
+    }
+
+    if (!m_chatOpen && message == WM_CHAR && key == '#')
+    {
+        m_chatOpen = true;
+        m_ignoreNextChar = false;
+        m_pendingHighSurrogate = 0;
         return true;
     }
 
@@ -118,6 +130,7 @@ bool CoopChat::HandleNativeWindowMessage(unsigned message, uint64_t wParam, int6
 
     if (keyDown)
     {
+        m_ignoreNextChar = false;
         if (key == VK_ESCAPE)
         {
             m_chatOpen = false;

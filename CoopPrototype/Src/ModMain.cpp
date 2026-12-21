@@ -39417,6 +39417,15 @@ void ModMain::RefreshServerBrowser()
         return;
     }
 
+    m_serverBrowserEntries.erase(
+        std::remove_if(
+            m_serverBrowserEntries.begin(),
+            m_serverBrowserEntries.end(),
+            [](const ServerBrowserEntry& entry) { return !entry.isCoopNetOnline; }),
+        m_serverBrowserEntries.end());
+    if (m_selectedServerIndex >= static_cast<int>(m_serverBrowserEntries.size()))
+        m_selectedServerIndex = -1;
+
     CoopProtocol::ServerQueryPacket packet = {};
     packet.sequence = CoopSerialSequence::Advance(m_controlSequence);
     packet.nonce =
@@ -39450,8 +39459,13 @@ void ModMain::HandleServerAdvertisement(
     const CoopProtocol::ServerAdvertisementPacket& packet,
     uint32_t fromAddress)
 {
-    if (packet.nonce != m_serverBrowserNonce || packet.gamePort == 0 || packet.hostAccountToken == 0)
+    if (packet.nonce != m_serverBrowserNonce ||
+        packet.gamePort == 0 ||
+        packet.hostAccountToken == 0 ||
+        (packet.flags & CoopProtocol::kServerAdvertisementLanVisible) == 0)
+    {
         return;
+    }
     const float now = GetNowSeconds();
     auto it = std::find_if(
         m_serverBrowserEntries.begin(),
@@ -39519,6 +39533,20 @@ void ModMain::TickServerBrowser()
     }
 
     const float now = GetNowSeconds();
+    for (ServerBrowserEntry& entry : m_serverBrowserEntries)
+    {
+        if (!entry.isCoopNetOnline && entry.favorite &&
+            entry.lastSeenTime >= 0.0f && now - entry.lastSeenTime > 15.0f)
+        {
+            entry.lastSeenTime = -1.0f;
+            entry.hostAccountToken = 0;
+            entry.playerCount = 0;
+            entry.maxPlayers = 0;
+            entry.pingMs = -1;
+            entry.levelName = "offline";
+            entry.passworded = false;
+        }
+    }
     m_serverBrowserEntries.erase(
         std::remove_if(
             m_serverBrowserEntries.begin(),
@@ -39528,6 +39556,8 @@ void ModMain::TickServerBrowser()
                 return !entry.isCoopNetOnline && entry.lastSeenTime >= 0.0f && now - entry.lastSeenTime > 15.0f && !entry.favorite;
             }),
         m_serverBrowserEntries.end());
+    if (m_selectedServerIndex >= static_cast<int>(m_serverBrowserEntries.size()))
+        m_selectedServerIndex = -1;
 }
 
 void ModMain::HandleServerQuery(
