@@ -1496,6 +1496,18 @@ private:
         bool weaponVisualZeroG = false;
         bool downed = false;
         bool sessionReady = false;
+        EntityEffects::CEffectsController muzzleEffects;
+        EntityId muzzleEffectEntityId = INVALID_ENTITYID;
+        std::vector<unsigned> muzzleEffectIds;
+        float muzzleEffectSeconds = 0.0f;
+        uint16_t lastPoseFireSerial = 0;
+        uint16_t lastPoseReloadSerial = 0;
+        uint16_t lastPoseMeleeSerial = 0;
+        uint16_t lastPoseSwitchSerial = 0;
+        uint16_t lastPosePsiSerial = 0;
+        uint16_t lastPosePsiImpactSerial = 0;
+        float poseFireCooldownSeconds = 0.0f;
+        bool poseMimicActive = false;
     };
 
     struct ServerBrowserEntry
@@ -2627,6 +2639,30 @@ private:
     void TickRemoteThermalTrapMarkers(float frameTime);
     bool TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* worldAimDirection, const char* reason);
     void ClearProxyWeaponMuzzleEffects(const char* reason);
+    void ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, const char* reason);
+    bool TriggerAdditionalProxyWeaponMuzzleEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        uint32_t weaponClass,
+        const Vec3* worldAimDirection,
+        const char* reason);
+    bool TriggerAdditionalProxyParticleEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        const char* effectName,
+        const Vec3& offset,
+        const Vec3& direction,
+        float duration,
+        float scale,
+        const char* reason,
+        bool clearExisting = true);
+    bool TriggerAdditionalProxyPsiCastEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        uint16_t psiFxKind,
+        int psiPower,
+        const Vec3* worldAimDirection,
+        const char* reason);
     void TickProxyWeaponMuzzleEffects(float frameTime);
     bool DebugProxyWeaponVisualCommand(const std::vector<std::string>& args, std::string& detail);
     bool DebugWorldParticleCommand(const std::vector<std::string>& args, std::string& detail);

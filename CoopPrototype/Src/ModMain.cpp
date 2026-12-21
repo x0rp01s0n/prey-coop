@@ -6991,7 +6991,7 @@ float GetProxyWeaponMuzzleEffectDuration(uint32_t weaponClass)
     switch (weaponClass)
     {
     case CoopProtocol::kPlayerPoseWeaponClassLaser:
-        return 0.03f;
+        return 0.14f;
     case CoopProtocol::kPlayerPoseWeaponClassStunGun:
         return 0.22f;
     case CoopProtocol::kPlayerPoseWeaponClassGooGun:
@@ -57579,7 +57579,8 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
                 ammoLoaded >= 0 &&
                 ammoLoaded < m_lastLocalPoseFireAmmoLoaded)
             {
-                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, 0.20f);
+                const float impulse = SupportsPoseSustainedFireAnimation(weaponClass) ? 0.10f : 0.20f;
+                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, impulse);
                 m_localPoseFireSerial = NextPoseActionSerial(m_localPoseFireSerial);
                 m_lastPoseActionEvent =
                     "local_pose_action fire_ammo class=" + std::to_string(weaponClass) +
@@ -57588,9 +57589,9 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
             }
             else if (SupportsPoseSustainedFireAnimation(weaponClass) &&
                 isAttacking &&
-                m_localPoseFireImpulseSeconds <= 0.03f)
+                m_localPoseFireImpulseSeconds <= 0.05f)
             {
-                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, 0.12f);
+                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, 0.10f);
                 m_localPoseFireSerial = NextPoseActionSerial(m_localPoseFireSerial);
                 m_lastPoseActionEvent =
                     "local_pose_action fire_sustained class=" + std::to_string(weaponClass);
@@ -74602,6 +74603,15 @@ void ModMain::RetireRemotePeerProxyForAreaChange(RemotePeerSession& peer, const 
     peer.weaponVisualLowCrouched = false;
     peer.weaponVisualZeroG = false;
     peer.weaponVisualPath.clear();
+    ClearAdditionalProxyWeaponMuzzleEffects(peer, reason);
+    peer.lastPoseFireSerial = 0;
+    peer.lastPoseReloadSerial = 0;
+    peer.lastPoseMeleeSerial = 0;
+    peer.lastPoseSwitchSerial = 0;
+    peer.lastPosePsiSerial = 0;
+    peer.lastPosePsiImpactSerial = 0;
+    peer.poseFireCooldownSeconds = 0.0f;
+    peer.poseMimicActive = false;
     peer.downed = false;
     if (proxyId == INVALID_ENTITYID)
         return;
@@ -75369,6 +75379,20 @@ void ModMain::ApplyAdditionalRemotePose(
             return;
         peer.proxyEntityId = entity->GetId();
         peer.poseAnimationClip.clear();
+        peer.muzzleEffects.m_pOwnerEntity = nullptr;
+        peer.muzzleEffects.m_attachedEffects.clear();
+        peer.muzzleEffects.m_effectGeneratorId = 0;
+        peer.muzzleEffectIds.clear();
+        peer.muzzleEffectEntityId = INVALID_ENTITYID;
+        peer.muzzleEffectSeconds = 0.0f;
+        peer.lastPoseFireSerial = 0;
+        peer.lastPoseReloadSerial = 0;
+        peer.lastPoseMeleeSerial = 0;
+        peer.lastPoseSwitchSerial = 0;
+        peer.lastPosePsiSerial = 0;
+        peer.lastPosePsiImpactSerial = 0;
+        peer.poseFireCooldownSeconds = 0.0f;
+        peer.poseMimicActive = false;
         spawned = true;
         MarkCoopRuntimeEntity(*entity, false);
         ForceEntityRenderable(*entity);
@@ -75448,6 +75472,48 @@ void ModMain::ApplyAdditionalRemotePose(
     const bool weaponEquipped = (packet.flags & CoopProtocol::kPlayerPoseFlagWeaponEquipped) != 0;
     const uint32_t weaponClass =
         (packet.flags & CoopProtocol::kPlayerPoseWeaponClassMask) >> CoopProtocol::kPlayerPoseWeaponClassShift;
+    const Vec3 remoteAimDirection = NormalizeDirectionOr(
+        Vec3(packet.aimDx, packet.aimDy, packet.aimDz),
+        rotation * Vec3(0.0f, 1.0f, 0.0f));
+    const bool remoteMimicActive = (packet.flags & CoopProtocol::kPlayerPoseFlagMimicActive) != 0;
+    const bool remoteFireSignal = (packet.flags & CoopProtocol::kPlayerPoseActionFire) != 0;
+    const bool remoteReloadSignal = (packet.flags & CoopProtocol::kPlayerPoseActionReload) != 0;
+    const bool remoteMeleeSignal = (packet.flags & CoopProtocol::kPlayerPoseActionMelee) != 0;
+    const bool remoteSwitchSignal = (packet.flags & CoopProtocol::kPlayerPoseActionSwitch) != 0;
+    const bool remotePsiSignal = (packet.flags & CoopProtocol::kPlayerPoseActionPsi) != 0;
+    const bool remotePsiImpactSignal = (packet.flags & CoopProtocol::kPlayerPoseActionPsiImpact) != 0;
+    const bool remoteFire = remoteFireSignal && packet.fireSerial != 0 && packet.fireSerial != peer.lastPoseFireSerial;
+    const bool remoteReload = remoteReloadSignal && packet.reloadSerial != 0 && packet.reloadSerial != peer.lastPoseReloadSerial;
+    const bool remoteMelee = remoteMeleeSignal && packet.meleeSerial != 0 && packet.meleeSerial != peer.lastPoseMeleeSerial;
+    const bool remoteSwitch = remoteSwitchSignal && packet.switchSerial != 0 && packet.switchSerial != peer.lastPoseSwitchSerial;
+    const bool remotePsi = remotePsiSignal && packet.psiSerial != 0 && packet.psiSerial != peer.lastPosePsiSerial;
+    const bool remotePsiImpact =
+        remotePsiImpactSignal &&
+        packet.psiImpactSerial != 0 &&
+        packet.psiImpactSerial != peer.lastPosePsiImpactSerial;
+    if (remoteFire)
+        peer.lastPoseFireSerial = packet.fireSerial;
+    if (remoteReload)
+        peer.lastPoseReloadSerial = packet.reloadSerial;
+    if (remoteMelee)
+        peer.lastPoseMeleeSerial = packet.meleeSerial;
+    if (remoteSwitch)
+        peer.lastPoseSwitchSerial = packet.switchSerial;
+    if (remotePsi)
+        peer.lastPosePsiSerial = packet.psiSerial;
+    if (remotePsiImpact)
+        peer.lastPosePsiImpactSerial = packet.psiImpactSerial;
+
+    if (remoteMimicActive != peer.poseMimicActive)
+    {
+        peer.poseMimicActive = remoteMimicActive;
+        TriggerWorldParticleEffect(
+            "Characters.Aliens.Mimic.Generic.MorphIntoObject_00",
+            position + Vec3(0.0f, 0.0f, 0.55f),
+            remoteAimDirection,
+            0.85f,
+            remoteMimicActive ? "additional remote psi mimic morph in visual" : "additional remote psi mimic morph out visual");
+    }
 
     ApplyAdditionalProxyWeaponVisual(
         peer,
@@ -75458,6 +75524,39 @@ void ModMain::ApplyAdditionalRemotePose(
         lowCrouched,
         zeroG,
         "additional remote pose");
+
+    if (!downed && !remoteMimicActive)
+    {
+        if (remotePsi)
+        {
+            TriggerAdditionalProxyPsiCastEffect(
+                peer,
+                *entity,
+                packet.psiFxKind,
+                packet.psiPowerId,
+                &remoteAimDirection,
+                "additional remote psi cast");
+        }
+        if (remotePsiImpact)
+        {
+            const Vec3 impactPosition(packet.psiImpactX, packet.psiImpactY, packet.psiImpactZ);
+            TriggerRemoteProxyPsiImpactEffect(
+                packet.psiImpactFxKind,
+                packet.psiImpactPowerId,
+                impactPosition,
+                &remoteAimDirection,
+                "additional remote psi impact");
+        }
+        if (remoteFire)
+        {
+            TriggerAdditionalProxyWeaponMuzzleEffect(
+                peer,
+                *entity,
+                weaponClass,
+                &remoteAimDirection,
+                "additional remote fire");
+        }
+    }
 
     if (zeroG)
     {
@@ -75589,6 +75688,7 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
     const auto it = m_remotePeers.find(accountToken);
     if (it == m_remotePeers.end())
         return;
+    ClearAdditionalProxyWeaponMuzzleEffects(it->second, "remove remote peer");
     const RemotePeerSession peer = it->second;
     m_livePropSequencesBySource.erase(accountToken);
 
@@ -87835,6 +87935,8 @@ void ModMain::ResetWorldPresentationForLoad(const char* reason, bool allowNative
     if (allowNativeCleanup)
     {
         ClearProxyWeaponMuzzleEffects("pre-native level transition");
+        for (auto& entry : m_remotePeers)
+            ClearAdditionalProxyWeaponMuzzleEffects(entry.second, "pre-native level transition");
         ClearManagedWorldParticleEffects(reason);
     }
     else
@@ -87854,6 +87956,24 @@ void ModMain::ResetWorldPresentationForLoad(const char* reason, bool allowNative
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+        for (auto& entry : m_remotePeers)
+        {
+            RemotePeerSession& peer = entry.second;
+            peer.muzzleEffects.m_pOwnerEntity = nullptr;
+            peer.muzzleEffects.m_attachedEffects.clear();
+            peer.muzzleEffects.m_effectGeneratorId = 0;
+            peer.muzzleEffectIds.clear();
+            peer.muzzleEffectEntityId = INVALID_ENTITYID;
+            peer.muzzleEffectSeconds = 0.0f;
+            peer.lastPoseFireSerial = 0;
+            peer.lastPoseReloadSerial = 0;
+            peer.lastPoseMeleeSerial = 0;
+            peer.lastPoseSwitchSerial = 0;
+            peer.lastPosePsiSerial = 0;
+            peer.lastPosePsiImpactSerial = 0;
+            peer.poseFireCooldownSeconds = 0.0f;
+            peer.poseMimicActive = false;
+        }
     }
 
     m_pendingWorldParticleEffects.clear();
@@ -88954,25 +89074,373 @@ bool ModMain::TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* w
     }
     catch (...)
     {
+        const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
         m_proxyWeaponMuzzleEffectsDisabled = true;
         ++m_proxyWeaponMuzzleEffectFailures;
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
         m_lastProxyWeaponMuzzleEvent = "muzzle_effect_exception disabled";
+        if (!wasDisabled)
+            LogCoop(m_lastProxyWeaponMuzzleEvent);
+        return false;
+    }
+}
+
+void ModMain::ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, const char* reason)
+{
+    const bool hadEffects =
+        !peer.muzzleEffectIds.empty() ||
+        peer.muzzleEffectEntityId != INVALID_ENTITYID ||
+        peer.muzzleEffectSeconds > 0.0f ||
+        !peer.muzzleEffects.m_attachedEffects.empty();
+    if (!hadEffects)
+        return;
+
+    IEntity* liveEntity =
+        (peer.muzzleEffectEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            ? gEnv->pEntitySystem->GetEntity(peer.muzzleEffectEntityId)
+            : nullptr;
+    if (liveEntity && peer.muzzleEffects.m_pOwnerEntity == liveEntity)
+    {
+        try
+        {
+            peer.muzzleEffects.FreeAllEffects();
+        }
+        catch (...)
+        {
+            const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
+            m_proxyWeaponMuzzleEffectsDisabled = true;
+            ++m_proxyWeaponMuzzleEffectFailures;
+            m_lastProxyWeaponMuzzleEvent = "additional_muzzle_effect_clear_exception disabled";
+            if (!wasDisabled)
+                LogCoop(m_lastProxyWeaponMuzzleEvent);
+        }
+    }
+    else
+    {
+        peer.muzzleEffects.m_pOwnerEntity = nullptr;
+        peer.muzzleEffects.m_attachedEffects.clear();
+        peer.muzzleEffects.m_effectGeneratorId = 0;
+    }
+
+    peer.muzzleEffectIds.clear();
+    peer.muzzleEffectEntityId = INVALID_ENTITYID;
+    peer.muzzleEffectSeconds = 0.0f;
+    ++m_proxyWeaponMuzzleEffectClears;
+    if (!m_proxyWeaponMuzzleEffectsDisabled)
+    {
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_clear peer=" + std::to_string(peer.accountToken) +
+            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+    }
+}
+
+bool ModMain::TriggerAdditionalProxyParticleEffect(
+    RemotePeerSession& peer,
+    IEntity& proxyEntity,
+    const char* effectName,
+    const Vec3& offset,
+    const Vec3& direction,
+    float duration,
+    float scale,
+    const char* reason,
+    bool clearExisting)
+{
+    if (m_proxyWeaponMuzzleEffectsDisabled)
+        return false;
+
+    if (!effectName || !effectName[0])
+    {
+        m_lastProxyWeaponMuzzleEvent = "additional_proxy_particle_failed missing_effect_name";
+        return false;
+    }
+
+    if (clearExisting)
+        ClearAdditionalProxyWeaponMuzzleEffects(peer, "particle replace");
+
+    try
+    {
+        EntityEffects::SEffectAttachParams params;
+        params.offset = offset;
+        params.direction = NormalizeDirectionOr(direction, Vec3(0.0f, 1.0f, 0.0f));
+        params.scale = scale;
+        params.firstSafeSlot = 64;
+        params.prime = true;
+
+        peer.muzzleEffects.InitWithEntity(&proxyEntity);
+        peer.muzzleEffectEntityId = proxyEntity.GetId();
+
+        const unsigned effectId = peer.muzzleEffects.AttachParticleEffect(effectName, params);
+        if (effectId == 0)
+        {
+            ++m_proxyWeaponMuzzleEffectFailures;
+            peer.muzzleEffectEntityId = INVALID_ENTITYID;
+            m_lastProxyWeaponMuzzleEvent =
+                "additional_proxy_particle_failed attach peer=" + std::to_string(peer.accountToken) +
+                " effect=" + StatusToken(effectName);
+            return false;
+        }
+
+        peer.muzzleEffectIds.push_back(effectId);
+        peer.muzzleEffectSeconds = ClampProxyFxDuration(duration);
+        ++m_proxyWeaponMuzzleEffectTriggers;
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_proxy_particle_trigger peer=" + std::to_string(peer.accountToken) +
+            " entity=" + std::to_string(proxyEntity.GetId()) +
+            " effect=" + StatusToken(effectName) +
+            " id=" + std::to_string(effectId) +
+            " duration=" + std::to_string(duration) +
+            " scale=" + std::to_string(scale) +
+            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+        return true;
+    }
+    catch (...)
+    {
+        const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
+        m_proxyWeaponMuzzleEffectsDisabled = true;
+        ++m_proxyWeaponMuzzleEffectFailures;
+        peer.muzzleEffectIds.clear();
+        peer.muzzleEffectEntityId = INVALID_ENTITYID;
+        peer.muzzleEffectSeconds = 0.0f;
+        m_lastProxyWeaponMuzzleEvent = "additional_proxy_particle_exception disabled";
+        if (!wasDisabled)
+            LogCoop(m_lastProxyWeaponMuzzleEvent);
+        return false;
+    }
+}
+
+bool ModMain::TriggerAdditionalProxyPsiCastEffect(
+    RemotePeerSession& peer,
+    IEntity& proxyEntity,
+    uint16_t psiFxKind,
+    int psiPower,
+    const Vec3* worldAimDirection,
+    const char* reason)
+{
+    const Vec3 localDirection = GetProxyLocalMuzzleDirection(proxyEntity, worldAimDirection);
+    float duration = 0.75f;
+    float scale = 0.85f;
+    Vec3 offset(0.0f, 0.0f, 1.18f);
+    if (psiFxKind == CoopProtocol::kPlayerPosePsiFxShift)
+    {
+        duration = 0.55f;
+        scale = 0.70f;
+        offset = Vec3(0.0f, -0.25f, 1.05f);
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxThermal)
+    {
+        duration = 1.70f;
+        scale = 0.65f;
+        offset = Vec3(0.0f, 0.25f, 1.10f);
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxElectric)
+    {
+        duration = 0.65f;
+        scale = 0.75f;
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxMimic)
+    {
+        duration = 1.10f;
+        scale = 0.75f;
+        offset = Vec3(0.0f, 0.0f, 0.95f);
+    }
+
+    const char* effectName = GetProxyPsiCastEffectNameForPower(psiPower, psiFxKind);
+    bool ok = TriggerAdditionalProxyParticleEffect(
+        peer,
+        proxyEntity,
+        effectName,
+        offset,
+        localDirection,
+        duration,
+        scale,
+        reason);
+    if (psiFxKind == CoopProtocol::kPlayerPosePsiFxShift)
+    {
+        const Vec3 backwardDirection(-localDirection.x, -localDirection.y, -localDirection.z);
+        ok = TriggerAdditionalProxyParticleEffect(
+            peer,
+            proxyEntity,
+            "Characters.Aliens.Phantom.Etheric.EthericFogFragment.SmallLooping_01",
+            Vec3(0.0f, -0.20f, 1.03f),
+            backwardDirection,
+            0.65f,
+            0.60f,
+            "additional remote psi shift layer",
+            false) || ok;
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxElectric)
+    {
+        ok = TriggerAdditionalProxyParticleEffect(
+            peer,
+            proxyEntity,
+            "User.EReyes.kinExplosion",
+            Vec3(0.0f, 0.05f, 1.14f),
+            localDirection,
+            0.55f,
+            0.55f,
+            "additional remote psi electric cast second layer",
+            false) || ok;
+    }
+    return ok;
+}
+
+bool ModMain::TriggerAdditionalProxyWeaponMuzzleEffect(
+    RemotePeerSession& peer,
+    IEntity& proxyEntity,
+    uint32_t weaponClass,
+    const Vec3* worldAimDirection,
+    const char* reason)
+{
+    if (m_proxyWeaponMuzzleEffectsDisabled)
+        return false;
+
+    const std::vector<ProxyWeaponMuzzleEffectLayer> layers = GetProxyWeaponMuzzleEffectLayers(weaponClass);
+    if (layers.empty())
+    {
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_skip unsupported_class=" + std::to_string(weaponClass);
+        return false;
+    }
+
+    if (peer.weaponVisualEntityId != proxyEntity.GetId() ||
+        peer.weaponVisualSlotIndex < 0 ||
+        !proxyEntity.IsSlotValid(peer.weaponVisualSlotIndex))
+    {
+        ++m_proxyWeaponMuzzleEffectFailures;
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_failed no_valid_weapon_slot peer=" + std::to_string(peer.accountToken) +
+            " class=" + std::to_string(weaponClass);
+        return false;
+    }
+
+    ClearAdditionalProxyWeaponMuzzleEffects(peer, "replace");
+
+    try
+    {
+        const Vec3 localDirection = GetProxyLocalMuzzleDirection(proxyEntity, worldAimDirection);
+
+        peer.muzzleEffects.InitWithEntity(&proxyEntity);
+        peer.muzzleEffectEntityId = proxyEntity.GetId();
+
+        float maxDuration = 0.0f;
+        uint32_t failedLayers = 0;
+        std::string attachedEffects;
+        for (size_t i = 0; i < layers.size(); ++i)
+        {
+            const ProxyWeaponMuzzleEffectLayer& layer = layers[i];
+            EntityEffects::SEffectAttachParams params;
+            const Vec3 effectDirection = layer.invertDirection
+                ? Vec3(-localDirection.x, -localDirection.y, -localDirection.z)
+                : localDirection;
+            params.offset = layer.offset;
+            if (std::fabs(layer.directionalForwardOffset) > 0.0001f)
+            {
+                params.offset = params.offset +
+                    NormalizeDirectionOr(effectDirection, Vec3(0.0f, 1.0f, 0.0f)) * layer.directionalForwardOffset;
+            }
+            params.direction = effectDirection;
+            params.scale = layer.scale;
+            params.firstSafeSlot = 64 + static_cast<int>(i * 4);
+            params.prime = true;
+
+            unsigned effectId = 0;
+            if (layer.attachToWeaponSlot)
+            {
+                effectId = peer.muzzleEffects.AttachParticleEffect(
+                    layer.effectName,
+                    peer.weaponVisualSlotIndex,
+                    "fx_muzzle",
+                    params);
+                if (effectId == 0)
+                {
+                    effectId = peer.muzzleEffects.AttachParticleEffect(
+                        layer.effectName,
+                        peer.weaponVisualSlotIndex,
+                        "",
+                        params);
+                }
+            }
+            if (effectId == 0)
+                effectId = peer.muzzleEffects.AttachParticleEffect(layer.effectName, params);
+
+            if (effectId == 0)
+            {
+                ++failedLayers;
+                continue;
+            }
+
+            peer.muzzleEffectIds.push_back(effectId);
+            maxDuration = std::max(maxDuration, layer.duration);
+            if (!attachedEffects.empty())
+                attachedEffects += ",";
+            attachedEffects += layer.effectName;
+        }
+
+        if (peer.muzzleEffectIds.empty())
+        {
+            ++m_proxyWeaponMuzzleEffectFailures;
+            peer.muzzleEffectEntityId = INVALID_ENTITYID;
+            m_lastProxyWeaponMuzzleEvent =
+                "additional_muzzle_effect_failed attach peer=" + std::to_string(peer.accountToken) +
+                " class=" + std::to_string(weaponClass) +
+                " layers=" + std::to_string(layers.size());
+            return false;
+        }
+
+        m_proxyWeaponMuzzleEffectFailures += failedLayers;
+        peer.muzzleEffectSeconds = ClampProxyFxDuration(
+            maxDuration > 0.0f ? maxDuration : GetProxyWeaponMuzzleEffectDuration(weaponClass));
+        ++m_proxyWeaponMuzzleEffectTriggers;
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_trigger peer=" + std::to_string(peer.accountToken) +
+            " entity=" + std::to_string(proxyEntity.GetId()) +
+            " slot=" + std::to_string(peer.weaponVisualSlotIndex) +
+            " class=" + std::to_string(weaponClass) +
+            " name=" + StatusToken(GetProxyWeaponVisualClassName(weaponClass)) +
+            " effects=" + StatusToken(attachedEffects) +
+            " attached=" + std::to_string(peer.muzzleEffectIds.size()) +
+            " failedLayers=" + std::to_string(failedLayers) +
+            " direction=" + StatusToken(FormatVec3Trace(localDirection)) +
+            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+        return true;
+    }
+    catch (...)
+    {
+        const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
+        m_proxyWeaponMuzzleEffectsDisabled = true;
+        ++m_proxyWeaponMuzzleEffectFailures;
+        peer.muzzleEffectIds.clear();
+        peer.muzzleEffectEntityId = INVALID_ENTITYID;
+        peer.muzzleEffectSeconds = 0.0f;
+        m_lastProxyWeaponMuzzleEvent = "additional_muzzle_effect_exception disabled";
+        if (!wasDisabled)
+            LogCoop(m_lastProxyWeaponMuzzleEvent);
         return false;
     }
 }
 
 void ModMain::TickProxyWeaponMuzzleEffects(float frameTime)
 {
-    if (m_proxyWeaponMuzzleEffectSeconds <= 0.0f)
-        return;
-
     const float dt = std::min(std::max(frameTime, 0.0f), 0.1f);
-    m_proxyWeaponMuzzleEffectSeconds = std::max(0.0f, m_proxyWeaponMuzzleEffectSeconds - dt);
-    if (m_proxyWeaponMuzzleEffectSeconds <= 0.0f)
-        ClearProxyWeaponMuzzleEffects("timer");
+    if (m_proxyWeaponMuzzleEffectSeconds > 0.0f)
+    {
+        m_proxyWeaponMuzzleEffectSeconds = std::max(0.0f, m_proxyWeaponMuzzleEffectSeconds - dt);
+        if (m_proxyWeaponMuzzleEffectSeconds <= 0.0f)
+            ClearProxyWeaponMuzzleEffects("timer");
+    }
+
+    for (auto& entry : m_remotePeers)
+    {
+        RemotePeerSession& peer = entry.second;
+        peer.poseFireCooldownSeconds = std::max(0.0f, peer.poseFireCooldownSeconds - dt);
+        if (peer.muzzleEffectSeconds <= 0.0f)
+            continue;
+        peer.muzzleEffectSeconds = std::max(0.0f, peer.muzzleEffectSeconds - dt);
+        if (peer.muzzleEffectSeconds <= 0.0f)
+            ClearAdditionalProxyWeaponMuzzleEffects(peer, "timer");
+    }
 }
 
 void ModMain::ClearProxyWeaponVisual(IEntity* entity, const char* reason)
@@ -89137,6 +89605,7 @@ bool ModMain::ApplyAdditionalProxyWeaponVisual(
 {
     const auto clearVisual = [&]()
     {
+        ClearAdditionalProxyWeaponMuzzleEffects(peer, "additional weapon visual clear");
         if (peer.weaponVisualEntityId == entity.GetId() &&
             peer.weaponVisualSlotIndex >= 0 &&
             entity.IsSlotValid(peer.weaponVisualSlotIndex))
@@ -91954,11 +92423,12 @@ void ModMain::ApplyRemotePoseToProxy(
                 if (animationStarted)
                     m_remotePoseFireCooldownSeconds = 0.08f;
             }
-            TriggerProxyWeaponMuzzleEffect(remoteWeaponClass, &remoteAimDirection, "remote fire");
             m_lastPoseActionEvent = animationStarted
                 ? detail
                 : "remote_proxy_fire_muzzle_only serial=" + std::to_string(packet.fireSerial);
         }
+        if (remoteFire)
+            TriggerProxyWeaponMuzzleEffect(remoteWeaponClass, &remoteAimDirection, "remote fire");
         if (m_remotePoseBaseActionSeconds > 0.0f)
         {
             m_proxyStandStanceApplied = false;
