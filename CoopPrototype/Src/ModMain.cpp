@@ -34543,7 +34543,7 @@ void ModMain::OpenMultiplayerFromNativePauseMenu()
     m_showMultiplayerUi = true;
     m_multiplayerOpenedFromNativeMainMenu = false;
     m_multiplayerOpenedFromNativePauseMenu = true;
-    m_multiplayerUiTab = m_networkMode == CoopNetworkMode::Off ? 0 : 3;
+    m_multiplayerUiTab = m_networkMode == CoopNetworkMode::Off ? 0 : 4;
     m_multiplayerUiFocusPrimaryOnOpen = true;
     ArmMultiplayerUiInputGuard();
     m_multiplayerRestoreChairloaderGuiOnClose = false;
@@ -55657,7 +55657,7 @@ void ModMain::StartHost()
     else if (!m_lastSaveLoadPath.empty() && m_lastSaveLoadPath != "-")
         SetCurrentHostSaveStateKey(BuildHostSaveStateKey(m_lastSaveLoadPath), false);
     OpenHostPlayerStateTimeline(m_lastSaveLoadPath, false);
-    if (m_currentHostTimelineId == 0)
+    if (IsGameReady() && m_currentHostTimelineId == 0)
     {
         StopNetwork();
         m_networkStatus = "host inventory checkpoint unavailable";
