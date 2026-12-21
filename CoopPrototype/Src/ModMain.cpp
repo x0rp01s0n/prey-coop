@@ -39125,6 +39125,7 @@ void ModMain::LoadPersistentConfig()
     m_serverAllowlist = data.serverAllowlist;
     m_showRemoteNameplate = data.showRemoteNameplate;
     m_showCoopHudOverlay = data.showCoopHud;
+    m_censorRoomCode = data.censorRoomCode;
     m_networkStatus =
         "identity ready token=" + Hex64(GetLocalAccountToken()) +
         " strategy=" + data.accountStrategy +
@@ -39153,6 +39154,7 @@ bool ModMain::SavePersistentConfig(const char* reason)
     data.serverAllowlist = m_serverAllowlist;
     data.showRemoteNameplate = m_showRemoteNameplate;
     data.showCoopHud = m_showCoopHudOverlay;
+    data.censorRoomCode = m_censorRoomCode;
     const bool saved = m_identityConfig.Save();
     if (!saved)
     {
@@ -56426,6 +56428,11 @@ void ModMain::StopNetwork()
     m_activeRoomCode.clear();
     m_hostCoopNetPendingStart = false;
     m_hostCoopNetRoomPending = false;
+    m_hasPublishedRoomMetadata = false;
+    m_lastPublishedRoomName.clear();
+    m_lastPublishedRoomDescription.clear();
+    m_lastPublishedRoomMaxPlayers = 0;
+    m_lastPublishedRoomPublic = false;
     m_clientUsesCoopNet = false;
     m_coopNetClientPendingStart = false;
     m_coopNetClientJoinPending = false;
@@ -62089,6 +62096,31 @@ void ModMain::TickCoopNetSession()
     while (m_coopNetSession.PollEvent(ev))
         HandleCoopNetSessionEvent(ev);
 
+    if (m_networkMode == CoopNetworkMode::Host && m_hasPublishedRoomMetadata && !m_activeRoomCode.empty())
+    {
+        const std::string safeName = CoopNetTransport::SanitizeRoomText(
+            m_serverName, COOPNET_MAX_ROOM_NAME_LEN, "Prey Coop");
+        const std::string desc = BuildOnlineRoomDescription();
+        const int maxPlayers = std::clamp(m_maxSessionPlayers, 2, 16);
+        uint8_t mask = 0;
+        if (maxPlayers != m_lastPublishedRoomMaxPlayers)
+            mask |= COOPNET_UPDATE_MAX_PLAYERS;
+        if (m_hostOnlinePublic != m_lastPublishedRoomPublic)
+            mask |= COOPNET_UPDATE_IS_PUBLIC;
+        if (safeName != m_lastPublishedRoomName)
+            mask |= COOPNET_UPDATE_ROOM_NAME;
+        if (desc != m_lastPublishedRoomDescription)
+            mask |= COOPNET_UPDATE_DESCRIPTION;
+        if (mask != 0 &&
+            m_coopNetSession.UpdateRoom(mask, static_cast<uint8_t>(maxPlayers), m_hostOnlinePublic, safeName, desc) != 0)
+        {
+            m_lastPublishedRoomMaxPlayers = maxPlayers;
+            m_lastPublishedRoomPublic = m_hostOnlinePublic;
+            m_lastPublishedRoomName = safeName;
+            m_lastPublishedRoomDescription = desc;
+        }
+    }
+
     m_coopNetConnState = m_coopNetSession.GetConnectionState();
 }
 
@@ -62099,12 +62131,21 @@ void ModMain::HandleCoopNetSessionEvent(const coopnet_event_t& event)
     case COOPNET_EVENT_ROOM_CREATED:
         m_hostCoopNetRoomPending = false;
         m_activeRoomCode = event.room_code;
+        m_lastPublishedRoomName = CoopNetTransport::SanitizeRoomText(
+            m_serverName, COOPNET_MAX_ROOM_NAME_LEN, "Prey Coop");
+        m_lastPublishedRoomDescription = BuildOnlineRoomDescription();
+        m_lastPublishedRoomMaxPlayers = std::clamp(m_maxSessionPlayers, 2, 16);
+        m_lastPublishedRoomPublic = m_hostOnlinePublic;
+        m_hasPublishedRoomMetadata = true;
         m_networkStatus = "online room ready code=" + m_activeRoomCode +
             " (" + (m_hostOnlinePublic ? "public" : "private") + ")";
-        QueueCoopHudFeedback("COOP ROOM CODE: " + m_activeRoomCode, 8.0f);
+        QueueCoopHudFeedback("COOP ROOM CODE: " + FormatDisplayRoomCode(m_activeRoomCode), 8.0f);
         LogCoop("coopnet room created code=" + m_activeRoomCode +
             " public=" + (m_hostOnlinePublic ? "1" : "0") +
             " endpoint=" + m_coopNetSession.ServerEndpoint());
+        break;
+    case COOPNET_EVENT_ROOM_UPDATED:
+        LogCoop("coopnet room updated code=" + m_activeRoomCode);
         break;
     case COOPNET_EVENT_ROOM_JOINED:
         m_coopNetClientJoinPending = false;
@@ -62281,6 +62322,15 @@ std::string ModMain::BuildOnlineRoomDescription() const
     if (m_serverAccessMode != 0)
         desc += " - Locked";
     return CoopNetTransport::SanitizeRoomText(desc, COOPNET_MAX_DESC_LEN, "In-Game");
+}
+
+std::string ModMain::FormatDisplayRoomCode(const std::string& code) const
+{
+    if (code.empty())
+        return {};
+    if (m_censorRoomCode)
+        return std::string(code.size(), '*');
+    return code;
 }
 
 std::string ModMain::BuildCoopNetStatusToken() const
@@ -75650,10 +75700,31 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
                 CoopProtocol::SessionRejectPacket packet = {};
                 std::memcpy(&packet, packetBuffer, sizeof(packet));
                 const std::string message = ReadFixedString(packet.message, sizeof(packet.message));
+                const bool wasPasswordReject =
+                    packet.reason == static_cast<uint16_t>(CoopProtocol::SessionRejectReason::WrongPassword) &&
+                    message == "incorrect server password";
+                const bool wasCoopNet = m_clientUsesCoopNet;
+                const std::string rejectedRoomCode = m_joinRoomCode;
+                const bool hadPassword = !m_joinPassword.empty();
                 StopNetwork();
                 m_networkStatus = message.empty() ? "connection rejected" : message;
                 m_sessionStatus = "rejected: " + m_networkStatus;
-                QueueCoopHudFeedback(m_sessionStatus, 5.0f);
+                if (wasPasswordReject)
+                {
+                    m_passwordPromptPending = true;
+                    m_passwordPromptUsesCoopNet = wasCoopNet;
+                    m_passwordPromptRoomCode = rejectedRoomCode;
+                    m_passwordPromptError = hadPassword
+                        ? "Incorrect password. Please try again."
+                        : "This server requires a password.";
+                    m_showMultiplayerUi = true;
+                    ArmMultiplayerUiInputGuard();
+                }
+                else
+                {
+                    m_showMultiplayerUi = true;
+                    QueueCoopHudFeedback(m_sessionStatus, 5.0f);
+                }
             }
             continue;
         }

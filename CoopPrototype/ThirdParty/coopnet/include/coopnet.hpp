@@ -88,6 +88,43 @@ public:
         return handle_ ? coopnet_list_rooms(handle_, page) : 0;
     }
 
+    uint32_t update_room(const coopnet_room_update_t& update) {
+        return handle_ ? coopnet_update_room(handle_, &update) : 0;
+    }
+
+    uint32_t update_room(std::optional<uint8_t> max_players,
+                         std::optional<bool> is_public,
+                         std::optional<std::string_view> room_name,
+                         std::optional<std::string_view> description) {
+        if (!handle_) return 0;
+        coopnet_room_update_t upd{};
+        std::string name_s;
+        std::string desc_s;
+        if (max_players) {
+            upd.mask |= COOPNET_UPDATE_MAX_PLAYERS;
+            upd.max_players = *max_players;
+        }
+        if (is_public) {
+            upd.mask |= COOPNET_UPDATE_IS_PUBLIC;
+            upd.is_public = *is_public;
+        }
+        if (room_name) {
+            name_s.assign(*room_name);
+            upd.mask |= COOPNET_UPDATE_ROOM_NAME;
+            upd.room_name = name_s.c_str();
+        }
+        if (description) {
+            desc_s.assign(*description);
+            upd.mask |= COOPNET_UPDATE_DESCRIPTION;
+            upd.description = desc_s.c_str();
+        }
+        return coopnet_update_room(handle_, &upd);
+    }
+
+    uint32_t update_description(std::string_view description) {
+        return update_room(std::nullopt, std::nullopt, std::nullopt, description);
+    }
+
     void leave_room() {
         if (handle_) coopnet_leave_room(handle_);
     }

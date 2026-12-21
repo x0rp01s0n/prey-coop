@@ -324,6 +324,30 @@ void ModMain::DrawMultiplayerUi()
     ImGui::SetWindowFontScale(1.55f);
     ImGui::TextUnformatted("MULTIPLAYER");
     ImGui::SetWindowFontScale(1.0f);
+    if (!m_activeRoomCode.empty() || m_hostCoopNetPendingStart || m_hostCoopNetRoomPending)
+    {
+        ImGui::SameLine(250.0f);
+        const std::string displayCode = m_activeRoomCode.empty()
+            ? std::string("......")
+            : FormatDisplayRoomCode(m_activeRoomCode);
+        ImGui::SetWindowFontScale(1.40f);
+        ImGui::TextColored(ImVec4(0.44f, 0.86f, 0.58f, 1.0f), "CODE: %s", displayCode.c_str());
+        ImGui::SetWindowFontScale(1.0f);
+        if (!m_activeRoomCode.empty())
+        {
+            ImGui::SameLine(0.0f, 14.0f);
+            if (ImGui::Button("COPY##topbar_copy_code", ImVec2(64.0f, 28.0f)))
+            {
+                ImGui::SetClipboardText(m_activeRoomCode.c_str());
+                QueueCoopHudFeedback("ROOM CODE COPIED", 2.0f);
+            }
+            trackUiItem("topbar_copy_room_code");
+        }
+        ImGui::SameLine(0.0f, 14.0f);
+        if (ImGui::Checkbox("Censor code", &m_censorRoomCode))
+            SavePersistentConfig("censor room code");
+        trackUiItem("topbar_censor_room_code");
+    }
     ImGui::SameLine(ImGui::GetWindowWidth() - 86.0f);
     const bool closePressed = ImGui::Button("X##close_multiplayer", ImVec2(42.0f, 34.0f));
     trackUiItem("close");
@@ -706,6 +730,7 @@ void ModMain::DrawMultiplayerUi()
         ImGui::BeginDisabled(!offline);
         hostSettingsChanged |= ImGui::Checkbox("Online lobby (CoopNet)", &m_hostOnlineCoopNet);
         trackUiItem("host_online_coopnet");
+        ImGui::EndDisabled();
         if (m_hostOnlineCoopNet)
         {
             hostSettingsChanged |= ImGui::Checkbox("Publicly visible in online server browser", &m_hostOnlinePublic);
@@ -733,7 +758,6 @@ void ModMain::DrawMultiplayerUi()
                 trackUiItem("online_coop_accept_host");
             }
         }
-        ImGui::EndDisabled();
         const char* accessModes[] = {"OPEN", "PASSWORD", "ALLOWLIST", "FRIENDS"};
         ImGui::TextUnformatted("Access");
         for (int mode = 0; mode < 4; ++mode)
@@ -854,7 +878,7 @@ void ModMain::DrawMultiplayerUi()
                 ImGui::TextColored(
                     ImVec4(0.44f, 0.86f, 0.58f, 1.0f),
                     "Room Code: %s (%s)",
-                    m_activeRoomCode.empty() ? "Creating room..." : m_activeRoomCode.c_str(),
+                    m_activeRoomCode.empty() ? "Creating room..." : FormatDisplayRoomCode(m_activeRoomCode).c_str(),
                     m_hostOnlinePublic ? "PUBLIC" : "PRIVATE");
                 if (!m_activeRoomCode.empty())
                 {
@@ -1301,7 +1325,7 @@ void ModMain::DrawMultiplayerUi()
             {
                 ImGui::TextDisabled(
                     "Room %s  (%s)",
-                    m_activeRoomCode.empty() ? m_joinRoomCode.c_str() : m_activeRoomCode.c_str(),
+                    FormatDisplayRoomCode(m_activeRoomCode.empty() ? m_joinRoomCode : m_activeRoomCode).c_str(),
                     CoopNetTransport::ConnectionStateLabel(m_coopNetConnState));
             }
             else
@@ -1313,6 +1337,52 @@ void ModMain::DrawMultiplayerUi()
             if (cancelPressed)
             {
                 StopNetwork();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+    }
+
+    if (m_passwordPromptPending && offline)
+    {
+        ImGui::OpenPopup("SERVER PASSWORD REQUIRED");
+        ImGui::SetNextWindowSize(ImVec2(440.0f, 215.0f), ImGuiCond_Always);
+        if (ImGui::BeginPopupModal("SERVER PASSWORD REQUIRED", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove))
+        {
+            ImGui::SetWindowFontScale(1.2f);
+            ImGui::TextUnformatted("PASSWORD REQUIRED");
+            ImGui::SetWindowFontScale(1.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
+            ImGui::TextWrapped("%s", m_passwordPromptError.c_str());
+            ImGui::PopStyleColor();
+            if (m_passwordPromptUsesCoopNet)
+                ImGui::TextDisabled("Room: %s", FormatDisplayRoomCode(m_passwordPromptRoomCode).c_str());
+            else
+                ImGui::TextDisabled("%s:%d", m_hostAddress.c_str(), m_networkPort);
+            ImGui::SetNextItemWidth(-1.0f);
+            const bool enterPressed = ImGui::InputTextWithHint(
+                "##modal_join_password",
+                "Server password",
+                &m_joinPassword,
+                ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
+            trackUiItem("modal_join_password");
+            const bool joinPressed = ImGui::Button("JOIN##modal_pw_join", ImVec2(200.0f, 34.0f));
+            trackUiItem("modal_pw_join");
+            ImGui::SameLine();
+            const bool cancelPressed = ImGui::Button("CANCEL##modal_pw_cancel", ImVec2(-1.0f, 34.0f));
+            trackUiItem("modal_pw_cancel");
+            if (joinPressed || enterPressed)
+            {
+                m_passwordPromptPending = false;
+                ImGui::CloseCurrentPopup();
+                if (m_passwordPromptUsesCoopNet)
+                    StartClientRoom(m_passwordPromptRoomCode);
+                else
+                    StartClient();
+            }
+            else if (cancelPressed)
+            {
+                m_passwordPromptPending = false;
                 ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();

@@ -300,6 +300,57 @@ uint32_t coopnet_list_rooms(coopnet_client_t *c, uint16_t page) {
     return req_id;
 }
 
+uint32_t coopnet_update_room(coopnet_client_t *c, const coopnet_room_update_t *update) {
+    if (!c || !c->in_room || !c->is_host || !update) return 0;
+    uint8_t mask = (uint8_t)(update->mask & (COOPNET_UPDATE_MAX_PLAYERS |
+                                             COOPNET_UPDATE_IS_PUBLIC |
+                                             COOPNET_UPDATE_ROOM_NAME |
+                                             COOPNET_UPDATE_DESCRIPTION));
+    if (mask == 0) return 0;
+
+    if ((mask & COOPNET_UPDATE_MAX_PLAYERS) &&
+        (update->max_players < 2 || update->max_players > 32)) {
+        return 0;
+    }
+    if ((mask & COOPNET_UPDATE_ROOM_NAME) &&
+        !coopnet_is_valid_room_text(update->room_name, 1, COOPNET_MAX_ROOM_NAME_LEN)) {
+        return 0;
+    }
+    const char *desc = update->description ? update->description : "";
+    if ((mask & COOPNET_UPDATE_DESCRIPTION) &&
+        !coopnet_is_valid_room_text(desc, 0, COOPNET_MAX_DESC_LEN)) {
+        return 0;
+    }
+
+    uint32_t req_id = c->next_req_id++;
+    if (c->next_req_id == 0) c->next_req_id = 1;
+
+    uint8_t buf[COOPNET_MAX_PACKET_SIZE];
+    cn_write_header(buf, CN_MSG_UPDATE_ROOM);
+    size_t pos = CN_HEADER_SIZE;
+    cn_write_u32(buf + pos, req_id);
+    pos += 4;
+    memcpy(buf + pos, c->session_token, CN_SESSION_TOKEN_LEN);
+    pos += CN_SESSION_TOKEN_LEN;
+    buf[pos++] = mask;
+
+    if (mask & COOPNET_UPDATE_MAX_PLAYERS) {
+        buf[pos++] = update->max_players;
+    }
+    if (mask & COOPNET_UPDATE_IS_PUBLIC) {
+        buf[pos++] = update->is_public ? CN_FLAG_IS_PUBLIC : 0;
+    }
+    if (mask & COOPNET_UPDATE_ROOM_NAME) {
+        if (!cn_encode_str(buf, sizeof(buf), &pos, update->room_name)) return 0;
+    }
+    if (mask & COOPNET_UPDATE_DESCRIPTION) {
+        if (!cn_encode_str(buf, sizeof(buf), &pos, desc)) return 0;
+    }
+
+    if (!send_reliable_control(c, req_id, buf, pos)) return 0;
+    return req_id;
+}
+
 void coopnet_leave_room(coopnet_client_t *c) {
     if (!c) return;
     c->has_pending_req = false;
@@ -469,6 +520,16 @@ static void handle_packet(coopnet_client_t *c, const uint8_t *buf, size_t len, c
         ev.req_id = req_id;
         ev.total_rooms = total;
         ev.page = page;
+        push_event(c, &ev);
+        break;
+    }
+
+    case CN_MSG_ROOM_UPDATED: {
+        if (len < pos + 4) return;
+        uint32_t req_id = cn_read_u32(buf + pos);
+        clear_pending_req(c, req_id);
+        ev.type = COOPNET_EVENT_ROOM_UPDATED;
+        ev.req_id = req_id;
         push_event(c, &ev);
         break;
     }

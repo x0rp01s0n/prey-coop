@@ -45,7 +45,9 @@
 #define CN_MSG_KEEPALIVE     0x0A
 #define CN_MSG_KEEPALIVE_ACK 0x0B
 #define CN_MSG_PEER_JOINED_ACK 0x0C
-#define CN_MSG_ERROR         0x0F
+#define CN_MSG_UPDATE_ROOM     0x0D
+#define CN_MSG_ROOM_UPDATED    0x0E
+#define CN_MSG_ERROR           0x0F
 
 #define CN_MSG_PUNCH_PING    0x10
 #define CN_MSG_PUNCH_PONG    0x11

@@ -269,6 +269,7 @@ bool CoopIdentityConfig::LoadExisting()
     loaded.networkPort = static_cast<uint16_t>(std::clamp(port, 1u, 65535u));
     loaded.showRemoteNameplate = ReadBoolAttribute(ui, "showRemoteNameplate", true);
     loaded.showCoopHud = ReadBoolAttribute(ui, "showCoopHud", true);
+    loaded.censorRoomCode = ReadBoolAttribute(ui, "censorRoomCode", false);
     loaded.verboseDiagnostics = ReadBoolAttribute(diagnostics, "verbose", false);
     loaded.friendlyFire = ReadBoolAttribute(gameplay, "friendlyFire", false);
     loaded.serverName = hosting.attribute("serverName").as_string("Prey Multiplayer");
@@ -427,6 +428,7 @@ bool CoopIdentityConfig::Save()
     pugi::xml_node ui = root.append_child("Ui");
     ui.append_attribute("showRemoteNameplate").set_value(m_data.showRemoteNameplate);
     ui.append_attribute("showCoopHud").set_value(m_data.showCoopHud);
+    ui.append_attribute("censorRoomCode").set_value(m_data.censorRoomCode);
     pugi::xml_node diagnostics = root.append_child("Diagnostics");
     diagnostics.append_attribute("verbose").set_value(m_data.verboseDiagnostics);
     pugi::xml_node gameplay = root.append_child("Gameplay");

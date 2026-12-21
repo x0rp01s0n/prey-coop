@@ -29,6 +29,7 @@ struct CoopIdentityConfigData
     uint16_t networkPort = 27015;
     bool showRemoteNameplate = true;
     bool showCoopHud = true;
+    bool censorRoomCode = false;
     bool verboseDiagnostics = false;
     bool friendlyFire = false;
     std::string serverName = "Prey Multiplayer";

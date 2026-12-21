@@ -296,6 +296,26 @@ uint32_t ClientWrapper::CreateRoom(
         safeDesc.c_str());
 }
 
+uint32_t ClientWrapper::UpdateRoom(
+    uint8_t mask,
+    uint8_t maxPlayers,
+    bool isPublic,
+    const std::string& roomName,
+    const std::string& description)
+{
+    if (!m_client || mask == 0)
+        return 0;
+    const std::string safeName = SanitizeRoomText(roomName, COOPNET_MAX_ROOM_NAME_LEN, "Prey Coop");
+    const std::string safeDesc = SanitizeRoomText(description, COOPNET_MAX_DESC_LEN, "");
+    coopnet_room_update_t upd = {};
+    upd.mask = mask;
+    upd.max_players = static_cast<uint8_t>(std::clamp<int>(maxPlayers, 2, COOPNET_MAX_PEERS));
+    upd.is_public = isPublic;
+    upd.room_name = safeName.c_str();
+    upd.description = safeDesc.c_str();
+    return coopnet_update_room(m_client, &upd);
+}
+
 uint32_t ClientWrapper::JoinRoom(const std::string& roomCode)
 {
     if (!m_client)

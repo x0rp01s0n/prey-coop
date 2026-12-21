@@ -121,6 +121,12 @@ public:
         bool isPublic,
         const std::string& roomName,
         const std::string& description);
+    uint32_t UpdateRoom(
+        uint8_t mask,
+        uint8_t maxPlayers,
+        bool isPublic,
+        const std::string& roomName,
+        const std::string& description);
     uint32_t JoinRoom(const std::string& roomCode);
     uint32_t ListRooms(uint16_t page);
     void LeaveRoom();

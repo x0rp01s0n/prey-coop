@@ -1933,6 +1933,7 @@ private:
     void RefreshCoopNetBrowser(bool force = false);
     void TickCoopNetBrowser();
     std::string BuildOnlineRoomDescription() const;
+    std::string FormatDisplayRoomCode(const std::string& code) const;
     std::string BuildCoopNetStatusToken() const;
     bool SendPacketTo(const void* packet, int packetSize, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendChatDatagram(const void* packet, int packetSize, const char* failurePrefix);
@@ -3189,10 +3190,20 @@ private:
     CoopNetTransport::ClientWrapper m_coopNetSession;
     CoopNetTransport::ClientWrapper m_coopNetBrowser;
     bool m_onlineCoopAccepted = false;
+    bool m_censorRoomCode = false;
     bool m_hostOnlineCoopNet = false;
     bool m_hostOnlinePublic = false;
     bool m_hostCoopNetPendingStart = false;
     bool m_hostCoopNetRoomPending = false;
+    bool m_hasPublishedRoomMetadata = false;
+    int m_lastPublishedRoomMaxPlayers = 0;
+    bool m_lastPublishedRoomPublic = false;
+    std::string m_lastPublishedRoomName;
+    std::string m_lastPublishedRoomDescription;
+    bool m_passwordPromptPending = false;
+    bool m_passwordPromptUsesCoopNet = false;
+    std::string m_passwordPromptRoomCode;
+    std::string m_passwordPromptError;
     bool m_clientUsesCoopNet = false;
     bool m_coopNetClientPendingStart = false;
     bool m_coopNetClientJoinPending = false;

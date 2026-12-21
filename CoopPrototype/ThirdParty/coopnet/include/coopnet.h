@@ -52,8 +52,22 @@ typedef enum coopnet_event_type {
     COOPNET_EVENT_PEER_STATE_CHANGED,
     COOPNET_EVENT_ROOM_LIST_ENTRY,
     COOPNET_EVENT_ROOM_LIST_DONE,
+    COOPNET_EVENT_ROOM_UPDATED,
     COOPNET_EVENT_ERROR
 } coopnet_event_type_t;
+
+#define COOPNET_UPDATE_MAX_PLAYERS  0x01
+#define COOPNET_UPDATE_IS_PUBLIC    0x02
+#define COOPNET_UPDATE_ROOM_NAME    0x04
+#define COOPNET_UPDATE_DESCRIPTION  0x08
+
+typedef struct coopnet_room_update {
+    uint8_t     mask;        /* Bitmask of COOPNET_UPDATE_* fields to change */
+    uint8_t     max_players; /* Used if COOPNET_UPDATE_MAX_PLAYERS is set (2..=32) */
+    bool        is_public;   /* Used if COOPNET_UPDATE_IS_PUBLIC is set */
+    const char *room_name;   /* Used if COOPNET_UPDATE_ROOM_NAME is set (1..=48) */
+    const char *description; /* Used if COOPNET_UPDATE_DESCRIPTION is set (0..=100) */
+} coopnet_room_update_t;
 
 typedef struct coopnet_room_info {
     char     room_code[COOPNET_ROOM_CODE_LEN + 1];
@@ -103,6 +117,7 @@ uint32_t coopnet_create_room(coopnet_client_t *client,
                              const char *description);
 uint32_t coopnet_join_room(coopnet_client_t *client, const char *room_code);
 uint32_t coopnet_list_rooms(coopnet_client_t *client, uint16_t page);
+uint32_t coopnet_update_room(coopnet_client_t *client, const coopnet_room_update_t *update);
 void     coopnet_leave_room(coopnet_client_t *client);
 
 /* Call once per frame/tick from your game loop (non-blocking). */
