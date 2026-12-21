@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include <Prey/GameDll/ark/player/ArkPlayer.h>
 
 #include <algorithm>
 #include <array>
@@ -274,6 +275,13 @@ void ModMain::DrawMultiplayerUi()
     SetTargetFontScale(fontScale);
 
     const bool offline = m_networkMode == CoopNetworkMode::Off;
+    const bool localGameReady = gEnv && gEnv->pEntitySystem && ArkPlayer::GetInstancePtr() && ArkPlayer::GetInstance().GetEntity();
+    const bool waitingInHostLobby = IsClientWaitingInHostMainMenuLobby();
+    const bool canEditProfile = offline || waitingInHostLobby;
+    const bool canOpenNativeOptions = !localGameReady && m_launcherMenu != nullptr;
+    if (waitingInHostLobby && !m_wasClientWaitingInHostMainMenuLobby)
+        m_multiplayerUiTab = 4;
+    m_wasClientWaitingInHostMainMenuLobby = waitingInHostLobby;
     CoopIdentityConfigData& identity = m_identityConfig.MutableData();
     const bool openingInputSuppressed = GetTickCount64() < m_multiplayerInputSuppressUntilMs;
     const GamepadButtonEdges gamepad = PollXInputButtonEdges();
@@ -335,6 +343,7 @@ void ModMain::DrawMultiplayerUi()
         }
     };
     if (!openingInputSuppressed &&
+        !waitingInHostLobby &&
         (ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
             (!gamepadInputSuppressed &&
                 (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) || gamepad.back))))
@@ -399,13 +408,23 @@ void ModMain::DrawMultiplayerUi()
             SavePersistentConfig("censor room code");
         trackUiItem("topbar_censor_room_code");
     }
+    if (canOpenNativeOptions)
+    {
+        ImGui::SameLine(ImGui::GetWindowWidth() - S(86.0f) - C(104.0f));
+        const bool optionsPressed = ImGui::Button("OPTIONS##topbar_options", ImVec2(C(92.0f), C(34.0f)));
+        trackUiItem("topbar_options");
+        if (optionsPressed)
+            OpenNativeOptionsFromMultiplayerUi();
+    }
     ImGui::SameLine(ImGui::GetWindowWidth() - S(86.0f));
+    ImGui::BeginDisabled(waitingInHostLobby);
     const bool closePressed = ImGui::Button("X##close_multiplayer", ImVec2(C(42.0f), C(34.0f)));
     trackUiItem("close");
+    ImGui::EndDisabled();
     if (closePressed)
         CloseMultiplayerUi("multiplayer close button");
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Back");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("%s", waitingInHostLobby ? "Use LEAVE SESSION to exit the host lobby" : "Back");
 
     const char* tabs[] = {"SERVER BROWSER", "HOST GAME", "PROFILE", "FRIENDS", "SESSION"};
     const float tabWidth = std::min(S(180.0f), std::max(S(100.0f), (ImGui::GetContentRegionAvail().x - S(48.0f)) / 5.0f));
@@ -426,7 +445,7 @@ void ModMain::DrawMultiplayerUi()
         const bool tabHasEnabledPrimary =
             (tab == 0 && offline) ||
             (tab == 1 && (offline || m_networkMode == CoopNetworkMode::Host)) ||
-            (tab == 2 && offline) ||
+            (tab == 2 && canEditProfile) ||
             (tab == 3) ||
             (tab == 4 &&
                 (m_networkMode != CoopNetworkMode::Off || m_lastUiNetworkMode == CoopNetworkMode::Client));
@@ -1033,10 +1052,10 @@ void ModMain::DrawMultiplayerUi()
             draw->AddRectFilled(portraitMin, portraitMax, IM_COL32(25, 43, 45, 255), S(2.0f));
         draw->AddRect(portraitMin, portraitMax, IM_COL32(103, 179, 183, 255), S(2.0f), 0, std::max(1.0f, S(2.0f)));
         ImGui::Dummy(ImVec2(portraitSize, portraitSize + S(8.0f)));
-        ImGui::BeginDisabled(!offline);
+        ImGui::BeginDisabled(!canEditProfile);
         ImGui::TextDisabled("USERNAME");
         ImGui::SetNextItemWidth(-1.0f);
-        if (focusTabPrimaryCommand && offline)
+        if (focusTabPrimaryCommand && canEditProfile)
             ImGui::SetKeyboardFocusHere();
         const bool usernameChanged = ImGui::InputText("##profile_username", &m_localUsername);
         trackUiItem("profile_username");
@@ -1081,7 +1100,7 @@ void ModMain::DrawMultiplayerUi()
         trackUiItem("profile_copy_token");
         if (!m_detectedPlatformAccountId.empty())
             ImGui::TextDisabled("Platform detected");
-        ImGui::BeginDisabled(!offline);
+        ImGui::BeginDisabled(!canEditProfile);
         const bool saveProfilePressed = ImGui::Button("SAVE PROFILE", ImVec2(-1.0f, C(36.0f)));
         trackUiItem("profile_save");
         if (saveProfilePressed)
@@ -1142,7 +1161,7 @@ void ModMain::DrawMultiplayerUi()
             const bool selected = selectedModel == index;
             if (selected)
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.63f, 0.39f, 0.10f, 1.0f));
-            ImGui::BeginDisabled(!offline);
+            ImGui::BeginDisabled(!canEditProfile);
             const bool modelPressed = ImGui::Button(kPlayerModels[static_cast<size_t>(index)].label, ImVec2(modelWidth, C(114.0f)));
             trackUiItem("profile_model_" + std::to_string(index));
             if (modelPressed)
@@ -1269,7 +1288,9 @@ void ModMain::DrawMultiplayerUi()
     }
     else
     {
-        const float summaryWidth = std::clamp(ImGui::GetContentRegionAvail().x * 0.36f, S(300.0f), S(460.0f));
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float summaryWidth = std::clamp(availW * 0.28f, S(240.0f), S(400.0f));
+        const float rosterWidth = std::clamp(availW * 0.34f, S(260.0f), S(460.0f));
         ImGui::BeginChild(
             "session_summary",
             ImVec2(summaryWidth, 0.0f),
@@ -1278,17 +1299,42 @@ void ModMain::DrawMultiplayerUi()
         SetTargetFontScale(fontScale);
         DrawSectionLabel("CURRENT SESSION");
         SetTargetFontScale(fontScale * 1.25f);
-        ImGui::TextUnformatted(m_networkMode == CoopNetworkMode::Host
-            ? "HOSTING"
-            : (m_networkMode == CoopNetworkMode::Client ? "CONNECTED" : "OFFLINE"));
+        if (waitingInHostLobby)
+            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "IN HOST LOBBY");
+        else if (m_networkMode == CoopNetworkMode::Host && !localGameReady)
+            ImGui::TextColored(ImVec4(0.44f, 0.86f, 0.58f, 1.0f), "HOSTING LOBBY");
+        else
+            ImGui::TextUnformatted(m_networkMode == CoopNetworkMode::Host
+                ? "HOSTING"
+                : (m_networkMode == CoopNetworkMode::Client ? "CONNECTED" : "OFFLINE"));
         SetTargetFontScale(fontScale);
         ImGui::Spacing();
+        if (waitingInHostLobby)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
+            ImGui::TextWrapped("Host is in the Main Menu. Waiting for host to load a save or start a game...");
+            ImGui::PopStyleColor();
+            ImGui::TextDisabled("You can edit your Profile or open Options while waiting.");
+            ImGui::Spacing();
+        }
+        else if (m_networkMode == CoopNetworkMode::Host && !localGameReady)
+        {
+            ImGui::TextWrapped("You are hosting in the Main Menu. Load a save or start a game to bring all lobby players in.");
+            ImGui::Spacing();
+        }
         ImGui::Text("Status  %s", m_sessionStatus.c_str());
-        ImGui::Text("Area  %s", m_localLevelName.empty() ? "-" : m_localLevelName.c_str());
+        ImGui::Text("Area  %s", m_localLevelName.empty() ? "Main Menu" : m_localLevelName.c_str());
         ImGui::Text("Endpoint  %s:%d", m_networkMode == CoopNetworkMode::Host ? "0.0.0.0" : m_hostAddress.c_str(), m_networkPort);
         ImGui::Text("Protocol  %u", CoopProtocol::kProtocolVersion);
         ImGui::Text("Build  %u", CoopProtocol::kModBuild);
         ImGui::Spacing();
+        if (canOpenNativeOptions)
+        {
+            const bool optionsBtnPressed = ImGui::Button("OPTIONS##session_options", ImVec2(-1.0f, C(36.0f)));
+            trackUiItem("session_options");
+            if (optionsBtnPressed)
+                OpenNativeOptionsFromMultiplayerUi();
+        }
         if (m_networkMode != CoopNetworkMode::Off)
         {
             if (focusTabPrimaryCommand)
@@ -1316,7 +1362,7 @@ void ModMain::DrawMultiplayerUi()
         ImGui::SameLine();
         ImGui::BeginChild(
             "session_roster",
-            ImVec2(0.0f, 0.0f),
+            ImVec2(rosterWidth, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
         SetTargetFontScale(fontScale);
@@ -1324,11 +1370,12 @@ void ModMain::DrawMultiplayerUi()
         ImGui::TextColored(ImVec4(0.44f, 0.86f, 0.58f, 1.0f), "%s", GetLocalUsername().c_str());
         ImGui::SameLine();
         ImGui::TextDisabled("YOU%s", m_networkMode == CoopNetworkMode::Host ? " / HOST" : "");
+        ImGui::TextDisabled("%s", localGameReady ? (m_localLevelName.empty() ? "In-Game" : m_localLevelName.c_str()) : "Main Menu");
         if (m_remotePeers.empty() && m_hasRemoteSession)
         {
             ImGui::Separator();
             ImGui::Text("%s", m_lastRemoteUsername.empty() ? "Coop Player" : m_lastRemoteUsername.c_str());
-            ImGui::TextDisabled("%s", m_remoteLevelName.empty() ? "-" : m_remoteLevelName.c_str());
+            ImGui::TextDisabled("%s", m_remoteLevelName.empty() ? "Main Menu" : m_remoteLevelName.c_str());
         }
         for (const auto& entry : m_remotePeers)
         {
@@ -1341,7 +1388,7 @@ void ModMain::DrawMultiplayerUi()
                 identity.friends.end(),
                 [&](const CoopFriendEntry& f) { return f.accountToken == peer.accountToken; });
             const bool isFriend = friendIt != identity.friends.end();
-            ImGui::SameLine(std::max(S(140.0f), ImGui::GetWindowWidth() - S(190.0f)));
+            ImGui::SameLine(std::max(S(130.0f), ImGui::GetWindowWidth() - S(186.0f)));
             if (ImGui::SmallButton(isFriend ? "UNFRIEND" : "ADD FRIEND"))
             {
                 if (isFriend)
@@ -1358,7 +1405,7 @@ void ModMain::DrawMultiplayerUi()
             trackUiItem("session_friend_" + FormatAccountToken(peer.accountToken));
             if (m_networkMode == CoopNetworkMode::Host)
             {
-                ImGui::SameLine(std::max(S(230.0f), ImGui::GetWindowWidth() - S(82.0f)));
+                ImGui::SameLine(std::max(S(210.0f), ImGui::GetWindowWidth() - S(76.0f)));
                 ImGui::BeginDisabled(m_multiplayerKickRequestedToken != 0);
                 const bool kickPressed = ImGui::SmallButton("KICK");
                 trackUiItem("session_kick_" + FormatAccountToken(peer.accountToken));
@@ -1366,11 +1413,77 @@ void ModMain::DrawMultiplayerUi()
                     m_multiplayerKickRequestedToken = peer.accountToken;
                 ImGui::EndDisabled();
             }
+            const bool peerWorldReady = (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
+            const char* peerArea = (!peerWorldReady || peer.levelName.empty())
+                ? "Main Menu"
+                : peer.levelName.c_str();
             ImGui::TextDisabled("%s", FormatAccountToken(peer.accountToken).c_str());
             ImGui::SameLine();
-            ImGui::TextDisabled("%s", peer.levelName.empty() ? "-" : peer.levelName.c_str());
+            ImGui::TextDisabled("%s", peerArea);
             ImGui::PopID();
         }
+        ImGui::EndChild();
+
+        ImGui::SameLine();
+        ImGui::BeginChild(
+            "session_chat",
+            ImVec2(0.0f, 0.0f),
+            true,
+            ImGuiWindowFlags_NavFlattened);
+        SetTargetFontScale(fontScale);
+        DrawSectionLabel("LOBBY CHAT");
+        const auto chatLines = GetRecentChatLines(40);
+        static size_t s_lastLobbyChatCount = 0;
+        const bool chatConnected = m_networkMode != CoopNetworkMode::Off &&
+            (m_networkMode == CoopNetworkMode::Host || m_hasRemoteSession);
+        ImGui::BeginChild(
+            "session_chat_messages",
+            ImVec2(0.0f, -C(46.0f)),
+            false,
+            ImGuiWindowFlags_HorizontalScrollbar);
+        SetTargetFontScale(fontScale);
+        if (chatLines.empty())
+        {
+            ImGui::TextDisabled("%s", chatConnected ? "No messages yet." : "Connect to a session to use chat.");
+        }
+        else
+        {
+            for (const auto& line : chatLines)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.48f, 0.82f, 0.86f, 1.0f));
+                ImGui::Text("%s:", line.first.c_str());
+                ImGui::PopStyleColor();
+                ImGui::SameLine(0.0f, S(6.0f));
+                ImGui::TextWrapped("%s", line.second.c_str());
+            }
+        }
+        if (chatLines.size() != s_lastLobbyChatCount)
+        {
+            if (chatLines.size() > s_lastLobbyChatCount)
+                ImGui::SetScrollHereY(1.0f);
+            s_lastLobbyChatCount = chatLines.size();
+        }
+        ImGui::EndChild();
+        ImGui::Separator();
+        ImGui::BeginDisabled(!chatConnected);
+        ImGui::SetNextItemWidth(-C(86.0f));
+        const bool chatSubmitted = ImGui::InputTextWithHint(
+            "##lobby_chat_input",
+            "Type message...",
+            &m_lobbyChatInput,
+            ImGuiInputTextFlags_EnterReturnsTrue);
+        trackUiItem("session_chat_input");
+        ImGui::SameLine();
+        const bool sendPressed = ImGui::Button("SEND##lobby_chat_send", ImVec2(C(76.0f), 0.0f));
+        trackUiItem("session_chat_send");
+        if ((chatSubmitted || sendPressed) && !m_lobbyChatInput.empty())
+        {
+            if (SendChatTextCommand(m_lobbyChatInput))
+                m_lobbyChatInput.clear();
+            if (chatSubmitted)
+                ImGui::SetKeyboardFocusHere(-1);
+        }
+        ImGui::EndDisabled();
         ImGui::EndChild();
     }
 
@@ -1444,7 +1557,7 @@ void ModMain::DrawMultiplayerUi()
         }
     }
 
-    if (m_networkMode == CoopNetworkMode::Client && !m_sessionGameplayReady)
+    if (m_networkMode == CoopNetworkMode::Client && !m_sessionGameplayReady && !waitingInHostLobby)
     {
         ImGui::OpenPopup("JOINING SESSION");
         ImGui::SetNextWindowSize(ImVec2(C(460.0f), C(215.0f)), ImGuiCond_Always);

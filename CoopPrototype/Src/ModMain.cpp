@@ -221,6 +221,8 @@
 #include <Prey/GameDll/ark/ui/IUIModule.h>
 #include <Prey/GameDll/ark/ui/ArkLauncherMenu.h>
 #include <Prey/GameDll/ark/ui/ArkPauseMenu.h>
+#include <Prey/GameDll/ark/ui/ArkUIOptionMenu.h>
+#include <Prey/GameDll/ui/UIManager.h>
 #include <Prey/CrySystem/Scaleform/IFlashPlayer.h>
 #include <Prey/GameDll/ark/arkglooislandnavlinkmanager.h>
 #include <Prey/GameDll/ark/environment/ArkLeakable.h>
@@ -8614,9 +8616,13 @@ static auto s_hookArkPlayerMovementRecyclerDeathEnter = ArkPlayerMovementStates:
 static auto s_hookArkUIHUDOnPreRender = CArkUIHUD::FOnPreRender.MakeHook();
 static auto s_hookArkUIHUDOnUpdate = CArkUIHUD::FOnUpdate.MakeHook();
 static auto s_hookArkLauncherMenuSetMainMenuMode = ArkLauncherMenu::FSetMainMenuMode.MakeHook();
+static auto s_hookArkLauncherMenuOnMainMenuHighlight = ArkLauncherMenu::FOnMainMenuHighlight.MakeHook();
 static auto s_hookArkLauncherMenuOnMainMenuSelect = ArkLauncherMenu::FOnMainMenuSelect.MakeHook();
+static auto s_hookArkLauncherMenuOnOptionMenuClose = ArkLauncherMenu::FOnOptionMenuClose.MakeHook();
+static auto s_hookArkLauncherMenuOnUnload = ArkLauncherMenu::FOnUnload.MakeHook();
 static auto s_hookArkLauncherMenuOnInputEvent = ArkLauncherMenu::FOnInputEvent.MakeHook();
 static auto s_hookArkLauncherMenuOnAction = ArkLauncherMenu::FOnAction.MakeHook();
+static auto s_hookArkUIOptionMenuBaseInitEventSystem = ArkUIOptionMenuBase::FInitEventSystem.MakeHook();
 static auto s_hookArkPauseMenuSetMode = ArkPauseMenu::FSetMode.MakeHook();
 static auto s_hookArkPauseMenuOnPauseSelect = ArkPauseMenu::FOnPauseSelect.MakeHook();
 static auto s_hookArkPauseMenuOnInputEvent = ArkPauseMenu::FOnInputEvent.MakeHook();
@@ -26617,7 +26623,21 @@ static void ArkLauncherMenu_SetMainMenuMode_Hook(ArkLauncherMenu* menu, const ch
 {
     s_hookArkLauncherMenuSetMainMenuMode.InvokeOrig(menu, highlightId);
     if (gMod)
+    {
+        gMod->SetLauncherMenuInstance(menu);
         gMod->AddMultiplayerToNativeMainMenu(menu);
+    }
+}
+
+static void ArkLauncherMenu_OnMainMenuHighlight_Hook(
+    ArkLauncherMenu* menu,
+    IUIElement* sender,
+    const SUIEventDesc& event,
+    const SUIArguments& args)
+{
+    if (gMod && gMod->ShouldBlockNativeLauncherInput())
+        return;
+    s_hookArkLauncherMenuOnMainMenuHighlight.InvokeOrig(menu, sender, event, args);
 }
 
 static void ArkLauncherMenu_OnMainMenuSelect_Hook(
@@ -26626,12 +26646,43 @@ static void ArkLauncherMenu_OnMainMenuSelect_Hook(
     const SUIEventDesc& event,
     const SUIArguments& args)
 {
+    if (gMod)
+        gMod->SetLauncherMenuInstance(menu);
+    if (gMod && gMod->ShouldBlockNativeLauncherInput())
+        return;
     if (gMod && ReadFirstUiStringArgument(args) == "Multiplayer")
     {
         gMod->OpenMultiplayerFromNativeMainMenu();
         return;
     }
     s_hookArkLauncherMenuOnMainMenuSelect.InvokeOrig(menu, sender, event, args);
+}
+
+static void ArkLauncherMenu_OnOptionMenuClose_Hook(ArkLauncherMenu* menu)
+{
+    s_hookArkLauncherMenuOnOptionMenuClose.InvokeOrig(menu);
+    if (gMod)
+        gMod->OnNativeLauncherOptionMenuClosed();
+}
+
+static void ArkLauncherMenu_OnUnload_Hook(ArkLauncherMenu* menu, IUIElement* sender)
+{
+    if (gMod)
+        gMod->ClearLauncherMenuInstance(menu);
+    s_hookArkLauncherMenuOnUnload.InvokeOrig(menu, sender);
+}
+
+static void ArkUIOptionMenuBase_InitEventSystem_Hook(ArkUIOptionMenuBase* menu)
+{
+    s_hookArkUIOptionMenuBaseInitEventSystem.InvokeOrig(menu);
+    if (gMod && menu)
+    {
+        const char* elementName = menu->m_UIElementName.c_str();
+        if (elementName && (std::strstr(elementName, "Option") != nullptr || std::strstr(elementName, "option") != nullptr))
+        {
+            gMod->SetNativeOptionMenuInstance(static_cast<ArkUIOptionMenu*>(menu));
+        }
+    }
 }
 
 static bool ArkLauncherMenu_OnInputEvent_Hook(ArkLauncherMenu* menu, const SInputEvent& event)
@@ -33948,9 +33999,13 @@ void ModMain::InitHooks()
     s_hookArkPlayerHealthForceKill.SetHookFunc(&ArkPlayerHealth_ForceKill_Hook);
     s_hookArkPlayerInputOnAction.SetHookFunc(&ArkPlayerInput_OnAction_Hook);
     s_hookArkLauncherMenuSetMainMenuMode.SetHookFunc(&ArkLauncherMenu_SetMainMenuMode_Hook);
+    s_hookArkLauncherMenuOnMainMenuHighlight.SetHookFunc(&ArkLauncherMenu_OnMainMenuHighlight_Hook);
     s_hookArkLauncherMenuOnMainMenuSelect.SetHookFunc(&ArkLauncherMenu_OnMainMenuSelect_Hook);
+    s_hookArkLauncherMenuOnOptionMenuClose.SetHookFunc(&ArkLauncherMenu_OnOptionMenuClose_Hook);
+    s_hookArkLauncherMenuOnUnload.SetHookFunc(&ArkLauncherMenu_OnUnload_Hook);
     s_hookArkLauncherMenuOnInputEvent.SetHookFunc(&ArkLauncherMenu_OnInputEvent_Hook);
     s_hookArkLauncherMenuOnAction.SetHookFunc(&ArkLauncherMenu_OnAction_Hook);
+    s_hookArkUIOptionMenuBaseInitEventSystem.SetHookFunc(&ArkUIOptionMenuBase_InitEventSystem_Hook);
     s_hookArkPauseMenuOnPauseSelect.SetHookFunc(&ArkPauseMenu_OnPauseSelect_Hook);
     s_hookArkPauseMenuOnInputEvent.SetHookFunc(&ArkPauseMenu_OnInputEvent_Hook);
     s_hookArkPauseMenuOnAction.SetHookFunc(&ArkPauseMenu_OnAction_Hook);
@@ -34558,7 +34613,90 @@ void ModMain::OpenMultiplayerFromNativePauseMenu()
 
 bool ModMain::ShouldBlockNativeLauncherInput() const
 {
-    return m_showMultiplayerUi && m_multiplayerOpenedFromNativeMainMenu;
+    return (!m_multiplayerInNativeOptions) &&
+        (m_showMultiplayerUi || m_joinOverlayActive) &&
+        !IsGameReady();
+}
+
+void ModMain::SetLauncherMenuInstance(ArkLauncherMenu* menu)
+{
+    if (menu)
+        m_launcherMenu = menu;
+}
+
+void ModMain::ClearLauncherMenuInstance(ArkLauncherMenu* menu)
+{
+    if (m_launcherMenu == menu)
+        m_launcherMenu = nullptr;
+}
+
+void ModMain::SetNativeOptionMenuInstance(ArkUIOptionMenu* menu)
+{
+    if (menu)
+        m_nativeOptionMenu = menu;
+}
+
+bool ModMain::IsClientWaitingInHostMainMenuLobby() const
+{
+    if (m_networkMode != CoopNetworkMode::Client ||
+        !m_hasRemoteSession ||
+        m_sessionGameplayReady ||
+        m_saveTransferReceiving ||
+        m_saveTransferSnapshotPending ||
+        m_saveLoadGuardActive ||
+        m_pendingHostWorldLoadAfterPlayerState ||
+        m_pendingReceivedPlayerStateApply ||
+        m_playerStateTransferReceiving)
+    {
+        return false;
+    }
+
+    const auto hostIt = m_sessionHostAccountToken != 0
+        ? m_remotePeers.find(m_sessionHostAccountToken)
+        : m_remotePeers.begin();
+    if (hostIt == m_remotePeers.end())
+        return false;
+
+    return (hostIt->second.sessionFlags & CoopProtocol::kSessionFlagWorldReady) == 0;
+}
+
+bool ModMain::OpenNativeOptionsFromMultiplayerUi()
+{
+    if (IsGameReady() || !m_launcherMenu)
+        return false;
+
+    ArkUIOptionMenu* optionMenu = m_nativeOptionMenu;
+    if (!optionMenu && g_pGame && g_pGame->GetUI())
+    {
+        if (IUIGameEventSystem* system = g_pGame->GetUI()->GetUIEventSystem("ArkUIOptionMenu"))
+            optionMenu = static_cast<ArkUIOptionMenu*>(system);
+        else if (IUIGameEventSystem* system2 = g_pGame->GetUI()->GetUIEventSystem("OptionMenu"))
+            optionMenu = static_cast<ArkUIOptionMenu*>(system2);
+        if (optionMenu)
+            m_nativeOptionMenu = optionMenu;
+    }
+    if (!optionMenu)
+        return false;
+
+    m_multiplayerInNativeOptions = true;
+    m_showMultiplayerUi = false;
+    m_launcherMenu->SetMode(ArkLauncherMenu::EArkShellMode::hidden);
+    optionMenu->Show(m_launcherMenu);
+    return true;
+}
+
+void ModMain::OnNativeLauncherOptionMenuClosed()
+{
+    if (!m_multiplayerInNativeOptions)
+        return;
+
+    m_multiplayerInNativeOptions = false;
+    m_showMultiplayerUi = true;
+    m_multiplayerOpenedFromNativeMainMenu = true;
+    m_multiplayerOpenedFromNativePauseMenu = false;
+    ArmMultiplayerUiInputGuard();
+    if (IsClientWaitingInHostMainMenuLobby())
+        m_multiplayerUiTab = 4;
 }
 
 bool ModMain::ShouldBlockNativePauseInput() const
@@ -34595,6 +34733,8 @@ bool ModMain::HandleFocusedNativePauseMultiplayerInput(const SInputEvent& event)
 void ModMain::CloseMultiplayerUi(const char* reason)
 {
     m_showMultiplayerUi = false;
+    m_multiplayerInNativeOptions = false;
+    m_wasClientWaitingInHostMainMenuLobby = false;
     m_multiplayerOpenedFromNativeMainMenu = false;
     m_multiplayerOpenedFromNativePauseMenu = false;
     m_nativePauseMultiplayerFocused = false;

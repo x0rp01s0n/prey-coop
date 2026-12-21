@@ -247,6 +247,18 @@ CoopChat::HudState CoopChat::BuildHudState(float nowSeconds) const
     return state;
 }
 
+std::vector<CoopChat::DisplayLine> CoopChat::GetRecentLines(size_t maxLines) const
+{
+    std::vector<DisplayLine> lines;
+    if (maxLines == 0 || m_chatLines.empty())
+        return lines;
+    const size_t start = m_chatLines.size() > maxLines ? m_chatLines.size() - maxLines : 0;
+    lines.reserve(m_chatLines.size() - start);
+    for (size_t i = start; i < m_chatLines.size(); ++i)
+        lines.push_back({m_chatLines[i].username, m_chatLines[i].text});
+    return lines;
+}
+
 std::string CoopChat::BuildTelemetry() const
 {
     std::ostringstream out;

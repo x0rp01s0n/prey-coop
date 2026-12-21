@@ -558,6 +558,9 @@ bool ModMain::ShouldBlockJoinInput() const
     if (m_peerTimeoutWarningActive)
         return false;
 
+    if (IsClientWaitingInHostMainMenuLobby())
+        return false;
+
     const bool nativeLoadScreenActive =
         m_saveLoadGuardActive &&
         !m_waitingForPostLoadContinue;
@@ -706,6 +709,8 @@ void ModMain::TickJoinOverlay(float frameTime)
         m_joinOverlayStartTime = now;
         m_joinOverlayLastProgressTime = now;
         m_joinOverlayLastProgressBytes = progressBytes;
+        if (m_showMultiplayerUi)
+            CloseMultiplayerUi("joining host world");
     }
 
     if (progressBytes != m_joinOverlayLastProgressBytes)

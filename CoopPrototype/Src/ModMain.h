@@ -95,6 +95,7 @@ class ArkTimeScaleManager;
 class CArkUIHUD;
 class ArkLauncherMenu;
 class ArkPauseMenu;
+class ArkUIOptionMenu;
 struct IUIElement;
 class CArkItem;
 class CArkBreakable;
@@ -1855,6 +1856,12 @@ public:
     bool ShouldSuppressDefocusedNativePauseMenu() const;
     bool HandleFocusedNativePauseMultiplayerInput(const SInputEvent& event);
     void CloseMultiplayerUi(const char* reason);
+    bool IsClientWaitingInHostMainMenuLobby() const;
+    bool OpenNativeOptionsFromMultiplayerUi();
+    void OnNativeLauncherOptionMenuClosed();
+    void SetLauncherMenuInstance(ArkLauncherMenu* menu);
+    void ClearLauncherMenuInstance(ArkLauncherMenu* menu);
+    void SetNativeOptionMenuInstance(ArkUIOptionMenu* menu);
     void OnLocalNpcPerformedNoticeChanged(ArkNpc* npc, uint64_t npcGuid, bool performedNotice, const char* reason);
     uint64_t m_lastActiveStoryConversationId = 0;
 
@@ -1944,6 +1951,7 @@ private:
     bool IsChatInputOpen() const;
     std::string BuildChatTelemetry() const;
     bool SendChatTextCommand(const std::string& text);
+    std::vector<std::pair<std::string, std::string>> GetRecentChatLines(size_t maxLines = 40) const;
     void ResetChat();
     void RemoveChatSender(uint64_t accountToken);
     bool CanAcceptChatTextPacket(const CoopProtocol::TextChatPacket& packet) const;
@@ -5153,6 +5161,11 @@ private:
     bool m_multiplayerRestoreChairloaderGuiOnClose = false;
     bool m_multiplayerOpenedFromNativeMainMenu = false;
     bool m_multiplayerOpenedFromNativePauseMenu = false;
+    ArkLauncherMenu* m_launcherMenu = nullptr;
+    ArkUIOptionMenu* m_nativeOptionMenu = nullptr;
+    bool m_multiplayerInNativeOptions = false;
+    bool m_wasClientWaitingInHostMainMenuLobby = false;
+    std::string m_lobbyChatInput;
     bool m_nativePauseMultiplayerFocused = false;
     bool m_multiplayerUiFocusPrimaryOnOpen = false;
     bool m_multiplayerLeaveRequested = false;
