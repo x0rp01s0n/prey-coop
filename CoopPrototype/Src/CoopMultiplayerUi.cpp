@@ -791,12 +791,14 @@ void ModMain::DrawMultiplayerUi()
         const bool canEditHostSettings = offline || m_networkMode == CoopNetworkMode::Host;
         bool hostSettingsChanged = false;
         ImGui::BeginDisabled(!canEditHostSettings);
+        ImGui::TextDisabled("SERVER NAME");
         ImGui::SetNextItemWidth(-1.0f);
-        hostSettingsChanged |= ImGui::InputText("Server name", &m_serverName);
+        hostSettingsChanged |= ImGui::InputText("##host_server_name", &m_serverName);
         trackUiItem("host_name");
+        ImGui::TextDisabled("PORT");
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::BeginDisabled(!offline);
-        hostSettingsChanged |= ImGui::InputInt("Port", &m_networkPort, 0, 0);
+        hostSettingsChanged |= ImGui::InputInt("##host_port", &m_networkPort, 0, 0);
         trackUiItem("host_port");
         ImGui::EndDisabled();
         m_networkPort = std::clamp(m_networkPort, 1, 65535);
@@ -808,7 +810,9 @@ void ModMain::DrawMultiplayerUi()
             m_maxSessionPlayers = minimumPlayers;
             hostSettingsChanged = true;
         }
-        hostSettingsChanged |= ImGui::SliderInt("Max players", &m_maxSessionPlayers, minimumPlayers, 16);
+        ImGui::TextDisabled("MAX PLAYERS");
+        ImGui::SetNextItemWidth(-1.0f);
+        hostSettingsChanged |= ImGui::SliderInt("##host_max_players", &m_maxSessionPlayers, minimumPlayers, 16);
         trackUiItem("host_max_players");
         hostSettingsChanged |= ImGui::Checkbox("Visible on LAN", &m_serverLanVisible);
         trackUiItem("host_lan_visible");
@@ -864,14 +868,16 @@ void ModMain::DrawMultiplayerUi()
         }
         if (m_serverAccessMode == 1)
         {
+            ImGui::TextDisabled("PASSWORD");
             ImGui::SetNextItemWidth(-1.0f);
-            hostSettingsChanged |= ImGui::InputText("Password", &m_serverPassword, ImGuiInputTextFlags_Password);
+            hostSettingsChanged |= ImGui::InputText("##host_password", &m_serverPassword, ImGuiInputTextFlags_Password);
             trackUiItem("host_password");
         }
         else if (m_serverAccessMode == 2)
         {
+            ImGui::TextDisabled("TOKENS OR PROFILE IDS");
             ImGui::SetNextItemWidth(-1.0f);
-            hostSettingsChanged |= ImGui::InputText("Tokens or Profile IDs", &m_serverAllowlist);
+            hostSettingsChanged |= ImGui::InputText("##host_allowlist", &m_serverAllowlist);
             trackUiItem("host_allowlist");
             if (!identity.friends.empty())
             {
