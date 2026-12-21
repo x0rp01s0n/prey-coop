@@ -255,7 +255,6 @@ void ModMain::DrawMultiplayerUi()
     const bool offline = m_networkMode == CoopNetworkMode::Off;
     const bool localGameReady = gEnv && gEnv->pEntitySystem && ArkPlayer::GetInstancePtr() && ArkPlayer::GetInstance().GetEntity();
     const bool waitingInHostLobby = IsClientWaitingInHostMainMenuLobby();
-    const bool canEditProfile = offline || waitingInHostLobby;
     const bool canOpenNativeOptions = !localGameReady && m_launcherMenu != nullptr;
     if (waitingInHostLobby && !m_wasClientWaitingInHostMainMenuLobby)
         m_multiplayerUiTab = 4;
@@ -453,7 +452,7 @@ void ModMain::DrawMultiplayerUi()
         const bool tabHasEnabledPrimary =
             (tab == 0 && offline) ||
             (tab == 1 && (offline || m_networkMode == CoopNetworkMode::Host)) ||
-            (tab == 2 && canEditProfile) ||
+            (tab == 2) ||
             (tab == 3) ||
             (tab == 4 &&
                 (m_networkMode != CoopNetworkMode::Off || m_lastUiNetworkMode == CoopNetworkMode::Client));
@@ -1071,15 +1070,15 @@ void ModMain::DrawMultiplayerUi()
             draw->AddRectFilled(portraitMin, portraitMax, IM_COL32(25, 43, 45, 255), S(2.0f));
         draw->AddRect(portraitMin, portraitMax, IM_COL32(103, 179, 183, 255), S(2.0f), 0, std::max(1.0f, S(2.0f)));
         ImGui::Dummy(ImVec2(portraitSize, portraitSize + S(8.0f)));
-        ImGui::BeginDisabled(!canEditProfile);
         ImGui::TextDisabled("USERNAME");
         ImGui::SetNextItemWidth(-1.0f);
-        if (focusTabPrimaryCommand && canEditProfile)
+        if (focusTabPrimaryCommand)
             ImGui::SetKeyboardFocusHere();
         const bool usernameChanged = ImGui::InputText("##profile_username", &m_localUsername);
         trackUiItem("profile_username");
         if (usernameChanged)
             m_localUsername = SanitizeUsername(m_localUsername);
+        ImGui::BeginDisabled(!offline);
         const char* strategies[] = {"Generated UUID", "Platform account", "Custom profile"};
         int strategy = identity.accountStrategy == "steam" ? 1 : (identity.accountStrategy == "custom" ? 2 : 0);
         ImGui::TextDisabled("ACCOUNT MODE");
@@ -1119,12 +1118,10 @@ void ModMain::DrawMultiplayerUi()
         trackUiItem("profile_copy_token");
         if (!m_detectedPlatformAccountId.empty())
             ImGui::TextDisabled("Platform detected");
-        ImGui::BeginDisabled(!canEditProfile);
         const bool saveProfilePressed = ImGui::Button("SAVE PROFILE", ImVec2(-1.0f, BtnHeight(36.0f)));
         trackUiItem("profile_save");
         if (saveProfilePressed)
             SavePersistentConfig("profile save");
-        ImGui::EndDisabled();
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -1180,7 +1177,6 @@ void ModMain::DrawMultiplayerUi()
             const bool selected = selectedModel == index;
             if (selected)
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.63f, 0.39f, 0.10f, 1.0f));
-            ImGui::BeginDisabled(!canEditProfile);
             const bool modelPressed = ImGui::Button(kPlayerModels[static_cast<size_t>(index)].label, ImVec2(modelWidth, C(114.0f)));
             trackUiItem("profile_model_" + std::to_string(index));
             if (modelPressed)
@@ -1188,7 +1184,6 @@ void ModMain::DrawMultiplayerUi()
                 identity.selectedModelArchetypeId = kPlayerModels[static_cast<size_t>(index)].archetypeId;
                 SavePersistentConfig("player model selection");
             }
-            ImGui::EndDisabled();
             if (selected)
                 ImGui::PopStyleColor();
             const ImVec2 min = ImGui::GetItemRectMin();
