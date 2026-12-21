@@ -413,8 +413,8 @@ void ModMain::DrawMultiplayerUi()
         if (refreshPressed)
             RefreshServerBrowser();
         ImGui::SameLine(0.0f, 26.0f);
-        const char* filters[] = {"ALL", "LAN", "FAVORITES", "RECENT"};
-        for (int filter = 0; filter < 4; ++filter)
+        const char* filters[] = {"ALL", "ONLINE", "LAN", "FAVORITES", "RECENT"};
+        for (int filter = 0; filter < 5; ++filter)
         {
             if (filter > 0)
                 ImGui::SameLine();
@@ -436,6 +436,25 @@ void ModMain::DrawMultiplayerUi()
             true,
             ImGuiWindowFlags_NavFlattened);
         DrawSectionLabel("SERVERS");
+        if (!m_onlineCoopAccepted && (m_serverBrowserFilter == 0 || m_serverBrowserFilter == 1))
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
+            ImGui::TextWrapped(
+                "Online server list is disabled. Online Co-op uses a community rendezvous/relay server and direct P2P (your IP may be visible to players in the same lobby). Only join lobbies you trust.");
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+            const bool enableOnlinePressed = ImGui::Button("ENABLE ONLINE SERVER LIST", ImVec2(-1.0f, 36.0f));
+            trackUiItem("enable_online_server_list");
+            if (enableOnlinePressed)
+            {
+                m_onlineCoopAccepted = true;
+                SavePersistentConfig("enable online server list");
+                RefreshServerBrowser();
+            }
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+        }
         int visibleServers = 0;
         for (size_t index = 0; index < m_serverBrowserEntries.size(); ++index)
         {
@@ -446,9 +465,10 @@ void ModMain::DrawMultiplayerUi()
                 return BookmarkMatches(bookmark, address, entry.port);
             });
             if (!MatchesSearch(entry, m_serverSearch) ||
-                (m_serverBrowserFilter == 1 && entry.lastSeenTime < 0.0f) ||
-                (m_serverBrowserFilter == 2 && !entry.favorite) ||
-                (m_serverBrowserFilter == 3 && !recent))
+                (m_serverBrowserFilter == 1 && !entry.isCoopNetOnline) ||
+                (m_serverBrowserFilter == 2 && (entry.isCoopNetOnline || entry.lastSeenTime < 0.0f)) ||
+                (m_serverBrowserFilter == 3 && !entry.favorite) ||
+                (m_serverBrowserFilter == 4 && !recent))
             {
                 continue;
             }
@@ -462,8 +482,10 @@ void ModMain::DrawMultiplayerUi()
             const ImVec2 rowMin = ImGui::GetItemRectMin();
             ImDrawList* draw = ImGui::GetWindowDrawList();
             draw->AddText(ImVec2(rowMin.x + 14.0f, rowMin.y + 9.0f), IM_COL32(235, 239, 236, 255), entry.serverName.empty() ? "Unnamed server" : entry.serverName.c_str());
-            const std::string endpoint = address + ":" + std::to_string(entry.port);
-            draw->AddText(ImVec2(rowMin.x + 14.0f, rowMin.y + 35.0f), IM_COL32(137, 177, 180, 255), endpoint.c_str());
+            const std::string endpoint = entry.isCoopNetOnline
+                ? ("[ONLINE] " + entry.roomCode)
+                : (address + ":" + std::to_string(entry.port));
+            draw->AddText(ImVec2(rowMin.x + 14.0f, rowMin.y + 35.0f), entry.isCoopNetOnline ? IM_COL32(112, 219, 148, 255) : IM_COL32(137, 177, 180, 255), endpoint.c_str());
             const std::string population = entry.maxPlayers > 0
                 ? std::to_string(entry.playerCount) + "/" + std::to_string(entry.maxPlayers)
                 : "OFFLINE";
@@ -472,7 +494,7 @@ void ModMain::DrawMultiplayerUi()
                 draw->AddText(ImVec2(ImGui::GetItemRectMax().x - 70.0f, rowMin.y + 36.0f), IM_COL32(194, 204, 204, 255), "LOCKED");
             ImGui::PopID();
         }
-        if (visibleServers == 0)
+        if (visibleServers == 0 && (m_onlineCoopAccepted || (m_serverBrowserFilter != 0 && m_serverBrowserFilter != 1)))
             ImGui::TextDisabled("No servers found");
         ImGui::EndChild();
 
@@ -493,7 +515,16 @@ void ModMain::DrawMultiplayerUi()
             ImGui::TextWrapped("%s", selected->serverName.c_str());
             ImGui::SetWindowFontScale(1.0f);
             ImGui::Text("Host  %s", selected->hostUsername.empty() ? "-" : selected->hostUsername.c_str());
-            ImGui::Text("Area  %s", selected->levelName.empty() ? "-" : selected->levelName.c_str());
+            if (selected->isCoopNetOnline)
+            {
+                ImGui::Text("Room  %s", selected->roomCode.c_str());
+                if (!selected->description.empty())
+                    ImGui::TextWrapped("%s", selected->description.c_str());
+            }
+            else
+            {
+                ImGui::Text("Area  %s", selected->levelName.empty() ? "-" : selected->levelName.c_str());
+            }
             ImGui::Text("Players  %u / %u", selected->playerCount, selected->maxPlayers);
             ImGui::Text("Ping  %s", selected->pingMs >= 0 ? (std::to_string(selected->pingMs) + " ms").c_str() : "-");
             ImGui::Text("Protocol  %u", CoopProtocol::kProtocolVersion);
@@ -504,28 +535,52 @@ void ModMain::DrawMultiplayerUi()
                 ImGui::InputText("##join_password", &m_joinPassword, ImGuiInputTextFlags_Password);
                 trackUiItem("join_password");
             }
+            if (selected->isCoopNetOnline && !m_onlineCoopAccepted)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
+                ImGui::TextWrapped(
+                    "Online Co-op uses a community rendezvous/relay server and direct P2P (your IP may be visible to players in the same lobby). Only join lobbies you trust.");
+                ImGui::PopStyleColor();
+                if (ImGui::Checkbox("I accept online P2P / relay connections##details_accept", &m_onlineCoopAccepted))
+                {
+                    SavePersistentConfig("accept online coop");
+                    if (m_onlineCoopAccepted)
+                        RefreshServerBrowser();
+                }
+                trackUiItem("online_coop_accept_details");
+            }
             const bool serverOnline = selected->lastSeenTime >= 0.0f && selected->modBuild == CoopProtocol::kModBuild;
-            ImGui::BeginDisabled(!offline || !serverOnline || (selected->maxPlayers > 0 && selected->playerCount >= selected->maxPlayers));
+            const bool onlineConsentBlocked = selected->isCoopNetOnline && !m_onlineCoopAccepted;
+            ImGui::BeginDisabled(!offline || !serverOnline || onlineConsentBlocked || (selected->maxPlayers > 0 && selected->playerCount >= selected->maxPlayers));
             if (focusTabPrimaryCommand && offline)
                 ImGui::SetKeyboardFocusHere();
             const bool joinPressed = ImGui::Button("JOIN SERVER", ImVec2(-1.0f, 38.0f));
             trackUiItem("join_server");
             if (joinPressed)
             {
-                m_hostAddress = address;
-                m_networkPort = selected->port;
-                identity.recentServers.erase(
-                    std::remove_if(identity.recentServers.begin(), identity.recentServers.end(), [&](const CoopServerBookmark& bookmark)
-                    {
-                        return BookmarkMatches(bookmark, address, selected->port);
-                    }),
-                    identity.recentServers.end());
-                identity.recentServers.insert(identity.recentServers.begin(), {selected->serverName, address, selected->port});
-                if (identity.recentServers.size() > 16)
-                    identity.recentServers.resize(16);
-                SavePersistentConfig("join server browser");
-                m_lastUiNetworkMode = CoopNetworkMode::Client;
-                StartClient();
+                if (selected->isCoopNetOnline)
+                {
+                    m_lastUiNetworkMode = CoopNetworkMode::Client;
+                    StartClientRoom(selected->roomCode);
+                }
+                else
+                {
+                    m_hostAddress = address;
+                    m_networkPort = selected->port;
+                    identity.recentServers.erase(
+                        std::remove_if(identity.recentServers.begin(), identity.recentServers.end(), [&](const CoopServerBookmark& bookmark)
+                        {
+                            return BookmarkMatches(bookmark, address, selected->port);
+                        }),
+                        identity.recentServers.end());
+                    identity.recentServers.insert(identity.recentServers.begin(), {selected->serverName, address, selected->port});
+                    if (identity.recentServers.size() > 16)
+                        identity.recentServers.resize(16);
+                    SavePersistentConfig("join server browser");
+                    m_lastUiNetworkMode = CoopNetworkMode::Client;
+                    m_clientUsesCoopNet = false;
+                    StartClient();
+                }
             }
             ImGui::EndDisabled();
 
@@ -554,7 +609,37 @@ void ModMain::DrawMultiplayerUi()
             ImGui::TextDisabled("Select a server");
         }
 
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - 165.0f));
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - 255.0f));
+        DrawSectionLabel("JOIN BY ROOM CODE");
+        ImGui::SetNextItemWidth(-116.0f);
+        ImGui::InputTextWithHint("##join_room_code", "6-char code", &m_joinRoomCodeInput, ImGuiInputTextFlags_CharsUppercase);
+        trackUiItem("join_room_code");
+        const std::string normalizedInputCode = CoopNetTransport::NormalizeRoomCode(m_joinRoomCodeInput);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!offline || normalizedInputCode.empty() || !m_onlineCoopAccepted);
+        const bool joinCodePressed = ImGui::Button("JOIN CODE", ImVec2(108.0f, 0.0f));
+        trackUiItem("join_room_code_btn");
+        if (joinCodePressed)
+        {
+            m_lastUiNetworkMode = CoopNetworkMode::Client;
+            StartClientRoom(normalizedInputCode);
+        }
+        ImGui::EndDisabled();
+        if (!m_joinRoomCodeInput.empty() && !m_onlineCoopAccepted)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
+            ImGui::TextWrapped(
+                "Online Co-op uses a community rendezvous/relay server and direct P2P (your IP may be visible to players in the same lobby). Only join lobbies you trust.");
+            ImGui::PopStyleColor();
+            if (ImGui::Checkbox("I accept online P2P / relay connections##code_accept", &m_onlineCoopAccepted))
+            {
+                SavePersistentConfig("accept online coop");
+                if (m_onlineCoopAccepted)
+                    RefreshServerBrowser();
+            }
+            trackUiItem("online_coop_accept_code");
+        }
+        ImGui::Spacing();
         DrawSectionLabel("DIRECT CONNECT");
         ImGui::SetNextItemWidth(-92.0f);
         ImGui::InputText("##direct_address", &m_hostAddress);
@@ -619,6 +704,39 @@ void ModMain::DrawMultiplayerUi()
         trackUiItem("host_max_players");
         hostSettingsChanged |= ImGui::Checkbox("Visible on LAN", &m_serverLanVisible);
         trackUiItem("host_lan_visible");
+        ImGui::BeginDisabled(!offline);
+        hostSettingsChanged |= ImGui::Checkbox("Online lobby (CoopNet)", &m_hostOnlineCoopNet);
+        trackUiItem("host_online_coopnet");
+        if (m_hostOnlineCoopNet)
+        {
+            hostSettingsChanged |= ImGui::Checkbox("Publicly visible in online server browser", &m_hostOnlinePublic);
+            trackUiItem("host_online_public");
+            if (m_hostOnlinePublic)
+            {
+                ImGui::SetNextItemWidth(-1.0f);
+                hostSettingsChanged |= ImGui::InputTextWithHint("Description", "Optional public lobby description", &m_serverDescription);
+                trackUiItem("host_online_description");
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
+                ImGui::TextWrapped(
+                    "Public lobby: anyone in the online browser can see and join this lobby unless Password or Allowlist access is enabled.");
+                ImGui::PopStyleColor();
+            }
+            if (!m_onlineCoopAccepted)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
+                ImGui::TextWrapped(
+                    "Online Co-op uses a community rendezvous/relay server and direct P2P (your IP may be visible to players in the same lobby). Only host lobbies for players you trust.");
+                ImGui::PopStyleColor();
+                if (ImGui::Checkbox("I accept online P2P / relay connections##host_accept", &m_onlineCoopAccepted))
+                {
+                    hostSettingsChanged = true;
+                    if (m_onlineCoopAccepted)
+                        RefreshServerBrowser();
+                }
+                trackUiItem("online_coop_accept_host");
+            }
+        }
+        ImGui::EndDisabled();
         const char* accessModes[] = {"OPEN", "PASSWORD", "ALLOWLIST", "FRIENDS"};
         ImGui::TextUnformatted("Access");
         for (int mode = 0; mode < 4; ++mode)
@@ -673,7 +791,8 @@ void ModMain::DrawMultiplayerUi()
             ImGui::SetKeyboardFocusHere();
         if (offline)
         {
-            ImGui::BeginDisabled(m_serverAccessMode == 3 || (m_serverAccessMode == 1 && m_serverPassword.empty()) ||
+            const bool hostOnlineConsentBlocked = m_hostOnlineCoopNet && !m_onlineCoopAccepted;
+            ImGui::BeginDisabled(hostOnlineConsentBlocked || m_serverAccessMode == 3 || (m_serverAccessMode == 1 && m_serverPassword.empty()) ||
                 (m_serverAccessMode == 2 && m_serverAllowlist.empty()));
             const bool startHostingPressed = ImGui::Button("START HOSTING###host_primary", ImVec2(220.0f, 42.0f));
             trackUiItem("host_primary");
@@ -687,6 +806,23 @@ void ModMain::DrawMultiplayerUi()
         }
         else if (m_networkMode == CoopNetworkMode::Host)
         {
+            if (m_hostOnlineCoopNet)
+            {
+                ImGui::Spacing();
+                ImGui::TextColored(
+                    ImVec4(0.44f, 0.86f, 0.58f, 1.0f),
+                    "Room Code: %s (%s)",
+                    m_activeRoomCode.empty() ? "Creating room..." : m_activeRoomCode.c_str(),
+                    m_hostOnlinePublic ? "PUBLIC" : "PRIVATE");
+                if (!m_activeRoomCode.empty())
+                {
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("COPY CODE"))
+                        ImGui::SetClipboardText(m_activeRoomCode.c_str());
+                    trackUiItem("host_copy_room_code");
+                }
+                ImGui::TextDisabled("Transport: %s", CoopNetTransport::ConnectionStateLabel(m_coopNetConnState));
+            }
             const bool stopHostingPressed = ImGui::Button("STOP HOSTING###host_primary", ImVec2(220.0f, 42.0f));
             trackUiItem("host_primary");
             if (stopHostingPressed)
@@ -799,6 +935,36 @@ void ModMain::DrawMultiplayerUi()
         if (saveProfilePressed)
             SavePersistentConfig("profile save");
         ImGui::EndDisabled();
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        DrawSectionLabel("ONLINE CO-OP");
+        if (ImGui::Checkbox("Allow online server list & P2P / relay", &m_onlineCoopAccepted))
+        {
+            SavePersistentConfig(m_onlineCoopAccepted ? "profile online opt-in" : "profile online opt-out");
+            if (!m_onlineCoopAccepted)
+            {
+                m_coopNetBrowser.Close();
+                m_coopNetBrowserRefreshPending = false;
+                m_serverBrowserEntries.erase(
+                    std::remove_if(
+                        m_serverBrowserEntries.begin(),
+                        m_serverBrowserEntries.end(),
+                        [](const ServerBrowserEntry& entry) { return entry.isCoopNetOnline; }),
+                    m_serverBrowserEntries.end());
+                m_selectedServerIndex = -1;
+            }
+            else
+            {
+                RefreshServerBrowser();
+            }
+        }
+        trackUiItem("profile_online_coop_consent");
+        ImGui::TextDisabled(
+            "%s",
+            m_onlineCoopAccepted
+                ? "Saved: online server list enabled"
+                : "Saved: online server list disabled (LAN only)");
         ImGui::EndChild();
 
         ImGui::SameLine();
@@ -1008,7 +1174,17 @@ void ModMain::DrawMultiplayerUi()
             ImGui::SetWindowFontScale(1.0f);
             ImGui::ProgressBar(-0.25f * static_cast<float>(ImGui::GetFrameCount() % 8), ImVec2(-1.0f, 8.0f), "");
             ImGui::TextWrapped("%s", m_sessionStatus.c_str());
-            ImGui::TextDisabled("%s:%d", m_hostAddress.c_str(), m_networkPort);
+            if (m_clientUsesCoopNet)
+            {
+                ImGui::TextDisabled(
+                    "Room %s  (%s)",
+                    m_activeRoomCode.empty() ? m_joinRoomCode.c_str() : m_activeRoomCode.c_str(),
+                    CoopNetTransport::ConnectionStateLabel(m_coopNetConnState));
+            }
+            else
+            {
+                ImGui::TextDisabled("%s:%d", m_hostAddress.c_str(), m_networkPort);
+            }
             const bool cancelPressed = ImGui::Button("CANCEL", ImVec2(-1.0f, 34.0f));
             trackUiItem("join_cancel");
             if (cancelPressed)

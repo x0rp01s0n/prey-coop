@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include "CoopNetConfig.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopChat.h"
 #include "CoopHookStats.h"
@@ -39113,8 +39114,12 @@ void ModMain::LoadPersistentConfig()
     m_hostAddress = data.lastAddress;
     m_networkPort = data.networkPort;
     m_serverName = data.serverName;
+    m_serverDescription = data.serverDescription;
     m_maxSessionPlayers = data.maxPlayers;
     m_serverLanVisible = data.lanVisible;
+    m_onlineCoopAccepted = data.onlineCoopAccepted;
+    m_hostOnlineCoopNet = data.hostOnlineLobby;
+    m_hostOnlinePublic = data.hostOnlinePublic;
     m_serverAccessMode = data.serverAccessMode;
     m_serverPassword = data.serverPassword;
     m_serverAllowlist = data.serverAllowlist;
@@ -39137,8 +39142,12 @@ bool ModMain::SavePersistentConfig(const char* reason)
     data.lastAddress = m_hostAddress;
     data.networkPort = static_cast<uint16_t>(std::clamp(m_networkPort, 1, 65535));
     data.serverName = m_serverName;
+    data.serverDescription = m_serverDescription;
     data.maxPlayers = static_cast<uint16_t>(std::clamp(m_maxSessionPlayers, 2, 16));
     data.lanVisible = m_serverLanVisible;
+    data.onlineCoopAccepted = m_onlineCoopAccepted;
+    data.hostOnlineLobby = m_hostOnlineCoopNet;
+    data.hostOnlinePublic = m_hostOnlinePublic;
     data.serverAccessMode = static_cast<uint16_t>(std::clamp(m_serverAccessMode, 0, 3));
     data.serverPassword = m_serverPassword;
     data.serverAllowlist = m_serverAllowlist;
@@ -39261,6 +39270,7 @@ void ModMain::CloseServerBrowserSocket()
 
 void ModMain::RefreshServerBrowser()
 {
+    RefreshCoopNetBrowser(false);
     if (!EnsureServerBrowserSocket())
     {
         m_networkStatus = "server browser socket failed";
@@ -39335,6 +39345,7 @@ void ModMain::HandleServerAdvertisement(
 
 void ModMain::TickServerBrowser()
 {
+    TickCoopNetBrowser();
     if (m_serverBrowserSocket == kInvalidNetworkSocket)
         return;
     for (int index = 0; index < 64; ++index)
@@ -39374,7 +39385,7 @@ void ModMain::TickServerBrowser()
             m_serverBrowserEntries.end(),
             [now](const ServerBrowserEntry& entry)
             {
-                return entry.lastSeenTime >= 0.0f && now - entry.lastSeenTime > 15.0f && !entry.favorite;
+                return !entry.isCoopNetOnline && entry.lastSeenTime >= 0.0f && now - entry.lastSeenTime > 15.0f && !entry.favorite;
             }),
         m_serverBrowserEntries.end());
 }
@@ -40260,6 +40271,7 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << " serverBrowser=" << m_serverBrowserEntries.size()
             << "/" << onlineServerBrowserCount
             << "/" << (m_serverBrowserSocket == kInvalidNetworkSocket ? 0 : 1)
+        << " coopNet=" << StatusToken(BuildCoopNetStatusToken())
         << " localLevel=" << StatusToken(m_localLevelName)
         << " remoteLevel=" << StatusToken(m_remoteLevelName.empty() ? "-" : m_remoteLevelName)
         << " localEpoch=" << m_localWorldEpoch
@@ -46476,9 +46488,57 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             if (parsedPort >= 1 && parsedPort <= 65535)
                 m_networkPort = parsedPort;
         }
+        m_hostOnlineCoopNet = false;
         SavePersistentConfig("start host");
         StartHost();
         action = "start_host";
+    }
+    else if (command == "coop_start_host_online")
+    {
+        m_hostOnlineCoopNet = true;
+        m_hostOnlinePublic = false;
+        if (!args.empty())
+        {
+            if (args[0] == "public")
+                m_hostOnlinePublic = true;
+            else if (args[0] == "private")
+                m_hostOnlinePublic = false;
+            else
+                m_serverName = args[0];
+        }
+        if (args.size() >= 2)
+        {
+            std::string name;
+            for (size_t idx = 1; idx < args.size(); ++idx)
+            {
+                if (!name.empty())
+                    name += ' ';
+                name += args[idx];
+            }
+            if (!name.empty())
+                m_serverName = name;
+        }
+        SavePersistentConfig("start host online");
+        StartHost();
+        action = "start_host_online";
+    }
+    else if (command == "coop_join_room")
+    {
+        action = "join_room";
+        if (args.empty())
+        {
+            ok = false;
+            m_networkStatus = "join room failed: missing 6-char room code";
+        }
+        else
+        {
+            StartClientRoom(args[0]);
+        }
+    }
+    else if (command == "coop_list_rooms")
+    {
+        RefreshCoopNetBrowser(true);
+        action = "list_rooms";
     }
     else if (command == "coop_start_client")
     {
@@ -55780,8 +55840,28 @@ void ModMain::StartHost()
     RemoveStaleCoopRuntimeEntities();
     m_networkStatus = "host listening on UDP " + std::to_string(m_networkPort);
     m_sessionStatus = "waiting for client session";
-    QueueCoopHudFeedback("COOP HOST STARTED", 3.0f);
+    StartCoopNetHostSessionIfEnabled();
+    QueueCoopHudFeedback(m_hostOnlineCoopNet ? "COOP HOST STARTED (ONLINE)" : "COOP HOST STARTED", 3.0f);
     LogCoop(m_networkStatus);
+}
+
+void ModMain::StartClientRoom(const std::string& roomCode)
+{
+    const std::string normalized = CoopNetTransport::NormalizeRoomCode(roomCode);
+    if (normalized.empty())
+    {
+        m_networkStatus = "invalid room code (expected 6 letters/digits)";
+        m_sessionStatus = "invalid room code";
+        QueueCoopHudFeedback("INVALID ROOM CODE", 3.0f);
+        LogCoop(m_networkStatus);
+        return;
+    }
+    m_joinRoomCode = normalized;
+    m_clientUsesCoopNet = true;
+    m_coopNetClientPendingStart = true;
+    m_coopNetClientJoinPending = false;
+    m_coopNetClientJoined = false;
+    StartClient();
 }
 
 void ModMain::StartClient()
@@ -55804,10 +55884,14 @@ void ModMain::StartClient()
         return;
     }
 
+    const bool preserveClientUsesCoopNet = m_clientUsesCoopNet;
+    const std::string preservedJoinRoomCode = m_joinRoomCode;
     StopNetwork();
+    m_clientUsesCoopNet = preserveClientUsesCoopNet;
+    m_joinRoomCode = preservedJoinRoomCode;
     DisablePauseOnFocusLoss();
 
-    if (m_networkPort < 1 || m_networkPort > 65535)
+    if (!m_clientUsesCoopNet && (m_networkPort < 1 || m_networkPort > 65535))
     {
         m_networkStatus = "port must be 1..65535";
         LogCoop(m_networkStatus);
@@ -55821,6 +55905,8 @@ void ModMain::StartClient()
     m_pendingHostInventoryLoadPath.clear();
     if (m_hostInventorySession == HostInventorySession::Continuing)
         m_hostInventorySession = HostInventorySession::NeedsCheckpointRestore;
+    if (m_clientUsesCoopNet)
+        StartCoopNetClientSession();
     m_localRuntimeSessionNonce = CreateRuntimeSessionNonce(this);
     m_sessionHostAccountToken = 0;
     m_clientConnectStartTime = GetNowSeconds();
@@ -56334,6 +56420,15 @@ void ModMain::StopNetwork()
         CleanupClientCoopLevelStateBridge("network stop");
     if (m_networkMode != CoopNetworkMode::Off)
         QueueNetworkRuntimeCleanup("network stop");
+    m_coopNetSession.Close();
+    m_activeRoomCode.clear();
+    m_hostCoopNetPendingStart = false;
+    m_hostCoopNetRoomPending = false;
+    m_clientUsesCoopNet = false;
+    m_coopNetClientPendingStart = false;
+    m_coopNetClientJoinPending = false;
+    m_coopNetClientJoined = false;
+    m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
     CloseUdpSocket();
     CloseServerBrowserSocket();
 
@@ -56715,6 +56810,7 @@ void ModMain::TickNetwork(float frameTime)
 
     FlushPendingStoryEvents();
     ApplyPendingCoralQuestScans();
+    TickCoopNetSession();
 
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ? "host receive failed" : "client receive failed");
     if (m_networkMode == CoopNetworkMode::Off)
@@ -56786,6 +56882,7 @@ void ModMain::TickLoadControlNetwork(float frameTime)
 
     m_loadControlNetworkPumpRunning = true;
     m_loadControlNetworkPumpActive = true;
+    TickCoopNetSession();
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ?
         "host load-control receive failed" : "client load-control receive failed");
     if (m_networkMode == CoopNetworkMode::Client && m_primaryRemotePeerToken != 0)
@@ -56817,16 +56914,16 @@ void ModMain::TickSessionSend(float frameTime)
 
     if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        uint32_t targetAddr = 0;
+        uint16_t targetPort = 0;
+        if (!ResolveClientTargetEndpoint(targetAddr, targetPort))
         {
-            m_networkStatus = "invalid host IPv4 address";
+            if (!m_clientUsesCoopNet)
+                m_networkStatus = "invalid host IPv4 address";
             return;
         }
 
-        SendSessionHelloTo(targetAddress.sin_addr.s_addr, targetAddress.sin_port, "client session send failed");
+        SendSessionHelloTo(targetAddr, targetPort, "client session send failed");
     }
     else if (m_networkMode == CoopNetworkMode::Host && !m_remotePeers.empty())
     {
@@ -56851,14 +56948,18 @@ void ModMain::TickClientSend(float frameTime)
     const float elapsedTime = m_networkTickAccumulator;
     m_networkTickAccumulator = 0.0f;
 
-    sockaddr_in targetAddress = {};
-    targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
     {
-        m_networkStatus = "invalid host IPv4 address";
+        if (!m_clientUsesCoopNet)
+            m_networkStatus = "invalid host IPv4 address";
         return;
     }
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::PlayerPosePacket packet = {};
     if (!BuildLocalPosePacket(packet, elapsedTime))
@@ -61852,6 +61953,310 @@ bool ModMain::BuildAreaObjectEventPacket(
     return packet.eventId != 0;
 }
 
+bool ModMain::ResolveClientTargetEndpoint(uint32_t& outAddress, uint16_t& outPort) const
+{
+    if (m_clientUsesCoopNet)
+    {
+        if (!m_coopNetSession.IsOpen() || !m_coopNetClientJoined)
+            return false;
+        outAddress = CoopNetTransport::MakeVirtualAddress();
+        outPort = CoopNetTransport::MakeVirtualPort(COOPNET_HOST_PEER_ID);
+        return true;
+    }
+
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
+    if (targetAddress.sin_port == 0 ||
+        inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    {
+        return false;
+    }
+    outAddress = targetAddress.sin_addr.s_addr;
+    outPort = targetAddress.sin_port;
+    return true;
+}
+
+void ModMain::StartCoopNetHostSessionIfEnabled()
+{
+    if (!m_hostOnlineCoopNet)
+        return;
+    if (!CoopNetTransport::HasConfiguredEndpoint())
+    {
+        LogCoop("coopnet host skipped: no endpoint configured");
+        m_networkStatus = "host online skipped: no coop-forwarder endpoint configured";
+        return;
+    }
+    m_hostCoopNetPendingStart = true;
+    m_hostCoopNetRoomPending = false;
+    m_activeRoomCode.clear();
+    m_coopNetConnState = COOPNET_STATE_CONNECTING;
+    m_coopNetResolver.StartAsync();
+    m_networkStatus = "host online: resolving forwarder";
+    LogCoop(m_networkStatus);
+}
+
+void ModMain::StartCoopNetClientSession()
+{
+    if (!CoopNetTransport::HasConfiguredEndpoint())
+    {
+        LogCoop("coopnet client failed: no endpoint configured");
+        m_networkStatus = "online connect failed: no coop-forwarder endpoint configured";
+        m_sessionStatus = "no forwarder endpoint";
+        m_clientUsesCoopNet = false;
+        m_coopNetClientPendingStart = false;
+        return;
+    }
+    m_coopNetClientPendingStart = true;
+    m_coopNetClientJoinPending = false;
+    m_coopNetClientJoined = false;
+    m_activeRoomCode.clear();
+    m_coopNetConnState = COOPNET_STATE_CONNECTING;
+    m_coopNetResolver.StartAsync();
+    m_networkStatus = "joining room " + m_joinRoomCode + ": resolving forwarder";
+    m_sessionStatus = "resolving forwarder";
+    LogCoop(m_networkStatus);
+}
+
+void ModMain::TickCoopNetSession()
+{
+    if (m_hostCoopNetPendingStart)
+    {
+        std::string host;
+        uint16_t port = 0;
+        bool ok = false;
+        if (m_coopNetResolver.PollResolved(host, port, ok))
+        {
+            m_hostCoopNetPendingStart = false;
+            if (!ok || !m_coopNetSession.Open(host, port, COOPNET_MOD_GAME_ID))
+            {
+                m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
+                m_networkStatus = "host online failed: forwarder unavailable";
+                LogCoop(m_networkStatus);
+            }
+            else
+            {
+                const uint8_t maxPlayers = static_cast<uint8_t>(std::clamp(m_maxSessionPlayers, 2, 16));
+                const uint32_t req = m_coopNetSession.CreateRoom(
+                    maxPlayers,
+                    m_hostOnlinePublic,
+                    m_serverName,
+                    m_serverDescription);
+                m_hostCoopNetRoomPending = req != 0;
+                m_networkStatus = req != 0
+                    ? ("host online: creating room via " + m_coopNetSession.ServerEndpoint())
+                    : "host online failed: invalid room parameters";
+                LogCoop(m_networkStatus);
+            }
+        }
+    }
+
+    if (m_coopNetClientPendingStart)
+    {
+        std::string host;
+        uint16_t port = 0;
+        bool ok = false;
+        if (m_coopNetResolver.PollResolved(host, port, ok))
+        {
+            m_coopNetClientPendingStart = false;
+            if (!ok || !m_coopNetSession.Open(host, port, COOPNET_MOD_GAME_ID))
+            {
+                m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
+                m_networkStatus = "online join failed: forwarder unavailable";
+                m_sessionStatus = "forwarder unavailable";
+                LogCoop(m_networkStatus);
+            }
+            else
+            {
+                const uint32_t req = m_coopNetSession.JoinRoom(m_joinRoomCode);
+                m_coopNetClientJoinPending = req != 0;
+                m_networkStatus = req != 0
+                    ? ("joining room " + m_joinRoomCode + " via " + m_coopNetSession.ServerEndpoint())
+                    : "online join failed: invalid room code";
+                m_sessionStatus = "joining room " + m_joinRoomCode;
+                LogCoop(m_networkStatus);
+            }
+        }
+    }
+
+    if (!m_coopNetSession.IsOpen())
+        return;
+
+    m_coopNetSession.Tick();
+    coopnet_event_t ev = {};
+    while (m_coopNetSession.PollEvent(ev))
+        HandleCoopNetSessionEvent(ev);
+
+    m_coopNetConnState = m_coopNetSession.GetConnectionState();
+}
+
+void ModMain::HandleCoopNetSessionEvent(const coopnet_event_t& event)
+{
+    switch (event.type)
+    {
+    case COOPNET_EVENT_ROOM_CREATED:
+        m_hostCoopNetRoomPending = false;
+        m_activeRoomCode = event.room_code;
+        m_networkStatus = "online room ready code=" + m_activeRoomCode +
+            " (" + (m_hostOnlinePublic ? "public" : "private") + ")";
+        QueueCoopHudFeedback("COOP ROOM CODE: " + m_activeRoomCode, 8.0f);
+        LogCoop("coopnet room created code=" + m_activeRoomCode +
+            " public=" + (m_hostOnlinePublic ? "1" : "0") +
+            " endpoint=" + m_coopNetSession.ServerEndpoint());
+        break;
+    case COOPNET_EVENT_ROOM_JOINED:
+        m_coopNetClientJoinPending = false;
+        m_coopNetClientJoined = true;
+        m_activeRoomCode = event.room_code;
+        m_coopNetConnState = m_coopNetSession.GetConnectionState();
+        m_sessionStatus = "connecting to host in room " + m_activeRoomCode;
+        m_networkStatus = "joined room " + m_activeRoomCode + " (" +
+            std::string(CoopNetTransport::ConnectionStateLabel(m_coopNetConnState)) + ")";
+        m_sessionTickAccumulator = kSessionTickSeconds;
+        QueueClientHostWorldRequest();
+        LogCoop("coopnet room joined code=" + m_activeRoomCode +
+            " endpoint=" + m_coopNetSession.ServerEndpoint());
+        break;
+    case COOPNET_EVENT_PEER_JOINED:
+        LogCoop("coopnet peer joined id=" + std::to_string(event.peer_id));
+        break;
+    case COOPNET_EVENT_PEER_LEFT:
+        LogCoop("coopnet peer left id=" + std::to_string(event.peer_id) +
+            " reason=" + std::to_string(static_cast<int>(event.leave_reason)));
+        if (m_networkMode == CoopNetworkMode::Client && event.peer_id == COOPNET_HOST_PEER_ID)
+        {
+            m_coopNetClientJoined = false;
+            m_sessionStatus = "host closed room";
+            m_networkStatus = "host closed online room " + m_activeRoomCode;
+            QueueCoopHudFeedback("HOST CLOSED ONLINE ROOM", 4.0f);
+        }
+        break;
+    case COOPNET_EVENT_PEER_STATE_CHANGED:
+        LogCoop("coopnet peer=" + std::to_string(event.peer_id) +
+            " state=" + std::string(CoopNetTransport::ConnectionStateLabel(event.state)));
+        if (m_networkMode == CoopNetworkMode::Client && event.peer_id == COOPNET_HOST_PEER_ID)
+        {
+            m_coopNetConnState = event.state;
+            m_networkStatus = "room " + m_activeRoomCode + " (" +
+                std::string(CoopNetTransport::ConnectionStateLabel(event.state)) + ")";
+        }
+        break;
+    case COOPNET_EVENT_ERROR:
+        m_hostCoopNetRoomPending = false;
+        m_coopNetClientJoinPending = false;
+        m_networkStatus = "coopnet error: " + std::string(CoopNetTransport::ErrorLabel(event.error));
+        if (m_networkMode == CoopNetworkMode::Client && !m_coopNetClientJoined)
+            m_sessionStatus = m_networkStatus;
+        QueueCoopHudFeedback("COOPNET ERROR: " + std::string(CoopNetTransport::ErrorLabel(event.error)), 4.0f);
+        LogCoop(m_networkStatus);
+        break;
+    default:
+        break;
+    }
+}
+
+void ModMain::RefreshCoopNetBrowser(bool force)
+{
+    if ((!force && !m_onlineCoopAccepted) || !CoopNetTransport::HasConfiguredEndpoint())
+        return;
+    m_coopNetBrowserRefreshPending = true;
+    m_coopNetResolver.StartAsync();
+}
+
+void ModMain::TickCoopNetBrowser()
+{
+    if (m_coopNetBrowserRefreshPending)
+    {
+        std::string host;
+        uint16_t port = 0;
+        bool ok = false;
+        if (m_coopNetResolver.PollResolved(host, port, ok))
+        {
+            m_coopNetBrowserRefreshPending = false;
+            if (ok && (m_coopNetBrowser.IsOpen() || m_coopNetBrowser.Open(host, port, COOPNET_MOD_GAME_ID)))
+            {
+                m_serverBrowserEntries.erase(
+                    std::remove_if(
+                        m_serverBrowserEntries.begin(),
+                        m_serverBrowserEntries.end(),
+                        [](const ServerBrowserEntry& entry) { return entry.isCoopNetOnline; }),
+                    m_serverBrowserEntries.end());
+                m_coopNetBrowser.ListRooms(0);
+            }
+            else
+            {
+                LogCoop("coopnet browser unavailable");
+            }
+        }
+    }
+
+    if (!m_coopNetBrowser.IsOpen())
+        return;
+
+    m_coopNetBrowser.Tick();
+    coopnet_event_t ev = {};
+    while (m_coopNetBrowser.PollEvent(ev))
+    {
+        if (ev.type == COOPNET_EVENT_ROOM_LIST_ENTRY)
+        {
+            const std::string code = ev.room_info.room_code;
+            auto it = std::find_if(
+                m_serverBrowserEntries.begin(),
+                m_serverBrowserEntries.end(),
+                [&](const ServerBrowserEntry& entry)
+                {
+                    return entry.isCoopNetOnline && entry.roomCode == code;
+                });
+            if (it == m_serverBrowserEntries.end())
+            {
+                m_serverBrowserEntries.emplace_back();
+                it = std::prev(m_serverBrowserEntries.end());
+            }
+            ServerBrowserEntry& entry = *it;
+            entry.isCoopNetOnline = true;
+            entry.roomCode = code;
+            entry.serverName = ev.room_info.room_name;
+            entry.description = ev.room_info.description;
+            entry.hostUsername = "Online Host";
+            entry.levelName = "online";
+            entry.playerCount = ev.room_info.current_players;
+            entry.maxPlayers = ev.room_info.max_players;
+            entry.modBuild = CoopProtocol::kModBuild;
+            entry.address = CoopNetTransport::MakeVirtualAddress();
+            entry.port = CoopNetTransport::MakeVirtualPort(COOPNET_HOST_PEER_ID);
+            entry.lastSeenTime = GetNowSeconds();
+            entry.pingMs = -1;
+            entry.passworded = false;
+            LogCoop("coopnet room listed code=" + code +
+                " players=" + std::to_string(entry.playerCount) + "/" + std::to_string(entry.maxPlayers) +
+                " name=" + entry.serverName);
+        }
+        else if (ev.type == COOPNET_EVENT_ROOM_LIST_DONE)
+        {
+            LogCoop("coopnet room list done total=" + std::to_string(ev.total_rooms));
+        }
+        else if (ev.type == COOPNET_EVENT_ERROR)
+        {
+            LogCoop("coopnet browser error=" + std::string(CoopNetTransport::ErrorLabel(ev.error)));
+        }
+    }
+}
+
+std::string ModMain::BuildCoopNetStatusToken() const
+{
+    const char* role = "-";
+    if (m_hostCoopNetPendingStart || m_hostCoopNetRoomPending || (m_networkMode == CoopNetworkMode::Host && m_coopNetSession.IsOpen()))
+        role = "host";
+    else if (m_clientUsesCoopNet)
+        role = "client";
+    const std::string code = m_activeRoomCode.empty() ? "-" : m_activeRoomCode;
+    const std::string endpoint = m_coopNetSession.IsOpen()
+        ? m_coopNetSession.ServerEndpoint()
+        : m_coopNetResolver.StatusLabel();
+    return std::string(CoopNetTransport::ConnectionStateLabel(m_coopNetConnState)) +
+        "/" + role + "/" + code + "/" + endpoint;
+}
+
 bool ModMain::SendPacketTo(const void* packet, int packetSize, uint32_t address, uint16_t port, const char* failurePrefix)
 {
     uint16_t packetType = 0;
@@ -61867,6 +62272,18 @@ bool ModMain::SendPacketTo(const void* packet, int packetSize, uint32_t address,
         return false;
     const uint32_t attemptedBytes = packetSize > 0 ? static_cast<uint32_t>(packetSize) : 0;
     m_networkTelemetry.RecordWireSendAttempt(packetType, attemptedBytes);
+
+    if (CoopNetTransport::IsVirtualEndpoint(address, port))
+    {
+        const uint16_t peerId = CoopNetTransport::PeerIdFromVirtualPort(port);
+        if (!m_coopNetSession.SendPacket(peerId, packet, static_cast<size_t>(packetSize > 0 ? packetSize : 0)))
+        {
+            m_networkTelemetry.RecordWireSendFailure(packetType, attemptedBytes);
+            return false;
+        }
+        m_networkTelemetry.RecordWireSendSuccess(packetType, attemptedBytes);
+        return true;
+    }
 
     sockaddr_in targetAddress = {};
     targetAddress.sin_family = AF_INET;
@@ -74411,14 +74828,12 @@ bool ModMain::ResolveSessionHostEndpoint(uint32_t& address, uint16_t& port) cons
     // The configured join address is the one immutable route to the central
     // session Host. PeerPresence records intentionally do not carry usable
     // indirect endpoints, and the compatibility endpoint is mutable.
-    sockaddr_in configuredHost = {};
-    configuredHost.sin_family = AF_INET;
-    configuredHost.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (configuredHost.sin_port != 0 &&
-        inet_pton(AF_INET, m_hostAddress.c_str(), &configuredHost.sin_addr) == 1)
+    uint32_t configuredAddr = 0;
+    uint16_t configuredPort = 0;
+    if (ResolveClientTargetEndpoint(configuredAddr, configuredPort))
     {
-        address = configuredHost.sin_addr.s_addr;
-        port = configuredHost.sin_port;
+        address = configuredAddr;
+        port = configuredPort;
         return true;
     }
 
@@ -75114,21 +75529,37 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
 
         char packetBuffer[CoopProtocol::kMaxPacketSize] = {};
         sockaddr_in fromAddress = {};
-        int fromLength = sizeof(fromAddress);
-        const int receivedBytes = recvfrom(
-            ToSocket(m_socket),
-            packetBuffer,
-            sizeof(packetBuffer),
-            0,
-            reinterpret_cast<sockaddr*>(&fromAddress),
-            &fromLength);
-
-        if (receivedBytes == SOCKET_ERROR)
+        int receivedBytes = 0;
+        if (m_coopNetSession.IsOpen())
         {
-            const int error = WSAGetLastError();
-            if (error != WSAEWOULDBLOCK)
-                m_networkStatus = WinsockStatus(failurePrefix, error);
-            return;
+            uint16_t peerId = 0;
+            const size_t coopBytes = m_coopNetSession.PollPacket(peerId, packetBuffer, sizeof(packetBuffer));
+            if (coopBytes > 0)
+            {
+                receivedBytes = static_cast<int>(coopBytes);
+                fromAddress.sin_family = AF_INET;
+                fromAddress.sin_addr.s_addr = CoopNetTransport::MakeVirtualAddress();
+                fromAddress.sin_port = CoopNetTransport::MakeVirtualPort(peerId);
+            }
+        }
+        if (receivedBytes == 0)
+        {
+            int fromLength = sizeof(fromAddress);
+            receivedBytes = recvfrom(
+                ToSocket(m_socket),
+                packetBuffer,
+                sizeof(packetBuffer),
+                0,
+                reinterpret_cast<sockaddr*>(&fromAddress),
+                &fromLength);
+
+            if (receivedBytes == SOCKET_ERROR)
+            {
+                const int error = WSAGetLastError();
+                if (error != WSAEWOULDBLOCK)
+                    m_networkStatus = WinsockStatus(failurePrefix, error);
+                return;
+            }
         }
 
         if (receivedBytes < static_cast<int>(sizeof(CoopProtocol::PacketHeader)))
@@ -78981,14 +79412,17 @@ void ModMain::SendClientWorldReady()
         return;
     }
 
-    sockaddr_in targetAddress = {};
-    targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
     {
-        m_lastWorldSyncEvent = "invalid host address for world ready";
+        m_lastWorldSyncEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for world ready";
         return;
     }
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::WorldSyncPacket packet = {};
     if (!BuildWorldSyncPacket(packet, CoopProtocol::WorldSyncCommand::ClientWorldReady, 0))
@@ -79073,14 +79507,17 @@ void ModMain::TickWorldSyncControl(float frameTime)
 
     m_worldSyncRequestAccumulator = 0.0f;
 
-    sockaddr_in targetAddress = {};
-    targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
     {
-        m_lastWorldSyncEvent = "invalid host address for world request";
+        m_lastWorldSyncEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for world request";
         return;
     }
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::WorldSyncPacket packet = {};
     if (!BuildWorldSyncPacket(packet, CoopProtocol::WorldSyncCommand::ClientNeedsHostWorld, 0))
@@ -81917,16 +82354,11 @@ bool ModMain::StartPlayerStateTransferFromFile(const std::string& sourcePath, co
     }
     else if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        if (!ResolveClientTargetEndpoint(address, port))
         {
-            m_lastPlayerStateTransferEvent = "invalid host address for player state";
+            m_lastPlayerStateTransferEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for player state";
             return false;
         }
-        address = targetAddress.sin_addr.s_addr;
-        port = targetAddress.sin_port;
     }
     else
     {
@@ -82754,16 +83186,11 @@ bool ModMain::StartAreaJournalTransferFromFile(const std::string& sourcePath, co
     }
     else if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        if (!ResolveClientTargetEndpoint(address, port))
         {
-            m_lastAreaJournalTransferEvent = "invalid host address for area journal";
+            m_lastAreaJournalTransferEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for area journal";
             return false;
         }
-        address = targetAddress.sin_addr.s_addr;
-        port = targetAddress.sin_port;
     }
     else
     {
@@ -83012,16 +83439,11 @@ bool ModMain::RequestRemoteAreaJournal(const char* reason, const std::string& re
     }
     else if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        if (!ResolveClientTargetEndpoint(address, port))
         {
-            m_lastAreaJournalTransferEvent = "invalid host address for area journal request";
+            m_lastAreaJournalTransferEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for area journal request";
             return false;
         }
-        address = targetAddress.sin_addr.s_addr;
-        port = targetAddress.sin_port;
     }
     else
     {
@@ -85549,11 +85971,14 @@ bool ModMain::SendClientAreaLeaseCommand(CoopProtocol::AreaLeaseCommand command,
         return false;
     }
 
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
+        return false;
     sockaddr_in targetAddress = {};
     targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
-        return false;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::AreaLeasePacket packet = {};
     packet.magic = CoopProtocol::kPacketMagic;

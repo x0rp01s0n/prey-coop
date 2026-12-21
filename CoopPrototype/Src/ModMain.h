@@ -26,6 +26,7 @@
 #include "CoopNetworkTelemetry.h"
 #include "CoopCoverageDiscovery.h"
 #include "CoopIdentityConfig.h"
+#include "CoopNetTransport.h"
 #include "CoopRuntimeExtractor.h"
 #include "CoopNativeSideBlob.h"
 #include "CoopNativeFragmentPayload.h"
@@ -213,6 +214,7 @@ public:
     void HideSpawnedEntitiesForLevelMismatch(const char* reason);
     void StartHost();
     void StartClient();
+    void StartClientRoom(const std::string& roomCode);
     void StopNetwork();
     bool ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stage);
     bool HasActiveNetworkForTransformHook() const { return m_networkMode != CoopNetworkMode::Off; }
@@ -1511,6 +1513,9 @@ private:
         int pingMs = -1;
         bool passworded = false;
         bool favorite = false;
+        bool isCoopNetOnline = false;
+        std::string roomCode;
+        std::string description;
     };
 
     enum class LivePropLeasePhase : uint8_t
@@ -1920,6 +1925,14 @@ private:
     bool BuildSaveTransferPacket(CoopProtocol::SaveTransferPacket& packet, CoopProtocol::SaveTransferCommand command, uint32_t transferId);
     bool BuildPlayerStateTransferPacket(CoopProtocol::PlayerStateTransferPacket& packet, CoopProtocol::PlayerStateTransferCommand command, uint32_t transferId);
     bool BuildAreaJournalTransferPacket(CoopProtocol::AreaJournalTransferPacket& packet, CoopProtocol::AreaJournalTransferCommand command, uint32_t transferId);
+    bool ResolveClientTargetEndpoint(uint32_t& outAddress, uint16_t& outPort) const;
+    void StartCoopNetHostSessionIfEnabled();
+    void StartCoopNetClientSession();
+    void TickCoopNetSession();
+    void HandleCoopNetSessionEvent(const coopnet_event_t& event);
+    void RefreshCoopNetBrowser(bool force = false);
+    void TickCoopNetBrowser();
+    std::string BuildCoopNetStatusToken() const;
     bool SendPacketTo(const void* packet, int packetSize, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendChatDatagram(const void* packet, int packetSize, const char* failurePrefix);
     void InitializeChat();
@@ -3163,8 +3176,26 @@ private:
     std::string m_joinPassword;
     std::string m_serverPassword;
     std::string m_serverName = "Prey Multiplayer";
+    std::string m_serverDescription;
+    std::string m_joinRoomCodeInput;
+    std::string m_joinRoomCode;
+    std::string m_activeRoomCode;
     std::string m_serverSearch;
     std::string m_serverAllowlist;
+    CoopNetTransport::EndpointResolver m_coopNetResolver;
+    CoopNetTransport::ClientWrapper m_coopNetSession;
+    CoopNetTransport::ClientWrapper m_coopNetBrowser;
+    bool m_onlineCoopAccepted = false;
+    bool m_hostOnlineCoopNet = false;
+    bool m_hostOnlinePublic = false;
+    bool m_hostCoopNetPendingStart = false;
+    bool m_hostCoopNetRoomPending = false;
+    bool m_clientUsesCoopNet = false;
+    bool m_coopNetClientPendingStart = false;
+    bool m_coopNetClientJoinPending = false;
+    bool m_coopNetClientJoined = false;
+    bool m_coopNetBrowserRefreshPending = false;
+    coopnet_conn_state_t m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
     std::string m_networkStatus = "offline";
     std::string m_sessionStatus = "not connected";
     std::string m_lastRouteKind = "-";

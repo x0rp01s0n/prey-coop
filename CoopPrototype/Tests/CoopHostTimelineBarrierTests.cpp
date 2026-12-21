@@ -102,6 +102,8 @@ struct ModMain
     std::string m_lastSaveLoadEvent;
     std::string m_lastSaveLoadPath = "save_A";
     std::string m_lastPlayerStateTransferEvent;
+    bool m_clientUsesCoopNet = false;
+    std::string m_joinRoomCode;
     std::vector<std::string> actions;
     std::vector<std::string> logs;
 #include "HostPendingCheckpointStateActual.inc"

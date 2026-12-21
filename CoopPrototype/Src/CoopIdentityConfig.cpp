@@ -132,6 +132,7 @@ bool CoopIdentityConfig::ValidateAndNormalize(std::string& reason)
     m_data.serverName = TrimPrintable(m_data.serverName, 47);
     if (m_data.serverName.empty())
         m_data.serverName = "Prey Multiplayer";
+    m_data.serverDescription = TrimPrintable(m_data.serverDescription, 100);
     m_data.maxPlayers = static_cast<uint16_t>(std::clamp<unsigned>(m_data.maxPlayers, 2, 16));
     m_data.serverAccessMode = static_cast<uint16_t>(std::min<unsigned>(m_data.serverAccessMode, 3));
     m_data.serverPassword = TrimPrintable(m_data.serverPassword, 95);
@@ -226,6 +227,10 @@ bool CoopIdentityConfig::LoadExisting()
     loaded.serverName = hosting.attribute("serverName").as_string("Prey Multiplayer");
     loaded.maxPlayers = static_cast<uint16_t>(std::clamp(hosting.attribute("maxPlayers").as_uint(4), 2u, 16u));
     loaded.lanVisible = ReadBoolAttribute(hosting, "lanVisible", true);
+    loaded.onlineCoopAccepted = ReadBoolAttribute(network, "onlineCoopAccepted", false);
+    loaded.hostOnlineLobby = ReadBoolAttribute(hosting, "onlineLobby", false);
+    loaded.hostOnlinePublic = ReadBoolAttribute(hosting, "onlinePublic", false);
+    loaded.serverDescription = hosting.attribute("description").as_string();
     loaded.serverAccessMode = static_cast<uint16_t>(std::min(hosting.attribute("accessMode").as_uint(0), 3u));
     loaded.serverPassword = hosting.attribute("password").as_string();
     loaded.serverAllowlist = hosting.attribute("allowlist").as_string();
@@ -360,6 +365,7 @@ bool CoopIdentityConfig::Save()
     pugi::xml_node network = root.append_child("Network");
     network.append_attribute("lastAddress").set_value(m_data.lastAddress.c_str());
     network.append_attribute("port").set_value(m_data.networkPort);
+    network.append_attribute("onlineCoopAccepted").set_value(m_data.onlineCoopAccepted);
     pugi::xml_node ui = root.append_child("Ui");
     ui.append_attribute("showRemoteNameplate").set_value(m_data.showRemoteNameplate);
     ui.append_attribute("showCoopHud").set_value(m_data.showCoopHud);
@@ -371,6 +377,9 @@ bool CoopIdentityConfig::Save()
     hosting.append_attribute("serverName").set_value(m_data.serverName.c_str());
     hosting.append_attribute("maxPlayers").set_value(m_data.maxPlayers);
     hosting.append_attribute("lanVisible").set_value(m_data.lanVisible);
+    hosting.append_attribute("onlineLobby").set_value(m_data.hostOnlineLobby);
+    hosting.append_attribute("onlinePublic").set_value(m_data.hostOnlinePublic);
+    hosting.append_attribute("description").set_value(m_data.serverDescription.c_str());
     hosting.append_attribute("accessMode").set_value(m_data.serverAccessMode);
     hosting.append_attribute("password").set_value(m_data.serverPassword.c_str());
     hosting.append_attribute("allowlist").set_value(m_data.serverAllowlist.c_str());

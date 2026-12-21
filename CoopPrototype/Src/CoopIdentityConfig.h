@@ -28,6 +28,10 @@ struct CoopIdentityConfigData
     std::string serverName = "Prey Multiplayer";
     uint16_t maxPlayers = 4;
     bool lanVisible = true;
+    bool onlineCoopAccepted = false;
+    bool hostOnlineLobby = false;
+    bool hostOnlinePublic = false;
+    std::string serverDescription;
     uint16_t serverAccessMode = 0;
     std::string serverPassword;
     std::string serverAllowlist;
