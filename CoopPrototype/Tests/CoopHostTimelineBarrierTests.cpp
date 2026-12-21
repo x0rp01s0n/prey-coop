@@ -615,7 +615,7 @@ int main()
     Check(!startGate.StartHostGateForTest(), "pending post-load resync blocks Host startup");
     startGate.m_pendingPostLoadResync = false;
     startGate.gameReady = false;
-    Check(!startGate.StartHostGateForTest(), "unready native world blocks Host startup");
+    Check(startGate.StartHostGateForTest(), "main menu hosting is allowed when no load is active");
     startGate.gameReady = true;
     Check(startGate.StartHostGateForTest(), "settled continuing world can resume networking");
 

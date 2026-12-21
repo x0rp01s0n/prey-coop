@@ -518,8 +518,7 @@ void ModMain::DrawMultiplayerUi()
             if (selected->isCoopNetOnline)
             {
                 ImGui::Text("Room  %s", selected->roomCode.c_str());
-                if (!selected->description.empty())
-                    ImGui::TextWrapped("%s", selected->description.c_str());
+                ImGui::Text("Status  %s", selected->description.empty() ? "Online" : selected->description.c_str());
             }
             else
             {
@@ -713,12 +712,10 @@ void ModMain::DrawMultiplayerUi()
             trackUiItem("host_online_public");
             if (m_hostOnlinePublic)
             {
-                ImGui::SetNextItemWidth(-1.0f);
-                hostSettingsChanged |= ImGui::InputTextWithHint("Description", "Optional public lobby description", &m_serverDescription);
-                trackUiItem("host_online_description");
+                ImGui::TextDisabled("Status shown: %s", BuildOnlineRoomDescription().c_str());
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
                 ImGui::TextWrapped(
-                    "Public lobby: anyone in the online browser can see and join this lobby unless Password or Allowlist access is enabled.");
+                    "Public lobby: anyone in the online browser can see and join this lobby unless Password, Allowlist, or Friends access is enabled.");
                 ImGui::PopStyleColor();
             }
             if (!m_onlineCoopAccepted)
@@ -746,7 +743,6 @@ void ModMain::DrawMultiplayerUi()
             const bool selected = m_serverAccessMode == mode;
             if (selected)
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.30f, 0.46f, 0.47f, 1.0f));
-            ImGui::BeginDisabled(mode == 3);
             const bool accessPressed = ImGui::SmallButton(accessModes[mode]);
             trackUiItem("host_access_" + std::to_string(mode));
             if (accessPressed)
@@ -754,7 +750,6 @@ void ModMain::DrawMultiplayerUi()
                 m_serverAccessMode = mode;
                 hostSettingsChanged = true;
             }
-            ImGui::EndDisabled();
             if (selected)
                 ImGui::PopStyleColor();
         }
@@ -767,12 +762,57 @@ void ModMain::DrawMultiplayerUi()
         else if (m_serverAccessMode == 2)
         {
             ImGui::SetNextItemWidth(-1.0f);
-            hostSettingsChanged |= ImGui::InputText("Player account tokens", &m_serverAllowlist);
+            hostSettingsChanged |= ImGui::InputText("Tokens or Profile IDs", &m_serverAllowlist);
             trackUiItem("host_allowlist");
+            if (!identity.friends.empty())
+            {
+                ImGui::TextDisabled("Quick-toggle friends on allowlist:");
+                for (const CoopFriendEntry& friendEntry : identity.friends)
+                {
+                    const std::string tokenHex = FormatAccountToken(friendEntry.accountToken);
+                    const bool inList = m_serverAllowlist.find(tokenHex) != std::string::npos;
+                    const std::string label = (inList ? "x " : "+ ") + friendEntry.name + "##al_" + tokenHex;
+                    if (ImGui::SmallButton(label.c_str()))
+                    {
+                        std::vector<std::string> parts;
+                        std::istringstream stream(m_serverAllowlist);
+                        std::string item;
+                        bool removed = false;
+                        while (std::getline(stream, item, ','))
+                        {
+                            item.erase(std::remove_if(item.begin(), item.end(), [](unsigned char ch) { return std::isspace(ch) != 0; }), item.end());
+                            if (item.empty())
+                                continue;
+                            uint64_t parsed = 0;
+                            if (CoopIdentityConfig::ParseAccountTokenOrId(item, parsed) && parsed == friendEntry.accountToken)
+                            {
+                                removed = true;
+                                continue;
+                            }
+                            parts.push_back(item);
+                        }
+                        if (!removed)
+                            parts.push_back(tokenHex);
+                        m_serverAllowlist.clear();
+                        for (size_t i = 0; i < parts.size(); ++i)
+                        {
+                            if (i > 0)
+                                m_serverAllowlist += ", ";
+                            m_serverAllowlist += parts[i];
+                        }
+                        hostSettingsChanged = true;
+                    }
+                    ImGui::SameLine();
+                }
+                ImGui::NewLine();
+            }
         }
         else if (m_serverAccessMode == 3)
         {
-            ImGui::TextColored(ImVec4(0.92f, 0.62f, 0.24f, 1.0f), "Platform friends provider unavailable");
+            if (identity.friends.empty())
+                ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f), "No friends saved yet. Add friends in Profile or from Session Roster.");
+            else
+                ImGui::TextColored(ImVec4(0.44f, 0.86f, 0.58f, 1.0f), "Friends allowed: %zu", identity.friends.size());
         }
         bool friendlyFire = identity.friendlyFire;
         const bool friendlyFirePressed = ImGui::Checkbox("Friendly fire", &friendlyFire);
@@ -792,8 +832,10 @@ void ModMain::DrawMultiplayerUi()
         if (offline)
         {
             const bool hostOnlineConsentBlocked = m_hostOnlineCoopNet && !m_onlineCoopAccepted;
-            ImGui::BeginDisabled(hostOnlineConsentBlocked || m_serverAccessMode == 3 || (m_serverAccessMode == 1 && m_serverPassword.empty()) ||
-                (m_serverAccessMode == 2 && m_serverAllowlist.empty()));
+            ImGui::BeginDisabled(hostOnlineConsentBlocked ||
+                (m_serverAccessMode == 1 && m_serverPassword.empty()) ||
+                (m_serverAccessMode == 2 && m_serverAllowlist.empty()) ||
+                (m_serverAccessMode == 3 && identity.friends.empty()));
             const bool startHostingPressed = ImGui::Button("START HOSTING###host_primary", ImVec2(220.0f, 42.0f));
             trackUiItem("host_primary");
             if (startHostingPressed)
@@ -846,9 +888,29 @@ void ModMain::DrawMultiplayerUi()
             ImGui::PushID(static_cast<int>(peer.accountToken ^ (peer.accountToken >> 32)));
             ImGui::Separator();
             ImGui::Text("%s", peer.username.empty() ? "Coop Player" : peer.username.c_str());
+            const auto friendIt = std::find_if(
+                identity.friends.begin(),
+                identity.friends.end(),
+                [&](const CoopFriendEntry& f) { return f.accountToken == peer.accountToken; });
+            const bool isFriend = friendIt != identity.friends.end();
+            ImGui::SameLine(std::max(140.0f, ImGui::GetWindowWidth() - 178.0f));
+            if (ImGui::SmallButton(isFriend ? "UNFRIEND" : "ADD FRIEND"))
+            {
+                if (isFriend)
+                {
+                    identity.friends.erase(friendIt);
+                    SavePersistentConfig("roster remove friend");
+                }
+                else
+                {
+                    identity.friends.push_back({peer.accountToken, peer.username.empty() ? "Friend" : peer.username});
+                    SavePersistentConfig("roster add friend");
+                }
+            }
+            trackUiItem("host_friend_" + FormatAccountToken(peer.accountToken));
             if (m_networkMode == CoopNetworkMode::Host)
             {
-                ImGui::SameLine(ImGui::GetWindowWidth() - 82.0f);
+                ImGui::SameLine(std::max(220.0f, ImGui::GetWindowWidth() - 82.0f));
                 ImGui::BeginDisabled(m_multiplayerKickRequestedToken != 0);
                 const bool kickPressed = ImGui::SmallButton("KICK");
                 trackUiItem("host_kick_" + FormatAccountToken(peer.accountToken));
@@ -926,7 +988,12 @@ void ModMain::DrawMultiplayerUi()
         trackUiItem("profile_id");
         ImGui::EndDisabled();
         ImGui::EndDisabled();
-        ImGui::TextDisabled("%s", FormatAccountToken(GetLocalAccountToken()).c_str());
+        const std::string localTokenStr = FormatAccountToken(GetLocalAccountToken());
+        ImGui::TextDisabled("Token: %s", localTokenStr.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("COPY TOKEN"))
+            ImGui::SetClipboardText(localTokenStr.c_str());
+        trackUiItem("profile_copy_token");
         if (!m_detectedPlatformAccountId.empty())
             ImGui::TextDisabled("Platform detected");
         ImGui::BeginDisabled(!offline);
@@ -965,6 +1032,62 @@ void ModMain::DrawMultiplayerUi()
             m_onlineCoopAccepted
                 ? "Saved: online server list enabled"
                 : "Saved: online server list disabled (LAN only)");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        DrawSectionLabel("FRIENDS");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputTextWithHint("##friend_token", "Friend token (0x...) or Profile ID", &m_friendTokenInput);
+        trackUiItem("profile_friend_token");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputTextWithHint("##friend_name", "Nickname (optional)", &m_friendNameInput);
+        trackUiItem("profile_friend_name");
+        uint64_t parsedFriendToken = 0;
+        const bool canAddFriend = CoopIdentityConfig::ParseAccountTokenOrId(m_friendTokenInput, parsedFriendToken) &&
+            parsedFriendToken != GetLocalAccountToken();
+        ImGui::BeginDisabled(!canAddFriend);
+        if (ImGui::Button("ADD FRIEND", ImVec2(-1.0f, 30.0f)))
+        {
+            const std::string name = m_friendNameInput.empty() ? "Friend" : m_friendNameInput;
+            auto existing = std::find_if(
+                identity.friends.begin(),
+                identity.friends.end(),
+                [&](const CoopFriendEntry& f) { return f.accountToken == parsedFriendToken; });
+            if (existing != identity.friends.end())
+                existing->name = name;
+            else
+                identity.friends.push_back({parsedFriendToken, name});
+            SavePersistentConfig("profile add friend");
+            m_friendTokenInput.clear();
+            m_friendNameInput.clear();
+        }
+        trackUiItem("profile_add_friend");
+        ImGui::EndDisabled();
+        if (identity.friends.empty())
+        {
+            ImGui::TextDisabled("No friends added yet");
+        }
+        else
+        {
+            for (size_t fi = 0; fi < identity.friends.size(); ++fi)
+            {
+                const CoopFriendEntry& f = identity.friends[fi];
+                const std::string fTok = FormatAccountToken(f.accountToken);
+                ImGui::PushID(static_cast<int>(fi) + 10000);
+                ImGui::Text("%s", f.name.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", fTok.c_str());
+                ImGui::SameLine(std::max(260.0f, ImGui::GetWindowWidth() - 88.0f));
+                if (ImGui::SmallButton("REMOVE"))
+                {
+                    identity.friends.erase(identity.friends.begin() + static_cast<std::ptrdiff_t>(fi));
+                    SavePersistentConfig("profile remove friend");
+                    ImGui::PopID();
+                    break;
+                }
+                ImGui::PopID();
+            }
+        }
         ImGui::EndChild();
 
         ImGui::SameLine();

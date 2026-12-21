@@ -1932,6 +1932,7 @@ private:
     void HandleCoopNetSessionEvent(const coopnet_event_t& event);
     void RefreshCoopNetBrowser(bool force = false);
     void TickCoopNetBrowser();
+    std::string BuildOnlineRoomDescription() const;
     std::string BuildCoopNetStatusToken() const;
     bool SendPacketTo(const void* packet, int packetSize, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendChatDatagram(const void* packet, int packetSize, const char* failurePrefix);
@@ -3177,6 +3178,8 @@ private:
     std::string m_serverPassword;
     std::string m_serverName = "Prey Multiplayer";
     std::string m_serverDescription;
+    std::string m_friendTokenInput;
+    std::string m_friendNameInput;
     std::string m_joinRoomCodeInput;
     std::string m_joinRoomCode;
     std::string m_activeRoomCode;

@@ -46595,12 +46595,14 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 m_serverAccessMode = 2;
                 m_serverAllowlist = args[1];
             }
+            else if (mode == "friends")
+            {
+                m_serverAccessMode = 3;
+            }
             else
             {
                 ok = false;
-                m_networkStatus = mode == "friends"
-                    ? "friends-only hosting requires a platform provider"
-                    : "host access failed: missing credential or allowlist";
+                m_networkStatus = "host access failed: expected open, password, allowlist, or friends";
             }
             if (ok)
             {
@@ -55365,7 +55367,7 @@ void ModMain::StartHost()
         m_multiplayerRestartRequired = false;
     if (m_hostInventorySession == HostInventorySession::LoadingCheckpoint ||
         m_hostInventorySession == HostInventorySession::CheckpointLoadFailed ||
-        m_saveLoadGuardActive || m_pendingPostLoadResync || !IsGameReady())
+        m_saveLoadGuardActive || m_pendingPostLoadResync)
     {
         m_networkStatus = "load a save successfully before hosting";
         QueueCoopHudFeedback("LOAD A SAVE BEFORE HOSTING", 4.0f);
@@ -55839,7 +55841,7 @@ void ModMain::StartHost()
     m_lastRuntimeCleanupRemoteAccountToken = 0;
     RemoveStaleCoopRuntimeEntities();
     m_networkStatus = "host listening on UDP " + std::to_string(m_networkPort);
-    m_sessionStatus = "waiting for client session";
+    m_sessionStatus = IsGameReady() ? "waiting for client session" : "lobby open in main menu; load a save to start";
     StartCoopNetHostSessionIfEnabled();
     QueueCoopHudFeedback(m_hostOnlineCoopNet ? "COOP HOST STARTED (ONLINE)" : "COOP HOST STARTED", 3.0f);
     LogCoop(m_networkStatus);
@@ -62041,7 +62043,7 @@ void ModMain::TickCoopNetSession()
                     maxPlayers,
                     m_hostOnlinePublic,
                     m_serverName,
-                    m_serverDescription);
+                    BuildOnlineRoomDescription());
                 m_hostCoopNetRoomPending = req != 0;
                 m_networkStatus = req != 0
                     ? ("host online: creating room via " + m_coopNetSession.ServerEndpoint())
@@ -62218,7 +62220,7 @@ void ModMain::TickCoopNetBrowser()
             entry.serverName = ev.room_info.room_name;
             entry.description = ev.room_info.description;
             entry.hostUsername = "Online Host";
-            entry.levelName = "online";
+            entry.levelName = entry.description.empty() ? "online" : entry.description;
             entry.playerCount = ev.room_info.current_players;
             entry.maxPlayers = ev.room_info.max_players;
             entry.modBuild = CoopProtocol::kModBuild;
@@ -62226,7 +62228,7 @@ void ModMain::TickCoopNetBrowser()
             entry.port = CoopNetTransport::MakeVirtualPort(COOPNET_HOST_PEER_ID);
             entry.lastSeenTime = GetNowSeconds();
             entry.pingMs = -1;
-            entry.passworded = false;
+            entry.passworded = entry.description.find("Locked") != std::string::npos;
             LogCoop("coopnet room listed code=" + code +
                 " players=" + std::to_string(entry.playerCount) + "/" + std::to_string(entry.maxPlayers) +
                 " name=" + entry.serverName);
@@ -62240,6 +62242,45 @@ void ModMain::TickCoopNetBrowser()
             LogCoop("coopnet browser error=" + std::string(CoopNetTransport::ErrorLabel(ev.error)));
         }
     }
+}
+
+std::string ModMain::BuildOnlineRoomDescription() const
+{
+    std::string desc;
+    if (!IsGameReady())
+    {
+        desc = "Main Menu";
+    }
+    else
+    {
+        std::string area = NormalizeLevelName(m_localLevelName);
+        const size_t slash = area.find_last_of('/');
+        if (slash != std::string::npos)
+            area = area.substr(slash + 1);
+        std::string pretty;
+        bool capNext = true;
+        for (char ch : area)
+        {
+            if (ch == '_' || ch == '-')
+            {
+                pretty.push_back(' ');
+                capNext = true;
+            }
+            else if (capNext)
+            {
+                pretty.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+                capNext = false;
+            }
+            else
+            {
+                pretty.push_back(ch);
+            }
+        }
+        desc = pretty.empty() || pretty == "Unknown" ? "In-Game" : ("In-Game - " + pretty);
+    }
+    if (m_serverAccessMode != 0)
+        desc += " - Locked";
+    return CoopNetTransport::SanitizeRoomText(desc, COOPNET_MAX_DESC_LEN, "In-Game");
 }
 
 std::string ModMain::BuildCoopNetStatusToken() const
@@ -76277,9 +76318,8 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
                 token.erase(std::remove_if(token.begin(), token.end(), [](unsigned char ch) { return std::isspace(ch) != 0; }), token.end());
                 if (token.empty())
                     continue;
-                char* end = nullptr;
-                const uint64_t parsed = std::strtoull(token.c_str(), &end, 0);
-                if (end && *end == '\0' && parsed == packet.accountToken)
+                uint64_t parsed = 0;
+                if (CoopIdentityConfig::ParseAccountTokenOrId(token, parsed) && parsed == packet.accountToken)
                 {
                     allowlisted = true;
                     break;
@@ -76289,6 +76329,23 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
             {
                 SendSessionReject(CoopProtocol::SessionRejectReason::WrongPassword, "player is not on the allowlist", fromAddress, fromPort);
                 m_networkStatus = "rejected player not on allowlist";
+                admissionAuthorized = false;
+            }
+        }
+        else if (m_serverAccessMode == 3)
+        {
+            const auto& friends = m_identityConfig.Data().friends;
+            const bool isFriend = std::any_of(
+                friends.begin(),
+                friends.end(),
+                [&packet](const CoopFriendEntry& friendEntry)
+                {
+                    return friendEntry.accountToken == packet.accountToken;
+                });
+            if (!isFriend)
+            {
+                SendSessionReject(CoopProtocol::SessionRejectReason::WrongPassword, "host is in friends-only mode", fromAddress, fromPort);
+                m_networkStatus = "rejected non-friend in friends-only mode";
                 admissionAuthorized = false;
             }
         }

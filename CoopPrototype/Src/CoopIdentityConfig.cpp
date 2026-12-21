@@ -105,6 +105,29 @@ std::string CoopIdentityConfig::GenerateUuid()
     return text;
 }
 
+bool CoopIdentityConfig::ParseAccountTokenOrId(const std::string& input, uint64_t& outToken)
+{
+    std::string trimmed = TrimPrintable(input, 128);
+    if (trimmed.empty())
+        return false;
+
+    char* end = nullptr;
+    const uint64_t parsed = std::strtoull(trimmed.c_str(), &end, 0);
+    if (end && *end == '\0' && parsed != 0)
+    {
+        outToken = parsed;
+        return true;
+    }
+
+    if (IsValidAccountId(trimmed))
+    {
+        outToken = ComputeAccountToken(trimmed);
+        return outToken != 0;
+    }
+
+    return false;
+}
+
 bool CoopIdentityConfig::IsValidAccountId(const std::string& value)
 {
     if (value.size() < 8 || value.size() > 128)
@@ -163,6 +186,30 @@ bool CoopIdentityConfig::ValidateAndNormalize(std::string& reason)
     };
     normalizeBookmarks(m_data.favoriteServers, 32);
     normalizeBookmarks(m_data.recentServers, 16);
+    {
+        std::vector<CoopFriendEntry> normalizedFriends;
+        normalizedFriends.reserve(std::min<size_t>(m_data.friends.size(), 128));
+        for (CoopFriendEntry friendEntry : m_data.friends)
+        {
+            if (friendEntry.accountToken == 0)
+                continue;
+            friendEntry.name = TrimPrintable(std::move(friendEntry.name), 31);
+            if (friendEntry.name.empty())
+                friendEntry.name = "Friend";
+            const bool duplicate = std::any_of(
+                normalizedFriends.begin(),
+                normalizedFriends.end(),
+                [&](const CoopFriendEntry& existing)
+                {
+                    return existing.accountToken == friendEntry.accountToken;
+                });
+            if (!duplicate)
+                normalizedFriends.push_back(std::move(friendEntry));
+            if (normalizedFriends.size() >= 128)
+                break;
+        }
+        m_data.friends = std::move(normalizedFriends);
+    }
     if (m_data.schemaVersion == 0 || m_data.schemaVersion > kCurrentSchemaVersion)
     {
         reason = "unsupported schema";
@@ -247,6 +294,17 @@ bool CoopIdentityConfig::LoadExisting()
     };
     loadBookmarks(root.child("Favorites"), loaded.favoriteServers);
     loadBookmarks(root.child("RecentServers"), loaded.recentServers);
+    for (const pugi::xml_node friendNode : root.child("Friends").children("Friend"))
+    {
+        uint64_t token = 0;
+        if (ParseAccountTokenOrId(friendNode.attribute("token").as_string(), token))
+        {
+            CoopFriendEntry entry;
+            entry.accountToken = token;
+            entry.name = friendNode.attribute("name").as_string("Friend");
+            loaded.friends.push_back(std::move(entry));
+        }
+    }
 
     m_data = std::move(loaded);
     std::string reason;
@@ -395,6 +453,19 @@ bool CoopIdentityConfig::Save()
     };
     saveBookmarks(root.append_child("Favorites"), m_data.favoriteServers);
     saveBookmarks(root.append_child("RecentServers"), m_data.recentServers);
+    pugi::xml_node friendsNode = root.append_child("Friends");
+    for (const CoopFriendEntry& friendEntry : m_data.friends)
+    {
+        char tokenHex[32] = {};
+        std::snprintf(
+            tokenHex,
+            sizeof(tokenHex),
+            "0x%016llX",
+            static_cast<unsigned long long>(friendEntry.accountToken));
+        pugi::xml_node friendNode = friendsNode.append_child("Friend");
+        friendNode.append_attribute("token").set_value(tokenHex);
+        friendNode.append_attribute("name").set_value(friendEntry.name.c_str());
+    }
 
     std::filesystem::path tempPath = m_path;
     tempPath += ".tmp";

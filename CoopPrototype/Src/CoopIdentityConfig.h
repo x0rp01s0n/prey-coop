@@ -12,6 +12,12 @@ struct CoopServerBookmark
     uint16_t port = 27015;
 };
 
+struct CoopFriendEntry
+{
+    uint64_t accountToken = 0;
+    std::string name;
+};
+
 struct CoopIdentityConfigData
 {
     uint32_t schemaVersion = 4;
@@ -37,6 +43,7 @@ struct CoopIdentityConfigData
     std::string serverAllowlist;
     std::vector<CoopServerBookmark> favoriteServers;
     std::vector<CoopServerBookmark> recentServers;
+    std::vector<CoopFriendEntry> friends;
 };
 
 class CoopIdentityConfig final
@@ -54,6 +61,7 @@ public:
     const std::string& Status() const { return m_status; }
 
     static uint64_t ComputeAccountToken(const std::string& accountId);
+    static bool ParseAccountTokenOrId(const std::string& input, uint64_t& outToken);
     static bool RunSelfTest(const std::filesystem::path& root, std::string& detail);
 
 private:
