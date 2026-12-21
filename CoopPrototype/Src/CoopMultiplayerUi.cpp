@@ -165,6 +165,12 @@ void ModMain::DrawMultiplayerUi()
 {
     if (!m_showMultiplayerUi)
     {
+        if (m_multiplayerInNativeOptions)
+        {
+            if (!m_joinOverlayActive)
+                ReleaseJoinInputBlock("native options menu");
+            return;
+        }
         if (m_multiplayerRestoreChairloaderGuiOnClose)
             CloseMultiplayerUi("multiplayer menu closed");
         else if (!m_joinOverlayActive)
@@ -1656,6 +1662,8 @@ void ModMain::DrawMultiplayerUi()
     ImGui::PopStyleColor(9);
     ImGui::PopStyleVar(8);
 
-    if (!m_showMultiplayerUi)
+    if (!m_showMultiplayerUi && !m_multiplayerInNativeOptions)
         CloseMultiplayerUi("multiplayer menu closed");
+    else if (m_multiplayerInNativeOptions && !m_joinOverlayActive)
+        ReleaseJoinInputBlock("native options menu");
 }
