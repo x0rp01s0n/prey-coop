@@ -20376,11 +20376,33 @@ static bool CArkItem_PickUp_Hook(CArkItem* item, const unsigned pickerId, bool s
     if (gMod && gMod->ShouldDeferNativeSharedItemPickup(item, pickerId, "CArkItem::PickUp"))
         return false;
 
-    const bool result = s_hookCArkItemPickUp.InvokeOrig(item, pickerId, scaleOnLerp);
-    if (gMod)
+    EntityId itemEntityId = INVALID_ENTITYID;
+    uint64_t itemEntityGuid = 0;
+    if (gMod && item && ArkPlayer::GetInstancePtr() && pickerId == ArkPlayer::GetInstance().GetEntityId())
     {
-        if (result)
-            gMod->CaptureLocalPlayerPickupRecovery(pickerId, "CArkItem::PickUp");
+        TryGuardedCall(
+            "pickup capture item id",
+            [item]() { return item->GetEntityId(); },
+            itemEntityId,
+            nullptr);
+        if (IEntity* entity = itemEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem
+            ? gEnv->pEntitySystem->GetEntity(itemEntityId)
+            : nullptr)
+        {
+            TryGuardedCall(
+                "pickup capture item guid",
+                [entity]() { return static_cast<uint64_t>(entity->GetGuid()); },
+                itemEntityGuid,
+                nullptr);
+        }
+    }
+
+    const bool result = s_hookCArkItemPickUp.InvokeOrig(item, pickerId, scaleOnLerp);
+    if (gMod && result)
+    {
+        gMod->CaptureLocalPlayerPickupRecovery(pickerId, "CArkItem::PickUp");
+        if (ArkPlayer::GetInstancePtr() && pickerId == ArkPlayer::GetInstance().GetEntityId())
+            gMod->RecordLocalAuthoredWorldPickupCollected(itemEntityId, itemEntityGuid, "CArkItem::PickUp");
     }
     return result;
 }
@@ -20390,7 +20412,32 @@ static bool CArkWeapon_PickUp_Hook(CArkItem* item, const unsigned pickerId, bool
     // Weapon overflow and ammo handling can run before or beyond the base call.
     if (gMod && gMod->ShouldDeferNativeSharedItemPickup(item, pickerId, "CArkWeapon::PickUp"))
         return false;
-    return s_hookCArkWeaponPickUp.InvokeOrig(item, pickerId, scaleOnLerp);
+
+    EntityId itemEntityId = INVALID_ENTITYID;
+    uint64_t itemEntityGuid = 0;
+    if (gMod && item && ArkPlayer::GetInstancePtr() && pickerId == ArkPlayer::GetInstance().GetEntityId())
+    {
+        TryGuardedCall(
+            "weapon pickup capture item id",
+            [item]() { return item->GetEntityId(); },
+            itemEntityId,
+            nullptr);
+        if (IEntity* entity = itemEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem
+            ? gEnv->pEntitySystem->GetEntity(itemEntityId)
+            : nullptr)
+        {
+            TryGuardedCall(
+                "weapon pickup capture item guid",
+                [entity]() { return static_cast<uint64_t>(entity->GetGuid()); },
+                itemEntityGuid,
+                nullptr);
+        }
+    }
+
+    const bool result = s_hookCArkWeaponPickUp.InvokeOrig(item, pickerId, scaleOnLerp);
+    if (gMod && result && ArkPlayer::GetInstancePtr() && pickerId == ArkPlayer::GetInstance().GetEntityId())
+        gMod->RecordLocalAuthoredWorldPickupCollected(itemEntityId, itemEntityGuid, "CArkWeapon::PickUp");
+    return result;
 }
 
 static bool ArkPlayerWeaponComponent_EquipWeapon_Hook(
@@ -28272,6 +28319,7 @@ void ModMain::BeginCoopLoadGuard(const char* reason)
             m_dataVaultReleaseActivatedLocally = false;
         }
         m_liveExamEntered = false;
+        ResetLocalRespawnedAuthoredPickups();
         SendHostLoadStartingNotice(reason);
         ResetWorldPresentationForLoad(reason, true);
     }
@@ -28773,6 +28821,9 @@ void ModMain::EndCoopLoadGuard(const char* reason)
             TryStartDeferredAreaJournalTransfer("post-load deferred area journal");
         }
     }
+
+    if (!loadFailed)
+        RespawnMissingAuthoredWorldPickupsForClient("post-load");
 
     SetTransitionPhase("load_guard_end_exit", reason);
     LogCoop("load guard end returned");
@@ -56231,6 +56282,7 @@ void ModMain::StopNetwork()
         ResetPendingHostCheckpointSave();
     ResetChat();
     m_chatTextRates.clear();
+    ResetLocalRespawnedAuthoredPickups();
     const bool preserveClientInventoryRecovery =
         m_networkMode == CoopNetworkMode::Client &&
         (m_clientDisconnectFlushPending ||
@@ -56760,6 +56812,9 @@ void ModMain::TickNetwork(float frameTime)
 
     if (!m_scriptedCorpseRoots.empty() && IsEnemyReplicationGameplayReady())
         TickScriptedCorpseRoots(GetNowSeconds());
+
+    if (m_networkMode == CoopNetworkMode::Client)
+        RespawnMissingAuthoredWorldPickupsForClient("client tick");
 
     if (!IsSessionGameplayReady())
         return;
@@ -80034,12 +80089,17 @@ bool ModMain::WriteDefaultHostPlayerStateFile(const std::string& path, const std
     constexpr float kDefaultFreshPlayerHealth = 1000.0f;
     output << "health=" << kDefaultFreshPlayerHealth << ' ' << kDefaultFreshPlayerHealth << "\n";
     output << "psi=0.000000\n";
+    output << "psychoscopeAvailable=0\n";
+    output << "collectedWorldPickupCount=0\n";
     output << "abilityCount=0\n";
     output << "researchCount=0\n";
     output << "chipsetCount=0\n";
     output << "statusCount=0\n";
-    output << "inventoryCount=0\n";
-    output << "equippedWeapon=0\n";
+    // Starter loadout: give every fresh client a baseline Wrench so they are not defenseless mid-game.
+    // Archetype 10739735956144611849 = ArkPickups.Weapons.Wrench (1x3 grid, auto-placed, weapon flag 16).
+    output << "inventoryCount=1\n";
+    output << "item=10739735956144611849 1 -1 -1 0 1 3 16 0 1 1.000000 0 0 0 0\n";
+    output << "equippedWeapon=10739735956144611849\n";
     output << "quickSelectCount=0\n";
 
     const std::string payload = output.str();
@@ -80051,6 +80111,266 @@ bool ModMain::WriteDefaultHostPlayerStateFile(const std::string& path, const std
 
     m_lastPlayerStateTransferEvent = "created default host player state";
     return true;
+}
+
+const std::vector<CoopAuthoredWorldPickups::Entry>& ModMain::GetAuthoredWorldPickupsForLevel(
+    const std::string& levelName)
+{
+    const std::string normalized = NormalizeLevelName(levelName);
+    auto found = m_authoredWorldPickupsCache.find(normalized);
+    if (found != m_authoredWorldPickupsCache.end())
+        return found->second;
+
+    std::vector<CoopAuthoredWorldPickups::Entry> parsed;
+    const std::string pakPath = CoopAuthoredWorldPickups::BuildMissionXmlPakPath(normalized);
+    if (!pakPath.empty() && gEnv && gEnv->pCryPak)
+    {
+        FILE* file = nullptr;
+        if (TryGuardedCall(
+                "authored pickups CryPak FOpen",
+                [&pakPath]() { return gEnv->pCryPak->FOpen(pakPath.c_str(), "rb", ICryPak::FOPEN_HINT_QUIET); },
+                file,
+                nullptr) &&
+            file)
+        {
+            std::string xml;
+            std::array<char, 65536> buffer{};
+            size_t totalBytes = 0;
+            constexpr size_t kMaxMissionXmlBytes = 32u * 1024u * 1024u;
+            while (totalBytes < kMaxMissionXmlBytes)
+            {
+                size_t bytesRead = 0;
+                const bool readOk = TryGuardedCall(
+                    "authored pickups CryPak FReadRaw",
+                    [&]() { return gEnv->pCryPak->FReadRaw(buffer.data(), 1, buffer.size(), file); },
+                    bytesRead,
+                    nullptr);
+                if (!readOk || bytesRead == 0)
+                    break;
+                xml.append(buffer.data(), bytesRead);
+                totalBytes += bytesRead;
+            }
+            TryGuardedVoidCall(
+                "authored pickups CryPak FClose",
+                [file]() { gEnv->pCryPak->FClose(file); },
+                nullptr);
+            if (!xml.empty())
+                parsed = CoopAuthoredWorldPickups::ParseMissionXml(xml);
+            LogCoop("authored world pickups indexed level=" + normalized +
+                " pak=" + pakPath +
+                " bytes=" + std::to_string(totalBytes) +
+                " entries=" + std::to_string(parsed.size()));
+        }
+        else
+        {
+            LogCoop("authored world pickups mission xml unavailable level=" + normalized + " pak=" + pakPath);
+        }
+    }
+
+    auto inserted = m_authoredWorldPickupsCache.emplace(normalized, std::move(parsed));
+    return inserted.first->second;
+}
+
+void ModMain::ResetLocalRespawnedAuthoredPickups()
+{
+    m_localRespawnedAuthoredPickupGuids.clear();
+    m_authoredWorldPickupsRespawnedEpoch = 0;
+    m_authoredWorldPickupsRespawnedLevelId = 0;
+}
+
+void ModMain::RecordLocalAuthoredWorldPickupCollected(
+    EntityId entityId,
+    uint64_t entityGuid,
+    const char* reason)
+{
+    uint64_t authoredGuid = 0;
+    const auto spawnedIt = entityId != INVALID_ENTITYID
+        ? m_localRespawnedAuthoredPickupGuids.find(entityId)
+        : m_localRespawnedAuthoredPickupGuids.end();
+    if (spawnedIt != m_localRespawnedAuthoredPickupGuids.end())
+    {
+        authoredGuid = spawnedIt->second;
+        m_localRespawnedAuthoredPickupGuids.erase(spawnedIt);
+    }
+    else if (entityGuid != 0)
+    {
+        const auto& entries = GetAuthoredWorldPickupsForLevel(GetCurrentLevelName());
+        for (const auto& entry : entries)
+        {
+            if (entry.entityGuid == entityGuid)
+            {
+                authoredGuid = entityGuid;
+                break;
+            }
+        }
+    }
+
+    if (authoredGuid == 0)
+        return;
+
+    const bool newlyRecorded = m_collectedAuthoredWorldPickups.insert(authoredGuid).second;
+    if (newlyRecorded)
+    {
+        MarkLocalInventoryDirty(reason ? reason : "authored world pickup collected");
+        LogCoop("authored world pickup collected guid=" + std::to_string(authoredGuid) +
+            " level=" + NormalizeLevelName(GetCurrentLevelName()) +
+            " totalCollected=" + std::to_string(m_collectedAuthoredWorldPickups.size()));
+    }
+}
+
+void ModMain::RespawnMissingAuthoredWorldPickupsForClient(const char* reason)
+{
+    if (m_networkMode != CoopNetworkMode::Client ||
+        !IsGameReady() ||
+        m_saveLoadGuardActive ||
+        m_pendingPostLoadResync ||
+        m_pendingReceivedPlayerStateApply ||
+        !gEnv || !gEnv->pEntitySystem || !gEnv->pCryPak)
+    {
+        return;
+    }
+
+    if (m_localWorldEpoch == 0 || m_localLevelId == 0)
+        return;
+
+    if (m_authoredWorldPickupsRespawnedEpoch == m_localWorldEpoch &&
+        m_authoredWorldPickupsRespawnedLevelId == m_localLevelId)
+    {
+        return;
+    }
+
+    const std::string levelName = NormalizeLevelName(GetCurrentLevelName());
+    if (levelName.empty() || levelName == "unknown" || levelName == "mainmenu")
+        return;
+
+    m_authoredWorldPickupsRespawnedEpoch = m_localWorldEpoch;
+    m_authoredWorldPickupsRespawnedLevelId = m_localLevelId;
+
+    bool psychoscopeAvailable = false;
+    if (ArkPlayer* player = ArkPlayer::GetInstancePtr())
+    {
+        TryGuardedCall(
+            "authored pickups read psychoscope available",
+            [player]()
+            {
+                return player->m_playerComponent.GetPsiComponent().GetScanningComponent().m_bAvailable;
+            },
+            psychoscopeAvailable,
+            nullptr);
+    }
+
+    const auto& entries = GetAuthoredWorldPickupsForLevel(levelName);
+    size_t alreadyPresent = 0;
+    size_t alreadyCollected = 0;
+    size_t respawned = 0;
+    size_t failed = 0;
+
+    for (const auto& entry : entries)
+    {
+        if (m_collectedAuthoredWorldPickups.count(entry.entityGuid) != 0)
+        {
+            ++alreadyCollected;
+            continue;
+        }
+        if (entry.isPsychoscope && psychoscopeAvailable)
+        {
+            ++alreadyCollected;
+            continue;
+        }
+
+        EntityId existingId = INVALID_ENTITYID;
+        TryGuardedCall(
+            "authored pickups FindEntityByGuid",
+            [&entry]() { return gEnv->pEntitySystem->FindEntityByGuid(static_cast<EntityGUID>(entry.entityGuid)); },
+            existingId,
+            nullptr);
+        IEntity* existing = existingId != INVALID_ENTITYID ? gEnv->pEntitySystem->GetEntity(existingId) : nullptr;
+        if (existing)
+        {
+            bool isHidden = false;
+            bool isGarbage = false;
+            unsigned ownerId = 0;
+            bool inLocalInventory = false;
+            TryGuardedCall(
+                "authored pickups IsHidden",
+                [existing]() { return existing->IsHidden(); },
+                isHidden,
+                nullptr);
+            TryGuardedCall(
+                "authored pickups IsGarbage",
+                [existing]() { return existing->IsGarbage(); },
+                isGarbage,
+                nullptr);
+            if (CArkItem* item = CArkItem::GetItemFromEntityId(existingId))
+            {
+                TryGuardedCall(
+                    "authored pickups GetOwnerId",
+                    [item]() { return item->GetOwnerId(); },
+                    ownerId,
+                    nullptr);
+            }
+            if (ArkPlayer* localPlayer = ArkPlayer::GetInstancePtr(); localPlayer && localPlayer->m_pInventory)
+            {
+                ArkInventory* inv = localPlayer->m_pInventory;
+                TryGuardedCall(
+                    "authored pickups inv Contains",
+                    [inv, existingId]() { return inv->Contains(existingId); },
+                    inLocalInventory,
+                    nullptr);
+            }
+
+            const bool missingFromWorld =
+                !inLocalInventory &&
+                (isGarbage || ownerId != 0);
+            if (!missingFromWorld)
+            {
+                ++alreadyPresent;
+                continue;
+            }
+        }
+
+        IEntityArchetype* archetype = nullptr;
+        TryGuardedCall(
+            "authored pickups LoadEntityArchetype",
+            [&entry]() { return gEnv->pEntitySystem->LoadEntityArchetype(entry.archetype.c_str()); },
+            archetype,
+            nullptr);
+        if (!archetype)
+        {
+            ++failed;
+            continue;
+        }
+
+        SEntitySpawnParams params;
+        std::string spawnName = "CoopPersonalRespawn_" + std::to_string(entry.entityGuid);
+        params.sName = spawnName.c_str();
+        params.vPosition = Vec3(entry.posX, entry.posY, entry.posZ);
+        params.qRotation = Quat(entry.rotW, entry.rotX, entry.rotY, entry.rotZ);
+        params.nFlags = ENTITY_FLAG_NO_SAVE;
+
+        IEntity* spawned = nullptr;
+        const bool ok = TryGuardedCall(
+            "authored pickups SpawnEntityFromArchetype",
+            [&params, archetype]() { return gEnv->pEntitySystem->SpawnEntityFromArchetype(archetype, params, true); },
+            spawned,
+            nullptr);
+        if (!ok || !spawned)
+        {
+            ++failed;
+            continue;
+        }
+
+        m_localRespawnedAuthoredPickupGuids[spawned->GetId()] = entry.entityGuid;
+        ++respawned;
+    }
+
+    LogCoop("authored world pickups level=" + levelName +
+        " total=" + std::to_string(entries.size()) +
+        " alreadyPresent=" + std::to_string(alreadyPresent) +
+        " alreadyCollected=" + std::to_string(alreadyCollected) +
+        " respawned=" + std::to_string(respawned) +
+        " failed=" + std::to_string(failed) +
+        " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-")));
 }
 
 uint32_t ModMain::SnapshotLatestHostPlayerStatesForSave(const std::string& saveKey, const char* reason)
@@ -82188,6 +82508,7 @@ bool ModMain::TryApplyReceivedPlayerStateTransfer(const char* reason)
     }
 
     m_pendingReceivedPlayerStateApply = false;
+    RespawnMissingAuthoredWorldPickupsForClient("host player state applied");
     m_pendingHostAuthoritativePlayerStateReceivePath.clear();
     m_pendingNativePlayerStateOverrideValid = false;
     m_pendingNativePlayerStateOverride = PlayerSidecarState();

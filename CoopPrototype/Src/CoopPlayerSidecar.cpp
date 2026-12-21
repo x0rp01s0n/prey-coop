@@ -3463,6 +3463,26 @@ bool ModMain::SaveLocalPlayerSidecar(const char* reason)
             << (oxygen.m_bConsumingOxygen ? 1 : 0) << "\n";
     }
 
+    bool psychoscopeAvailable = false;
+    const bool hasPsychoscopeAvailable = TryGuardedCall(
+        "save player sidecar psychoscope available",
+        [&player]()
+        {
+            return player.m_playerComponent.GetPsiComponent().GetScanningComponent().m_bAvailable;
+        },
+        psychoscopeAvailable,
+        nullptr);
+    if (hasPsychoscopeAvailable)
+        output << "psychoscopeAvailable=" << (psychoscopeAvailable ? 1 : 0) << "\n";
+
+    std::vector<uint64_t> sortedCollectedWorldPickups(
+        m_collectedAuthoredWorldPickups.begin(),
+        m_collectedAuthoredWorldPickups.end());
+    std::sort(sortedCollectedWorldPickups.begin(), sortedCollectedWorldPickups.end());
+    output << "collectedWorldPickupCount=" << sortedCollectedWorldPickups.size() << "\n";
+    for (uint64_t guid : sortedCollectedWorldPickups)
+        output << "collectedWorldPickup=" << guid << "\n";
+
     ArkItemSystem* sidecarItemSystem = GetArkItemSystemPtr();
     auto resolveWeaponArchetype = [sidecarItemSystem](unsigned itemId) -> uint64_t
     {
@@ -4093,6 +4113,30 @@ bool ModMain::LoadPlayerSidecarFromPath(const std::string& pathString, PlayerSid
         {
             state.hasQuickSelect = true;
         }
+        else if (StartsWith(line, "psychoscopeAvailable="))
+        {
+            int value = 0;
+            auto stream = MakeClassicInputStream(AfterPrefix(line, "psychoscopeAvailable="));
+            if (stream >> value)
+            {
+                state.hasPsychoscopeAvailable = true;
+                state.psychoscopeAvailable = value != 0;
+            }
+        }
+        else if (StartsWith(line, "collectedWorldPickupCount="))
+        {
+            state.hasCollectedWorldPickups = true;
+        }
+        else if (StartsWith(line, "collectedWorldPickup="))
+        {
+            uint64_t guid = 0;
+            auto stream = MakeClassicInputStream(AfterPrefix(line, "collectedWorldPickup="));
+            if (stream >> guid && guid != 0)
+            {
+                state.collectedWorldPickups.insert(guid);
+                state.hasCollectedWorldPickups = true;
+            }
+        }
         else if (StartsWith(line, "quickSelect="))
         {
             PlayerQuickSelectState row;
@@ -4716,6 +4760,31 @@ bool ModMain::ApplyLocalPlayerSidecar(const PlayerSidecarState& state, const cha
         }
     }
 
+    if ((applyAbilities || m_pendingReceivedPlayerStateApply || m_forceNextPlayerSidecarFullApply || m_forceNextPlayerSidecarAbilitiesApply) &&
+        state.hasPsychoscopeAvailable)
+    {
+        std::string scannerReason;
+        TryGuardedVoidCall(
+            "apply player sidecar psychoscope available",
+            [&]()
+            {
+                ArkPsiScanningComponent& scanning =
+                    player.m_playerComponent.GetPsiComponent().GetScanningComponent();
+                if (!state.psychoscopeAvailable && scanning.m_bEnabled)
+                    scanning.TurnOff();
+                scanning.SetAvailable(state.psychoscopeAvailable);
+                scanning.m_bAvailable = state.psychoscopeAvailable;
+            },
+            &scannerReason);
+        if (!scannerReason.empty())
+            LogCoop("player sidecar psychoscope warning: " + scannerReason);
+    }
+
+    if (state.hasCollectedWorldPickups)
+        m_collectedAuthoredWorldPickups = state.collectedWorldPickups;
+    else if (state.resetTransientState)
+        m_collectedAuthoredWorldPickups.clear();
+
     if (applyAbilities && hasPlayerPsi)
     {
         CArkPsiComponent& psiComponent = player.m_playerComponent.GetPsiComponent();
@@ -4870,6 +4939,8 @@ bool ModMain::ApplyLocalPlayerSidecar(const PlayerSidecarState& state, const cha
         (m_playerSidecarChipsetsPending > 0 ? " chipsets-pending=" + std::to_string(m_playerSidecarChipsetsPending) : "") +
         (reason && reason[0] ? ": " + std::string(reason) : "");
     LogCoop(m_lastPlayerSidecarEvent);
+    if (!m_saveLoadGuardActive && !m_pendingPostLoadResync && !m_pendingReceivedPlayerStateApply)
+        RespawnMissingAuthoredWorldPickupsForClient("player sidecar apply");
     return true;
 }
 

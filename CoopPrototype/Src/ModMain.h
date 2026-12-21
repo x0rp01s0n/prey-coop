@@ -36,6 +36,7 @@
 #include "CoopAreaStateJournal.h"
 #include "CoopAreaObjectJournal.h"
 #include "CoopAreaStateOverlay.h"
+#include "CoopAuthoredWorldPickups.h"
 #include "CoopSaveStateBridge.h"
 #include "NullUi.h"
 
@@ -1663,6 +1664,10 @@ public:
         bool hasChipsets = false;
         bool hasStatuses = false;
         bool hasQuickSelect = false;
+        bool hasPsychoscopeAvailable = false;
+        bool psychoscopeAvailable = false;
+        bool hasCollectedWorldPickups = false;
+        std::unordered_set<uint64_t> collectedWorldPickups;
         bool hasNativeCapture = false;
         bool hasSharedDropDeliveries = false;
         uint64_t sharedDropHostSessionId = 0;
@@ -1778,6 +1783,7 @@ public:
     void OnNativeRecyclerIngredientSpawned(EntityId itemEntityId, const char* reason);
     bool ShouldDeferNativeSharedItemPickup(CArkItem* item, EntityId pickerId, const char* reason);
     void CaptureLocalPlayerPickupRecovery(EntityId pickerId, const char* reason);
+    void RecordLocalAuthoredWorldPickupCollected(EntityId entityId, uint64_t entityGuid, const char* reason);
     uint64_t BeginCommittedSharedDropInventoryTransfer(CArkItem* item, IArkInventory* target, int& countBefore);
     void EndCommittedSharedDropInventoryTransfer(uint64_t stableSpawnId, int countBefore, IArkInventory* target);
     bool IsSharedDropDeliveryRecoveryRequired() const { return m_sharedDropDeliveryRecoveryRequired; }
@@ -3088,6 +3094,9 @@ private:
     bool TryRestorePendingPlayerSidecarInventory(const char* reason, bool nativeRestoreWindow = false);
     void QueuePlayerSidecarChipsetRestore(const std::vector<PlayerChipsetState>& chipsets, const char* reason);
     bool TryRestorePendingPlayerSidecarChipsets(const char* reason);
+    const std::vector<CoopAuthoredWorldPickups::Entry>& GetAuthoredWorldPickupsForLevel(const std::string& levelName);
+    void ResetLocalRespawnedAuthoredPickups();
+    void RespawnMissingAuthoredWorldPickupsForClient(const char* reason);
     bool DebugRunConsoleCommand(const std::string& commandLine, bool deferExecution, std::string& detail);
     bool DebugGiveLocalInventoryArchetype(uint64_t archetypeId, int count, std::string& detail);
     bool DebugGiveLocalInventoryCommand(const std::string& archetypeName, int count, std::string& detail);
@@ -5056,6 +5065,11 @@ private:
     bool m_applyPlayerSidecarVitals = true;
     bool m_applyPlayerSidecarChipsets = true;
     bool m_enableExperimentalInventoryRestore = false;
+    std::unordered_set<uint64_t> m_collectedAuthoredWorldPickups;
+    std::unordered_map<EntityId, uint64_t> m_localRespawnedAuthoredPickupGuids;
+    std::unordered_map<std::string, std::vector<CoopAuthoredWorldPickups::Entry>> m_authoredWorldPickupsCache;
+    uint32_t m_authoredWorldPickupsRespawnedEpoch = 0;
+    uint64_t m_authoredWorldPickupsRespawnedLevelId = 0;
     bool m_localDownedEquipmentWritesDisabled = false;
     bool m_localDownedSavedPsiPowers = false;
     int m_localDownedSavedSelectedPower = 15;

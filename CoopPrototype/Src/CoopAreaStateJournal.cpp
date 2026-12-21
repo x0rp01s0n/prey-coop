@@ -348,7 +348,9 @@ bool CoopAreaStateJournal::ShouldTrackEntity(const DirtyEntity& snapshot) const
     if (className.empty())
         return false;
 
-    if (entityName.rfind("coop_", 0) == 0 || entityName.find("coopprototype") != std::string::npos)
+    if (entityName.rfind("coop_", 0) == 0 ||
+        entityName.rfind("cooppersonalrespawn_", 0) == 0 ||
+        entityName.find("coopprototype") != std::string::npos)
         return false;
 
     if (className == "player" ||
