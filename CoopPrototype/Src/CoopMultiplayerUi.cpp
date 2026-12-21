@@ -95,6 +95,35 @@ void DrawSectionLabel(const char* label)
     ImGui::Separator();
 }
 
+float GetMultiplayerUiDpiScale(const ImGuiViewport* viewport)
+{
+    using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+    static GetDpiForWindowFn getDpiForWindow = []() -> GetDpiForWindowFn
+    {
+        if (HMODULE user32 = GetModuleHandleW(L"user32.dll"))
+        {
+            if (auto* fn = GetProcAddress(user32, "GetDpiForWindow"))
+                return reinterpret_cast<GetDpiForWindowFn>(fn);
+        }
+        return nullptr;
+    }();
+    float detected = 0.0f;
+    if (getDpiForWindow)
+    {
+        if (HWND hwnd = GetActiveWindow())
+        {
+            const UINT dpi = getDpiForWindow(hwnd);
+            if (dpi > 0)
+                detected = static_cast<float>(dpi) / 96.0f;
+        }
+    }
+    if (detected <= 0.0f && viewport && viewport->DpiScale > 0.0f)
+        detected = viewport->DpiScale;
+    if (detected <= 0.0f)
+        detected = 1.0f;
+    return std::clamp(detected, 1.0f, 3.0f);
+}
+
 struct GamepadButtonEdges
 {
     bool connected = false;
@@ -193,13 +222,28 @@ void ModMain::DrawMultiplayerUi()
     }
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float uiScale = std::clamp(std::min(viewport->Size.x / 1920.0f, viewport->Size.y / 1080.0f), 0.60f, 2.25f);
+    const float dpiScale = GetMultiplayerUiDpiScale(viewport);
+    const float baseFontPx = std::max(1.0f, ImGui::GetFont() ? ImGui::GetFont()->FontSize : 16.0f);
+    const float minReadablePx = (10.0f * (96.0f / 72.0f)) * dpiScale;
+    const float minFontScale = std::clamp(minReadablePx / baseFontPx, 0.85f, 2.25f);
+    const float uiScale = std::clamp(std::min(viewport->Size.x / 1920.0f, viewport->Size.y / 1080.0f), 0.65f, 2.25f);
+    const float fontScale = std::clamp(std::max(uiScale, minFontScale), 0.85f, 2.25f);
+    const float controlScale = std::max(uiScale, fontScale);
     const auto S = [uiScale](float px) { return std::round(px * uiScale); };
+    const auto C = [controlScale](float px) { return std::round(px * controlScale); };
+    const auto SetTargetFontScale = [](float targetScale)
+    {
+        ImGuiWindow* win = ImGui::GetCurrentWindow();
+        const float parentScale = (win && win->ParentWindow && win->ParentWindow->FontWindowScale > 0.0f)
+            ? win->ParentWindow->FontWindowScale
+            : 1.0f;
+        ImGui::SetWindowFontScale(targetScale / parentScale);
+    };
     ImGui::SetNextWindowPos(viewport->Pos);
     ImGui::SetNextWindowSize(viewport->Size);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(42.0f), S(28.0f)));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(8.0f), S(5.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(8.0f), C(5.0f)));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, S(2.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(S(12.0f), S(10.0f)));
@@ -227,7 +271,7 @@ void ModMain::DrawMultiplayerUi()
         ImGui::PopStyleVar(8);
         return;
     }
-    ImGui::SetWindowFontScale(uiScale);
+    SetTargetFontScale(fontScale);
 
     const bool offline = m_networkMode == CoopNetworkMode::Off;
     CoopIdentityConfigData& identity = m_identityConfig.MutableData();
@@ -328,22 +372,22 @@ void ModMain::DrawMultiplayerUi()
         }
     }
 
-    ImGui::SetWindowFontScale(uiScale * 1.55f);
+    SetTargetFontScale(fontScale * 1.55f);
     ImGui::TextUnformatted("MULTIPLAYER");
-    ImGui::SetWindowFontScale(uiScale);
+    SetTargetFontScale(fontScale);
     if (!m_activeRoomCode.empty() || m_hostCoopNetPendingStart || m_hostCoopNetRoomPending)
     {
         ImGui::SameLine(0.0f, S(28.0f));
         const std::string displayCode = m_activeRoomCode.empty()
             ? std::string("......")
             : FormatDisplayRoomCode(m_activeRoomCode);
-        ImGui::SetWindowFontScale(uiScale * 1.38f);
+        SetTargetFontScale(fontScale * 1.38f);
         ImGui::TextColored(ImVec4(0.44f, 0.86f, 0.58f, 1.0f), "CODE: %s", displayCode.c_str());
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         if (!m_activeRoomCode.empty())
         {
             ImGui::SameLine(0.0f, S(12.0f));
-            if (ImGui::Button("COPY##topbar_copy_code", ImVec2(S(68.0f), S(28.0f))))
+            if (ImGui::Button("COPY##topbar_copy_code", ImVec2(C(68.0f), C(28.0f))))
             {
                 ImGui::SetClipboardText(m_activeRoomCode.c_str());
                 QueueCoopHudFeedback("ROOM CODE COPIED", 2.0f);
@@ -356,7 +400,7 @@ void ModMain::DrawMultiplayerUi()
         trackUiItem("topbar_censor_room_code");
     }
     ImGui::SameLine(ImGui::GetWindowWidth() - S(86.0f));
-    const bool closePressed = ImGui::Button("X##close_multiplayer", ImVec2(S(42.0f), S(34.0f)));
+    const bool closePressed = ImGui::Button("X##close_multiplayer", ImVec2(C(42.0f), C(34.0f)));
     trackUiItem("close");
     if (closePressed)
         CloseMultiplayerUi("multiplayer close button");
@@ -372,7 +416,7 @@ void ModMain::DrawMultiplayerUi()
         const bool selected = m_multiplayerUiTab == tab;
         if (selected)
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.63f, 0.39f, 0.10f, 1.0f));
-        const bool tabPressed = ImGui::Button(tabs[tab], ImVec2(tabWidth, S(38.0f)));
+        const bool tabPressed = ImGui::Button(tabs[tab], ImVec2(tabWidth, C(38.0f)));
         trackUiItem("tab_" + std::to_string(tab));
         if (tabPressed)
         {
@@ -393,13 +437,13 @@ void ModMain::DrawMultiplayerUi()
     }
     ImGui::Separator();
 
-    const float footerHeight = S(64.0f);
+    const float footerHeight = C(64.0f);
     ImGui::BeginChild(
         "multiplayer_content",
         ImVec2(0.0f, -footerHeight),
         false,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NavFlattened);
-    ImGui::SetWindowFontScale(uiScale);
+    SetTargetFontScale(fontScale);
 
     if (m_multiplayerUiTab == 0)
     {
@@ -442,7 +486,7 @@ void ModMain::DrawMultiplayerUi()
         ImGui::InputTextWithHint("##server_search", "Search servers", &m_serverSearch);
         trackUiItem("server_search");
         ImGui::SameLine();
-        const bool refreshPressed = ImGui::Button("REFRESH", ImVec2(S(110.0f), S(30.0f)));
+        const bool refreshPressed = ImGui::Button("REFRESH", ImVec2(C(110.0f), C(30.0f)));
         trackUiItem("server_refresh");
         if (refreshPressed)
             RefreshServerBrowser();
@@ -469,7 +513,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(-detailsWidth - S(16.0f), 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("SERVERS");
         if (!m_onlineCoopAccepted && (m_serverBrowserFilter == 0 || m_serverBrowserFilter == 1))
         {
@@ -478,7 +522,7 @@ void ModMain::DrawMultiplayerUi()
                 "Online server list is disabled. Online Co-op uses a community rendezvous/relay server and direct P2P (your IP may be visible to players in the same lobby). Only join lobbies you trust.");
             ImGui::PopStyleColor();
             ImGui::Spacing();
-            const bool enableOnlinePressed = ImGui::Button("ENABLE ONLINE SERVER LIST", ImVec2(-1.0f, S(36.0f)));
+            const bool enableOnlinePressed = ImGui::Button("ENABLE ONLINE SERVER LIST", ImVec2(-1.0f, C(36.0f)));
             trackUiItem("enable_online_server_list");
             if (enableOnlinePressed)
             {
@@ -510,23 +554,23 @@ void ModMain::DrawMultiplayerUi()
             ++visibleServers;
             const bool selected = m_selectedServerIndex == static_cast<int>(index);
             ImGui::PushID(static_cast<int>(index));
-            const bool serverPressed = ImGui::Selectable("##server_row", selected, 0, ImVec2(0.0f, S(66.0f)));
+            const bool serverPressed = ImGui::Selectable("##server_row", selected, 0, ImVec2(0.0f, C(64.0f)));
             trackUiItem("server_row_" + std::to_string(index));
             if (serverPressed)
                 m_selectedServerIndex = static_cast<int>(index);
             const ImVec2 rowMin = ImGui::GetItemRectMin();
             ImDrawList* draw = ImGui::GetWindowDrawList();
-            draw->AddText(ImVec2(rowMin.x + S(14.0f), rowMin.y + S(9.0f)), IM_COL32(235, 239, 236, 255), entry.serverName.empty() ? "Unnamed server" : entry.serverName.c_str());
+            draw->AddText(ImVec2(rowMin.x + S(14.0f), rowMin.y + C(8.0f)), IM_COL32(235, 239, 236, 255), entry.serverName.empty() ? "Unnamed server" : entry.serverName.c_str());
             const std::string endpoint = entry.isCoopNetOnline
                 ? ("[ONLINE] " + entry.roomCode)
                 : (address + ":" + std::to_string(entry.port));
-            draw->AddText(ImVec2(rowMin.x + S(14.0f), rowMin.y + S(35.0f)), entry.isCoopNetOnline ? IM_COL32(112, 219, 148, 255) : IM_COL32(137, 177, 180, 255), endpoint.c_str());
+            draw->AddText(ImVec2(rowMin.x + S(14.0f), rowMin.y + C(34.0f)), entry.isCoopNetOnline ? IM_COL32(112, 219, 148, 255) : IM_COL32(137, 177, 180, 255), endpoint.c_str());
             const std::string population = entry.maxPlayers > 0
                 ? std::to_string(entry.playerCount) + "/" + std::to_string(entry.maxPlayers)
                 : "OFFLINE";
-            draw->AddText(ImVec2(ImGui::GetItemRectMax().x - S(76.0f), rowMin.y + S(10.0f)), IM_COL32(218, 165, 82, 255), population.c_str());
+            draw->AddText(ImVec2(ImGui::GetItemRectMax().x - C(82.0f), rowMin.y + C(8.0f)), IM_COL32(218, 165, 82, 255), population.c_str());
             if (entry.passworded)
-                draw->AddText(ImVec2(ImGui::GetItemRectMax().x - S(76.0f), rowMin.y + S(36.0f)), IM_COL32(194, 204, 204, 255), "LOCKED");
+                draw->AddText(ImVec2(ImGui::GetItemRectMax().x - C(82.0f), rowMin.y + C(34.0f)), IM_COL32(194, 204, 204, 255), "LOCKED");
             ImGui::PopID();
         }
         if (visibleServers == 0 && (m_onlineCoopAccepted || (m_serverBrowserFilter != 0 && m_serverBrowserFilter != 1)))
@@ -539,7 +583,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(0.0f, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("SERVER DETAILS");
         ServerBrowserEntry* selected = m_selectedServerIndex >= 0 && m_selectedServerIndex < static_cast<int>(m_serverBrowserEntries.size())
             ? &m_serverBrowserEntries[static_cast<size_t>(m_selectedServerIndex)]
@@ -547,9 +591,9 @@ void ModMain::DrawMultiplayerUi()
         if (selected)
         {
             const std::string address = FormatIpv4(selected->address);
-            ImGui::SetWindowFontScale(uiScale * 1.25f);
+            SetTargetFontScale(fontScale * 1.25f);
             ImGui::TextWrapped("%s", selected->serverName.c_str());
-            ImGui::SetWindowFontScale(uiScale);
+            SetTargetFontScale(fontScale);
             ImGui::Text("Host  %s", selected->hostUsername.empty() ? "-" : selected->hostUsername.c_str());
             if (selected->isCoopNetOnline)
             {
@@ -589,7 +633,7 @@ void ModMain::DrawMultiplayerUi()
             ImGui::BeginDisabled(!offline || !serverOnline || onlineConsentBlocked || (selected->maxPlayers > 0 && selected->playerCount >= selected->maxPlayers));
             if (focusTabPrimaryCommand && offline)
                 ImGui::SetKeyboardFocusHere();
-            const bool joinPressed = ImGui::Button("JOIN SERVER", ImVec2(-1.0f, S(38.0f)));
+            const bool joinPressed = ImGui::Button("JOIN SERVER", ImVec2(-1.0f, C(38.0f)));
             trackUiItem("join_server");
             if (joinPressed)
             {
@@ -623,7 +667,7 @@ void ModMain::DrawMultiplayerUi()
             {
                 return BookmarkMatches(bookmark, address, selected->port);
             });
-            const bool favoritePressed = ImGui::Button(favorite ? "REMOVE FAVORITE" : "ADD FAVORITE", ImVec2(-1.0f, S(32.0f)));
+            const bool favoritePressed = ImGui::Button(favorite ? "REMOVE FAVORITE" : "ADD FAVORITE", ImVec2(-1.0f, C(32.0f)));
             trackUiItem("server_favorite");
             if (favoritePressed)
             {
@@ -644,15 +688,15 @@ void ModMain::DrawMultiplayerUi()
             ImGui::TextDisabled("Select a server");
         }
 
-        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - S(265.0f)));
+        ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - C(265.0f)));
         DrawSectionLabel("JOIN BY ROOM CODE");
-        ImGui::SetNextItemWidth(-S(116.0f));
+        ImGui::SetNextItemWidth(-C(116.0f));
         ImGui::InputTextWithHint("##join_room_code", "6-char code", &m_joinRoomCodeInput, ImGuiInputTextFlags_CharsUppercase);
         trackUiItem("join_room_code");
         const std::string normalizedInputCode = CoopNetTransport::NormalizeRoomCode(m_joinRoomCodeInput);
         ImGui::SameLine();
         ImGui::BeginDisabled(!offline || normalizedInputCode.empty() || !m_onlineCoopAccepted);
-        const bool joinCodePressed = ImGui::Button("JOIN CODE", ImVec2(S(108.0f), 0.0f));
+        const bool joinCodePressed = ImGui::Button("JOIN CODE", ImVec2(C(108.0f), 0.0f));
         trackUiItem("join_room_code_btn");
         if (joinCodePressed)
         {
@@ -695,7 +739,7 @@ void ModMain::DrawMultiplayerUi()
         ImGui::BeginDisabled(!offline || !validEndpoint);
         if (focusTabPrimaryCommand && !selected)
             ImGui::SetKeyboardFocusHere();
-        const bool connectPressed = ImGui::Button("CONNECT", ImVec2(-1.0f, S(34.0f)));
+        const bool connectPressed = ImGui::Button("CONNECT", ImVec2(-1.0f, C(34.0f)));
         trackUiItem("connect");
         if (connectPressed)
         {
@@ -714,7 +758,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(settingsWidth, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("HOST SETTINGS");
         const bool canEditHostSettings = offline || m_networkMode == CoopNetworkMode::Host;
         bool hostSettingsChanged = false;
@@ -873,7 +917,7 @@ void ModMain::DrawMultiplayerUi()
                 (m_serverAccessMode == 1 && m_serverPassword.empty()) ||
                 (m_serverAccessMode == 2 && m_serverAllowlist.empty()) ||
                 (m_serverAccessMode == 3 && identity.friends.empty()));
-            const bool startHostingPressed = ImGui::Button("START HOSTING###host_primary", ImVec2(S(220.0f), S(42.0f)));
+            const bool startHostingPressed = ImGui::Button("START HOSTING###host_primary", ImVec2(C(220.0f), C(42.0f)));
             trackUiItem("host_primary");
             if (startHostingPressed)
             {
@@ -902,7 +946,7 @@ void ModMain::DrawMultiplayerUi()
                 }
                 ImGui::TextDisabled("Transport: %s", CoopNetTransport::ConnectionStateLabel(m_coopNetConnState));
             }
-            const bool stopHostingPressed = ImGui::Button("STOP HOSTING###host_primary", ImVec2(S(220.0f), S(42.0f)));
+            const bool stopHostingPressed = ImGui::Button("STOP HOSTING###host_primary", ImVec2(C(220.0f), C(42.0f)));
             trackUiItem("host_primary");
             if (stopHostingPressed)
                 StopNetwork();
@@ -915,7 +959,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(0.0f, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("SESSION ROSTER");
         ImGui::TextColored(ImVec4(0.44f, 0.86f, 0.58f, 1.0f), "%s", GetLocalUsername().c_str());
         ImGui::SameLine();
@@ -971,7 +1015,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(profileWidth, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("PLAYER PROFILE");
         const float portraitSize = S(120.0f);
         const ImVec2 portraitMin = ImGui::GetCursorScreenPos();
@@ -1038,7 +1082,7 @@ void ModMain::DrawMultiplayerUi()
         if (!m_detectedPlatformAccountId.empty())
             ImGui::TextDisabled("Platform detected");
         ImGui::BeginDisabled(!offline);
-        const bool saveProfilePressed = ImGui::Button("SAVE PROFILE", ImVec2(-1.0f, S(36.0f)));
+        const bool saveProfilePressed = ImGui::Button("SAVE PROFILE", ImVec2(-1.0f, C(36.0f)));
         trackUiItem("profile_save");
         if (saveProfilePressed)
             SavePersistentConfig("profile save");
@@ -1081,7 +1125,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(0.0f, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("PLAYER MODEL");
         int selectedModel = 0;
         for (size_t index = 0; index < kPlayerModels.size(); ++index)
@@ -1099,7 +1143,7 @@ void ModMain::DrawMultiplayerUi()
             if (selected)
                 ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.63f, 0.39f, 0.10f, 1.0f));
             ImGui::BeginDisabled(!offline);
-            const bool modelPressed = ImGui::Button(kPlayerModels[static_cast<size_t>(index)].label, ImVec2(modelWidth, S(114.0f)));
+            const bool modelPressed = ImGui::Button(kPlayerModels[static_cast<size_t>(index)].label, ImVec2(modelWidth, C(114.0f)));
             trackUiItem("profile_model_" + std::to_string(index));
             if (modelPressed)
             {
@@ -1129,7 +1173,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(friendsListWidth, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("FRIENDS");
         ImGui::TextDisabled("Saved friends: %zu", identity.friends.size());
         ImGui::Spacing();
@@ -1176,7 +1220,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(0.0f, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("ADD FRIEND");
         const std::string localTokenStr = FormatAccountToken(GetLocalAccountToken());
         ImGui::TextDisabled("Your token: %s", localTokenStr.c_str());
@@ -1202,7 +1246,7 @@ void ModMain::DrawMultiplayerUi()
             parsedFriendToken != GetLocalAccountToken();
         ImGui::Spacing();
         ImGui::BeginDisabled(!canAddFriend);
-        if (ImGui::Button("ADD FRIEND", ImVec2(-1.0f, S(36.0f))))
+        if (ImGui::Button("ADD FRIEND", ImVec2(-1.0f, C(36.0f))))
         {
             const std::string name = m_friendNameInput.empty() ? "Friend" : m_friendNameInput;
             auto existing = std::find_if(
@@ -1231,13 +1275,13 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(summaryWidth, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("CURRENT SESSION");
-        ImGui::SetWindowFontScale(uiScale * 1.25f);
+        SetTargetFontScale(fontScale * 1.25f);
         ImGui::TextUnformatted(m_networkMode == CoopNetworkMode::Host
             ? "HOSTING"
             : (m_networkMode == CoopNetworkMode::Client ? "CONNECTED" : "OFFLINE"));
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         ImGui::Spacing();
         ImGui::Text("Status  %s", m_sessionStatus.c_str());
         ImGui::Text("Area  %s", m_localLevelName.empty() ? "-" : m_localLevelName.c_str());
@@ -1249,7 +1293,7 @@ void ModMain::DrawMultiplayerUi()
         {
             if (focusTabPrimaryCommand)
                 ImGui::SetKeyboardFocusHere();
-            const bool leavePressed = ImGui::Button("LEAVE SESSION", ImVec2(-1.0f, S(42.0f)));
+            const bool leavePressed = ImGui::Button("LEAVE SESSION", ImVec2(-1.0f, C(42.0f)));
             trackUiItem("session_leave");
             if (leavePressed)
                 m_multiplayerLeaveRequested = true;
@@ -1261,7 +1305,7 @@ void ModMain::DrawMultiplayerUi()
                 ImGui::SetKeyboardFocusHere();
             if (m_lastUiNetworkMode == CoopNetworkMode::Client)
             {
-                const bool reconnectPressed = ImGui::Button("RECONNECT", ImVec2(-1.0f, S(38.0f)));
+                const bool reconnectPressed = ImGui::Button("RECONNECT", ImVec2(-1.0f, C(38.0f)));
                 trackUiItem("session_reconnect");
                 if (reconnectPressed)
                     StartClient();
@@ -1275,7 +1319,7 @@ void ModMain::DrawMultiplayerUi()
             ImVec2(0.0f, 0.0f),
             true,
             ImGuiWindowFlags_NavFlattened);
-        ImGui::SetWindowFontScale(uiScale);
+        SetTargetFontScale(fontScale);
         DrawSectionLabel("PLAYERS");
         ImGui::TextColored(ImVec4(0.44f, 0.86f, 0.58f, 1.0f), "%s", GetLocalUsername().c_str());
         ImGui::SameLine();
@@ -1403,13 +1447,13 @@ void ModMain::DrawMultiplayerUi()
     if (m_networkMode == CoopNetworkMode::Client && !m_sessionGameplayReady)
     {
         ImGui::OpenPopup("JOINING SESSION");
-        ImGui::SetNextWindowSize(ImVec2(S(460.0f), S(215.0f)), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(C(460.0f), C(215.0f)), ImGuiCond_Always);
         if (ImGui::BeginPopupModal("JOINING SESSION", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove))
         {
-            ImGui::SetWindowFontScale(uiScale * 1.25f);
+            SetTargetFontScale(fontScale * 1.25f);
             ImGui::TextUnformatted("CONNECTING");
-            ImGui::SetWindowFontScale(uiScale);
-            ImGui::ProgressBar(-0.25f * static_cast<float>(ImGui::GetFrameCount() % 8), ImVec2(-1.0f, S(8.0f)), "");
+            SetTargetFontScale(fontScale);
+            ImGui::ProgressBar(-0.25f * static_cast<float>(ImGui::GetFrameCount() % 8), ImVec2(-1.0f, C(8.0f)), "");
             ImGui::TextWrapped("%s", m_sessionStatus.c_str());
             if (m_clientUsesCoopNet)
             {
@@ -1422,7 +1466,7 @@ void ModMain::DrawMultiplayerUi()
             {
                 ImGui::TextDisabled("%s:%d", m_hostAddress.c_str(), m_networkPort);
             }
-            const bool cancelPressed = ImGui::Button("CANCEL", ImVec2(-1.0f, S(34.0f)));
+            const bool cancelPressed = ImGui::Button("CANCEL", ImVec2(-1.0f, C(34.0f)));
             trackUiItem("join_cancel");
             if (cancelPressed)
             {
@@ -1436,12 +1480,12 @@ void ModMain::DrawMultiplayerUi()
     if (m_passwordPromptPending && offline)
     {
         ImGui::OpenPopup("SERVER PASSWORD REQUIRED");
-        ImGui::SetNextWindowSize(ImVec2(S(440.0f), S(225.0f)), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(C(440.0f), C(225.0f)), ImGuiCond_Always);
         if (ImGui::BeginPopupModal("SERVER PASSWORD REQUIRED", nullptr, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove))
         {
-            ImGui::SetWindowFontScale(uiScale * 1.2f);
+            SetTargetFontScale(fontScale * 1.2f);
             ImGui::TextUnformatted("PASSWORD REQUIRED");
-            ImGui::SetWindowFontScale(uiScale);
+            SetTargetFontScale(fontScale);
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.72f, 0.25f, 1.0f));
             ImGui::TextWrapped("%s", m_passwordPromptError.c_str());
             ImGui::PopStyleColor();
@@ -1456,10 +1500,10 @@ void ModMain::DrawMultiplayerUi()
                 &m_joinPassword,
                 ImGuiInputTextFlags_Password | ImGuiInputTextFlags_EnterReturnsTrue);
             trackUiItem("modal_join_password");
-            const bool joinPressed = ImGui::Button("JOIN##modal_pw_join", ImVec2(S(195.0f), S(34.0f)));
+            const bool joinPressed = ImGui::Button("JOIN##modal_pw_join", ImVec2(C(195.0f), C(34.0f)));
             trackUiItem("modal_pw_join");
             ImGui::SameLine();
-            const bool cancelPressed = ImGui::Button("CANCEL##modal_pw_cancel", ImVec2(-1.0f, S(34.0f)));
+            const bool cancelPressed = ImGui::Button("CANCEL##modal_pw_cancel", ImVec2(-1.0f, C(34.0f)));
             trackUiItem("modal_pw_cancel");
             if (joinPressed || enterPressed)
             {
