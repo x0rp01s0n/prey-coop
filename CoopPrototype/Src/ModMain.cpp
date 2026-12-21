@@ -34603,8 +34603,12 @@ void ModMain::OpenMultiplayerFromNativePauseMenu()
 
 bool ModMain::ShouldBlockNativeLauncherInput() const
 {
+    const bool multiplayerUiVisible = m_showMultiplayerUi &&
+        (m_multiplayerOpenedFromNativeMainMenu ||
+            m_multiplayerOpenedFromNativePauseMenu ||
+            (gCL && gCL->gui && gCL->gui->IsEnabled()));
     return (!m_multiplayerInNativeOptions) &&
-        (m_showMultiplayerUi || m_joinOverlayActive) &&
+        (multiplayerUiVisible || m_joinOverlayActive) &&
         !IsGameReady();
 }
 
@@ -75987,12 +75991,17 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
                     m_passwordPromptError = hadPassword
                         ? "Incorrect password. Please try again."
                         : "This server requires a password.";
-                    m_showMultiplayerUi = true;
-                    ArmMultiplayerUiInputGuard();
+                    if (IsGameReady())
+                        OpenMultiplayerFromNativePauseMenu();
+                    else
+                        OpenMultiplayerFromNativeMainMenu();
                 }
                 else
                 {
-                    m_showMultiplayerUi = true;
+                    if (IsGameReady())
+                        OpenMultiplayerFromNativePauseMenu();
+                    else
+                        OpenMultiplayerFromNativeMainMenu();
                     QueueCoopHudFeedback(m_sessionStatus, 5.0f);
                 }
             }
