@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 class CoopChat final
 {
@@ -25,11 +26,18 @@ public:
         std::string text;
     };
 
+    struct DisplayLine
+    {
+        std::string username;
+        std::string text;
+    };
+
     void SetDatagramSender(DatagramSender sender);
     void SetIdentity(uint64_t accountToken, const std::string& username);
     void SetConnected(bool connected);
     void Tick(float frameTime, float nowSeconds);
     HudState BuildHudState(float nowSeconds) const;
+    std::vector<DisplayLine> GetRecentLines(size_t maxLines = 32) const;
     bool HandleNativeWindowMessage(unsigned message, uint64_t wParam, int64_t lParam);
     bool SendText(const std::string& text);
     bool CanAcceptTextPacket(const CoopProtocol::TextChatPacket& packet) const;

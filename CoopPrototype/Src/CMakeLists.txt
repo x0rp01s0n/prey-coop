@@ -77,6 +77,9 @@ set(SOURCE_FILES
 	CoopNativeSaveStoreApi.h
 	CoopNativeSaveXmlPatch.cpp
 	CoopNativeSaveXmlPatch.h
+	CoopNetConfig.h
+	CoopNetTransport.cpp
+	CoopNetTransport.h
 	NullUi.cpp
 	NullUi.h
     CoopPlayerSidecar.cpp
@@ -128,8 +131,10 @@ if(COOP_ESCROW_NATIVE_TEST_CONTROLS)
 endif()
 target_link_libraries(${MOD_NAME}
 	CommonMod
+	coopnet
 	ole32
 	shell32
+	winhttp
 	ws2_32
 )
 target_link_options(${MOD_NAME} PRIVATE "/MAP:$<TARGET_FILE_DIR:${MOD_NAME}>/$<TARGET_FILE_BASE_NAME:${MOD_NAME}>.map")

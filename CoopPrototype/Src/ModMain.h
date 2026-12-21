@@ -26,6 +26,7 @@
 #include "CoopNetworkTelemetry.h"
 #include "CoopCoverageDiscovery.h"
 #include "CoopIdentityConfig.h"
+#include "CoopNetTransport.h"
 #include "CoopRuntimeExtractor.h"
 #include "CoopNativeSideBlob.h"
 #include "CoopNativeFragmentPayload.h"
@@ -94,6 +95,7 @@ class ArkTimeScaleManager;
 class CArkUIHUD;
 class ArkLauncherMenu;
 class ArkPauseMenu;
+class ArkUIOptionMenu;
 struct IUIElement;
 class CArkItem;
 class CArkBreakable;
@@ -213,6 +215,7 @@ public:
     void HideSpawnedEntitiesForLevelMismatch(const char* reason);
     void StartHost();
     void StartClient();
+    void StartClientRoom(const std::string& roomCode);
     void StopNetwork();
     bool ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stage);
     bool HasActiveNetworkForTransformHook() const { return m_networkMode != CoopNetworkMode::Off; }
@@ -1493,6 +1496,20 @@ private:
         bool weaponVisualZeroG = false;
         bool downed = false;
         bool sessionReady = false;
+        EntityEffects::CEffectsController muzzleEffects;
+        EntityId muzzleEffectEntityId = INVALID_ENTITYID;
+        std::vector<unsigned> muzzleEffectIds;
+        float muzzleEffectSeconds = 0.0f;
+        float muzzleEffectEmitSeconds = 0.0f;
+        bool muzzleEffectKillOnClear = false;
+        uint16_t lastPoseFireSerial = 0;
+        uint16_t lastPoseReloadSerial = 0;
+        uint16_t lastPoseMeleeSerial = 0;
+        uint16_t lastPoseSwitchSerial = 0;
+        uint16_t lastPosePsiSerial = 0;
+        uint16_t lastPosePsiImpactSerial = 0;
+        float poseFireCooldownSeconds = 0.0f;
+        bool poseMimicActive = false;
     };
 
     struct ServerBrowserEntry
@@ -1511,6 +1528,9 @@ private:
         int pingMs = -1;
         bool passworded = false;
         bool favorite = false;
+        bool isCoopNetOnline = false;
+        std::string roomCode;
+        std::string description;
     };
 
     enum class LivePropLeasePhase : uint8_t
@@ -1850,6 +1870,12 @@ public:
     bool ShouldSuppressDefocusedNativePauseMenu() const;
     bool HandleFocusedNativePauseMultiplayerInput(const SInputEvent& event);
     void CloseMultiplayerUi(const char* reason);
+    bool IsClientWaitingInHostMainMenuLobby() const;
+    bool OpenNativeOptionsFromMultiplayerUi();
+    void OnNativeLauncherOptionMenuClosed();
+    void SetLauncherMenuInstance(ArkLauncherMenu* menu);
+    void ClearLauncherMenuInstance(ArkLauncherMenu* menu);
+    void SetNativeOptionMenuInstance(ArkUIOptionMenu* menu);
     void OnLocalNpcPerformedNoticeChanged(ArkNpc* npc, uint64_t npcGuid, bool performedNotice, const char* reason);
     uint64_t m_lastActiveStoryConversationId = 0;
 
@@ -1920,6 +1946,16 @@ private:
     bool BuildSaveTransferPacket(CoopProtocol::SaveTransferPacket& packet, CoopProtocol::SaveTransferCommand command, uint32_t transferId);
     bool BuildPlayerStateTransferPacket(CoopProtocol::PlayerStateTransferPacket& packet, CoopProtocol::PlayerStateTransferCommand command, uint32_t transferId);
     bool BuildAreaJournalTransferPacket(CoopProtocol::AreaJournalTransferPacket& packet, CoopProtocol::AreaJournalTransferCommand command, uint32_t transferId);
+    bool ResolveClientTargetEndpoint(uint32_t& outAddress, uint16_t& outPort) const;
+    void StartCoopNetHostSessionIfEnabled();
+    void StartCoopNetClientSession();
+    void TickCoopNetSession();
+    void HandleCoopNetSessionEvent(const coopnet_event_t& event);
+    void RefreshCoopNetBrowser(bool force = false);
+    void TickCoopNetBrowser();
+    std::string BuildOnlineRoomDescription() const;
+    std::string FormatDisplayRoomCode(const std::string& code) const;
+    std::string BuildCoopNetStatusToken() const;
     bool SendPacketTo(const void* packet, int packetSize, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendChatDatagram(const void* packet, int packetSize, const char* failurePrefix);
     void InitializeChat();
@@ -1929,6 +1965,7 @@ private:
     bool IsChatInputOpen() const;
     std::string BuildChatTelemetry() const;
     bool SendChatTextCommand(const std::string& text);
+    std::vector<std::pair<std::string, std::string>> GetRecentChatLines(size_t maxLines = 40) const;
     void ResetChat();
     void RemoveChatSender(uint64_t accountToken);
     bool CanAcceptChatTextPacket(const CoopProtocol::TextChatPacket& packet) const;
@@ -2604,6 +2641,30 @@ private:
     void TickRemoteThermalTrapMarkers(float frameTime);
     bool TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* worldAimDirection, const char* reason);
     void ClearProxyWeaponMuzzleEffects(const char* reason);
+    void ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, const char* reason);
+    bool TriggerAdditionalProxyWeaponMuzzleEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        uint32_t weaponClass,
+        const Vec3* worldAimDirection,
+        const char* reason);
+    bool TriggerAdditionalProxyParticleEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        const char* effectName,
+        const Vec3& offset,
+        const Vec3& direction,
+        float duration,
+        float scale,
+        const char* reason,
+        bool clearExisting = true);
+    bool TriggerAdditionalProxyPsiCastEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        uint16_t psiFxKind,
+        int psiPower,
+        const Vec3* worldAimDirection,
+        const char* reason);
     void TickProxyWeaponMuzzleEffects(float frameTime);
     bool DebugProxyWeaponVisualCommand(const std::vector<std::string>& args, std::string& detail);
     bool DebugWorldParticleCommand(const std::vector<std::string>& args, std::string& detail);
@@ -3163,8 +3224,38 @@ private:
     std::string m_joinPassword;
     std::string m_serverPassword;
     std::string m_serverName = "Prey Multiplayer";
+    std::string m_serverDescription;
+    std::string m_friendTokenInput;
+    std::string m_friendNameInput;
+    std::string m_joinRoomCodeInput;
+    std::string m_joinRoomCode;
+    std::string m_activeRoomCode;
     std::string m_serverSearch;
     std::string m_serverAllowlist;
+    CoopNetTransport::EndpointResolver m_coopNetResolver;
+    CoopNetTransport::ClientWrapper m_coopNetSession;
+    CoopNetTransport::ClientWrapper m_coopNetBrowser;
+    bool m_onlineCoopAccepted = false;
+    bool m_censorRoomCode = false;
+    bool m_hostOnlineCoopNet = false;
+    bool m_hostOnlinePublic = false;
+    bool m_hostCoopNetPendingStart = false;
+    bool m_hostCoopNetRoomPending = false;
+    bool m_hasPublishedRoomMetadata = false;
+    int m_lastPublishedRoomMaxPlayers = 0;
+    bool m_lastPublishedRoomPublic = false;
+    std::string m_lastPublishedRoomName;
+    std::string m_lastPublishedRoomDescription;
+    bool m_passwordPromptPending = false;
+    bool m_passwordPromptUsesCoopNet = false;
+    std::string m_passwordPromptRoomCode;
+    std::string m_passwordPromptError;
+    bool m_clientUsesCoopNet = false;
+    bool m_coopNetClientPendingStart = false;
+    bool m_coopNetClientJoinPending = false;
+    bool m_coopNetClientJoined = false;
+    bool m_coopNetBrowserRefreshPending = false;
+    coopnet_conn_state_t m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
     std::string m_networkStatus = "offline";
     std::string m_sessionStatus = "not connected";
     std::string m_lastRouteKind = "-";
@@ -4858,6 +4949,8 @@ private:
     EntityId m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     std::vector<unsigned> m_proxyWeaponMuzzleEffectIds;
     float m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    float m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    bool m_proxyWeaponMuzzleEffectKillOnClear = false;
     std::string m_lastProxyWeaponMuzzleEvent = "-";
     struct PendingWorldParticleEffect
     {
@@ -5108,6 +5201,11 @@ private:
     bool m_multiplayerRestoreChairloaderGuiOnClose = false;
     bool m_multiplayerOpenedFromNativeMainMenu = false;
     bool m_multiplayerOpenedFromNativePauseMenu = false;
+    ArkLauncherMenu* m_launcherMenu = nullptr;
+    ArkUIOptionMenu* m_nativeOptionMenu = nullptr;
+    bool m_multiplayerInNativeOptions = false;
+    bool m_wasClientWaitingInHostMainMenuLobby = false;
+    std::string m_lobbyChatInput;
     bool m_nativePauseMultiplayerFocused = false;
     bool m_multiplayerUiFocusPrimaryOnOpen = false;
     bool m_multiplayerLeaveRequested = false;

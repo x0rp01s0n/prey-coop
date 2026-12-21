@@ -105,6 +105,29 @@ std::string CoopIdentityConfig::GenerateUuid()
     return text;
 }
 
+bool CoopIdentityConfig::ParseAccountTokenOrId(const std::string& input, uint64_t& outToken)
+{
+    std::string trimmed = TrimPrintable(input, 128);
+    if (trimmed.empty())
+        return false;
+
+    char* end = nullptr;
+    const uint64_t parsed = std::strtoull(trimmed.c_str(), &end, 0);
+    if (end && *end == '\0' && parsed != 0)
+    {
+        outToken = parsed;
+        return true;
+    }
+
+    if (IsValidAccountId(trimmed))
+    {
+        outToken = ComputeAccountToken(trimmed);
+        return outToken != 0;
+    }
+
+    return false;
+}
+
 bool CoopIdentityConfig::IsValidAccountId(const std::string& value)
 {
     if (value.size() < 8 || value.size() > 128)
@@ -132,6 +155,7 @@ bool CoopIdentityConfig::ValidateAndNormalize(std::string& reason)
     m_data.serverName = TrimPrintable(m_data.serverName, 47);
     if (m_data.serverName.empty())
         m_data.serverName = "Prey Multiplayer";
+    m_data.serverDescription = TrimPrintable(m_data.serverDescription, 100);
     m_data.maxPlayers = static_cast<uint16_t>(std::clamp<unsigned>(m_data.maxPlayers, 2, 16));
     m_data.serverAccessMode = static_cast<uint16_t>(std::min<unsigned>(m_data.serverAccessMode, 3));
     m_data.serverPassword = TrimPrintable(m_data.serverPassword, 95);
@@ -162,6 +186,30 @@ bool CoopIdentityConfig::ValidateAndNormalize(std::string& reason)
     };
     normalizeBookmarks(m_data.favoriteServers, 32);
     normalizeBookmarks(m_data.recentServers, 16);
+    {
+        std::vector<CoopFriendEntry> normalizedFriends;
+        normalizedFriends.reserve(std::min<size_t>(m_data.friends.size(), 128));
+        for (CoopFriendEntry friendEntry : m_data.friends)
+        {
+            if (friendEntry.accountToken == 0)
+                continue;
+            friendEntry.name = TrimPrintable(std::move(friendEntry.name), 31);
+            if (friendEntry.name.empty())
+                friendEntry.name = "Friend";
+            const bool duplicate = std::any_of(
+                normalizedFriends.begin(),
+                normalizedFriends.end(),
+                [&](const CoopFriendEntry& existing)
+                {
+                    return existing.accountToken == friendEntry.accountToken;
+                });
+            if (!duplicate)
+                normalizedFriends.push_back(std::move(friendEntry));
+            if (normalizedFriends.size() >= 128)
+                break;
+        }
+        m_data.friends = std::move(normalizedFriends);
+    }
     if (m_data.schemaVersion == 0 || m_data.schemaVersion > kCurrentSchemaVersion)
     {
         reason = "unsupported schema";
@@ -221,11 +269,16 @@ bool CoopIdentityConfig::LoadExisting()
     loaded.networkPort = static_cast<uint16_t>(std::clamp(port, 1u, 65535u));
     loaded.showRemoteNameplate = ReadBoolAttribute(ui, "showRemoteNameplate", true);
     loaded.showCoopHud = ReadBoolAttribute(ui, "showCoopHud", true);
+    loaded.censorRoomCode = ReadBoolAttribute(ui, "censorRoomCode", false);
     loaded.verboseDiagnostics = ReadBoolAttribute(diagnostics, "verbose", false);
     loaded.friendlyFire = ReadBoolAttribute(gameplay, "friendlyFire", false);
     loaded.serverName = hosting.attribute("serverName").as_string("Prey Multiplayer");
     loaded.maxPlayers = static_cast<uint16_t>(std::clamp(hosting.attribute("maxPlayers").as_uint(4), 2u, 16u));
     loaded.lanVisible = ReadBoolAttribute(hosting, "lanVisible", true);
+    loaded.onlineCoopAccepted = ReadBoolAttribute(network, "onlineCoopAccepted", false);
+    loaded.hostOnlineLobby = ReadBoolAttribute(hosting, "onlineLobby", false);
+    loaded.hostOnlinePublic = ReadBoolAttribute(hosting, "onlinePublic", false);
+    loaded.serverDescription = hosting.attribute("description").as_string();
     loaded.serverAccessMode = static_cast<uint16_t>(std::min(hosting.attribute("accessMode").as_uint(0), 3u));
     loaded.serverPassword = hosting.attribute("password").as_string();
     loaded.serverAllowlist = hosting.attribute("allowlist").as_string();
@@ -242,6 +295,17 @@ bool CoopIdentityConfig::LoadExisting()
     };
     loadBookmarks(root.child("Favorites"), loaded.favoriteServers);
     loadBookmarks(root.child("RecentServers"), loaded.recentServers);
+    for (const pugi::xml_node friendNode : root.child("Friends").children("Friend"))
+    {
+        uint64_t token = 0;
+        if (ParseAccountTokenOrId(friendNode.attribute("token").as_string(), token))
+        {
+            CoopFriendEntry entry;
+            entry.accountToken = token;
+            entry.name = friendNode.attribute("name").as_string("Friend");
+            loaded.friends.push_back(std::move(entry));
+        }
+    }
 
     m_data = std::move(loaded);
     std::string reason;
@@ -360,9 +424,11 @@ bool CoopIdentityConfig::Save()
     pugi::xml_node network = root.append_child("Network");
     network.append_attribute("lastAddress").set_value(m_data.lastAddress.c_str());
     network.append_attribute("port").set_value(m_data.networkPort);
+    network.append_attribute("onlineCoopAccepted").set_value(m_data.onlineCoopAccepted);
     pugi::xml_node ui = root.append_child("Ui");
     ui.append_attribute("showRemoteNameplate").set_value(m_data.showRemoteNameplate);
     ui.append_attribute("showCoopHud").set_value(m_data.showCoopHud);
+    ui.append_attribute("censorRoomCode").set_value(m_data.censorRoomCode);
     pugi::xml_node diagnostics = root.append_child("Diagnostics");
     diagnostics.append_attribute("verbose").set_value(m_data.verboseDiagnostics);
     pugi::xml_node gameplay = root.append_child("Gameplay");
@@ -371,6 +437,9 @@ bool CoopIdentityConfig::Save()
     hosting.append_attribute("serverName").set_value(m_data.serverName.c_str());
     hosting.append_attribute("maxPlayers").set_value(m_data.maxPlayers);
     hosting.append_attribute("lanVisible").set_value(m_data.lanVisible);
+    hosting.append_attribute("onlineLobby").set_value(m_data.hostOnlineLobby);
+    hosting.append_attribute("onlinePublic").set_value(m_data.hostOnlinePublic);
+    hosting.append_attribute("description").set_value(m_data.serverDescription.c_str());
     hosting.append_attribute("accessMode").set_value(m_data.serverAccessMode);
     hosting.append_attribute("password").set_value(m_data.serverPassword.c_str());
     hosting.append_attribute("allowlist").set_value(m_data.serverAllowlist.c_str());
@@ -386,6 +455,19 @@ bool CoopIdentityConfig::Save()
     };
     saveBookmarks(root.append_child("Favorites"), m_data.favoriteServers);
     saveBookmarks(root.append_child("RecentServers"), m_data.recentServers);
+    pugi::xml_node friendsNode = root.append_child("Friends");
+    for (const CoopFriendEntry& friendEntry : m_data.friends)
+    {
+        char tokenHex[32] = {};
+        std::snprintf(
+            tokenHex,
+            sizeof(tokenHex),
+            "0x%016llX",
+            static_cast<unsigned long long>(friendEntry.accountToken));
+        pugi::xml_node friendNode = friendsNode.append_child("Friend");
+        friendNode.append_attribute("token").set_value(tokenHex);
+        friendNode.append_attribute("name").set_value(friendEntry.name.c_str());
+    }
 
     std::filesystem::path tempPath = m_path;
     tempPath += ".tmp";
