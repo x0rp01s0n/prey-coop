@@ -16046,103 +16046,148 @@ static void CEntitySystem_OnEntityEvent_TransitionListenerGuard_Hook(
     SEntityEvent& event)
 {
     const EntityId entityId = entity ? entity->m_nID : INVALID_ENTITYID;
-    if (gMod &&
-        gMod->IsRuntimeTransitionCleanupPrepared() &&
-        event.event == ENTITY_EVENT_DONE &&
+    if (event.event == ENTITY_EVENT_DONE &&
         entityId != INVALID_ENTITYID &&
-        entitySystem &&
-        entitySystem->m_eventListenerBeingProcessedRefCount == 0)
+        entitySystem)
     {
         // Entity proxies/components have already received DONE. Inventory
-        // listeners can invalidate themselves there while leaving their raw
-        // CEntitySystem registration behind; remove only those dead entries
-        // immediately before the native raw-listener loop dereferences them.
+        // listeners can invalidate themselves there or during level unload/reset
+        // while leaving their raw CEntitySystem registration behind; prune or
+        // null out dead entries immediately before the native raw-listener loop
+        // dereferences them.
         auto& listeners = entitySystem->m_eventListeners[ENTITY_EVENT_DONE];
         auto range = listeners.equal_range(entityId);
-        uint32_t pruned = 0;
-        static const std::array<std::uintptr_t, 4> purecallAddresses = []()
+        if (range.first != range.second)
         {
-            std::array<std::uintptr_t, 4> addresses{};
-            constexpr const char* modules[] = {
-                "vcruntime140.dll",
-                "ucrtbase.dll",
-                "msvcrt.dll",
-                "api-ms-win-crt-runtime-l1-1-0.dll",
-            };
-            for (size_t i = 0; i < addresses.size(); ++i)
+            const bool canErase = entitySystem->m_eventListenerBeingProcessedRefCount == 0;
+            uint32_t pruned = 0;
+            uint32_t nulled = 0;
+            static const std::array<std::uintptr_t, 4> purecallAddresses = []()
             {
-                const HMODULE runtime = GetModuleHandleA(modules[i]);
-                addresses[i] = reinterpret_cast<std::uintptr_t>(
-                    runtime ? GetProcAddress(runtime, "_purecall") : nullptr);
-            }
-            return addresses;
-        }();
-        for (auto it = range.first; it != range.second;)
-        {
-            IEntityEventListener* listener = it->second;
-            const void* vtableAddress = nullptr;
-            const void* callback = nullptr;
-            bool callable =
-                listener &&
-                IsLikelyRuntimeCppObject(listener) &&
-                TryReadRuntimeValue(
-                    reinterpret_cast<const void* const*>(listener),
-                    vtableAddress) &&
-                vtableAddress &&
-                TryReadRuntimeValue(
-                    reinterpret_cast<const void* const*>(vtableAddress) + 1,
-                    callback) &&
-                callback &&
-                CoopRuntimeGuards::IsExecutableRuntimePointer(callback);
-            if (callable)
-            {
-                const auto isKnownPurecall = [](const void* target)
-                {
-                    const auto address = reinterpret_cast<std::uintptr_t>(target);
-                    return address != 0 &&
-                        std::find(purecallAddresses.begin(), purecallAddresses.end(), address) !=
-                            purecallAddresses.end();
+                std::array<std::uintptr_t, 4> addresses{};
+                constexpr const char* modules[] = {
+                    "vcruntime140.dll",
+                    "ucrtbase.dll",
+                    "msvcrt.dll",
+                    "api-ms-win-crt-runtime-l1-1-0.dll",
                 };
-
-                bool purecallTarget = isKnownPurecall(callback);
-                uint16_t thunkOpcode = 0;
-                int32_t thunkDisplacement = 0;
-                if (!purecallTarget &&
-                    TryReadRuntimeValue(reinterpret_cast<const uint16_t*>(callback), thunkOpcode) &&
-                    thunkOpcode == 0x25ff &&
-                    TryReadRuntimeValue(
-                        reinterpret_cast<const int32_t*>(
-                            reinterpret_cast<const std::byte*>(callback) + sizeof(uint16_t)),
-                        thunkDisplacement))
+                for (size_t i = 0; i < addresses.size(); ++i)
                 {
-                    const auto* importSlot =
-                        reinterpret_cast<const std::byte*>(callback) + 6 + thunkDisplacement;
-                    const void* importTarget = nullptr;
-                    if (TryReadRuntimeValue(
-                            reinterpret_cast<const void* const*>(importSlot),
-                            importTarget))
+                    const HMODULE runtime = GetModuleHandleA(modules[i]);
+                    addresses[i] = reinterpret_cast<std::uintptr_t>(
+                        runtime ? GetProcAddress(runtime, "_purecall") : nullptr);
+                }
+                return addresses;
+            }();
+            const auto isKnownPurecall = [](const void* target)
+            {
+                const auto address = reinterpret_cast<std::uintptr_t>(target);
+                return address != 0 &&
+                    std::find(purecallAddresses.begin(), purecallAddresses.end(), address) !=
+                        purecallAddresses.end();
+            };
+            const auto resolvesToPurecall = [&](const void* entry)
+            {
+                const std::byte* cursor = reinterpret_cast<const std::byte*>(entry);
+                for (int hop = 0; hop <= 2; ++hop)
+                {
+                    if (!cursor || !CoopRuntimeGuards::IsExecutableRuntimePointer(cursor))
+                        return false;
+                    if (isKnownPurecall(cursor))
+                        return true;
+
+                    uint8_t opcode = 0;
+                    int32_t relDisp = 0;
+                    if (hop < 2 &&
+                        TryReadRuntimeValue(reinterpret_cast<const uint8_t*>(cursor), opcode) &&
+                        opcode == 0xE9 &&
+                        TryReadRuntimeValue(
+                            reinterpret_cast<const int32_t*>(cursor + 1),
+                            relDisp))
                     {
-                        purecallTarget = isKnownPurecall(importTarget);
+                        cursor = cursor + 5 + relDisp;
+                        continue;
+                    }
+
+                    uint16_t thunkOpcode = 0;
+                    int32_t thunkDisplacement = 0;
+                    if (TryReadRuntimeValue(reinterpret_cast<const uint16_t*>(cursor), thunkOpcode) &&
+                        thunkOpcode == 0x25ff &&
+                        TryReadRuntimeValue(
+                            reinterpret_cast<const int32_t*>(cursor + sizeof(uint16_t)),
+                            thunkDisplacement))
+                    {
+                        const auto* importSlot = cursor + 6 + thunkDisplacement;
+                        const void* importTarget = nullptr;
+                        if (TryReadRuntimeValue(
+                                reinterpret_cast<const void* const*>(importSlot),
+                                importTarget))
+                        {
+                            return isKnownPurecall(importTarget);
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            };
+            for (auto it = range.first; it != range.second;)
+            {
+                IEntityEventListener* listener = it->second;
+                if (!listener)
+                {
+                    if (canErase)
+                        it = listeners.erase(it);
+                    else
+                        ++it;
+                    continue;
+                }
+                const void* vtableAddress = nullptr;
+                const void* callback = nullptr;
+                bool callable =
+                    IsLikelyRuntimeCppObject(listener) &&
+                    TryReadRuntimeValue(
+                        reinterpret_cast<const void* const*>(listener),
+                        vtableAddress) &&
+                    vtableAddress &&
+                    TryReadRuntimeValue(
+                        reinterpret_cast<const void* const*>(vtableAddress) + 1,
+                        callback) &&
+                    callback &&
+                    CoopRuntimeGuards::IsExecutableRuntimePointer(callback);
+                if (callable)
+                    callable = !resolvesToPurecall(callback);
+                if (!callable)
+                {
+                    if (canErase)
+                    {
+                        it = listeners.erase(it);
+                        ++pruned;
+                    }
+                    else
+                    {
+                        // PreyDll.dll CEntitySystem::OnEntityEvent null-checks listener before dispatch.
+                        it->second = nullptr;
+                        ++nulled;
+                        ++it;
                     }
                 }
-                callable = !purecallTarget;
+                else
+                {
+                    ++it;
+                }
             }
-            if (!callable)
+            if (pruned != 0 || nulled != 0)
             {
-                it = listeners.erase(it);
-                ++pruned;
+                LogCoop(
+                    "pruned invalid native DONE listener before raw dispatch count=" +
+                    std::to_string(pruned) +
+                    " nulled=" +
+                    std::to_string(nulled) +
+                    " reentrant=" +
+                    std::to_string(canErase ? 0 : 1) +
+                    " entity=" +
+                    std::to_string(entityId));
             }
-            else
-            {
-                ++it;
-            }
-        }
-        if (pruned != 0)
-        {
-            LogCoop(
-                "pruned invalid native DONE listener before raw dispatch count=" +
-                std::to_string(pruned) +
-                " entity=" + std::to_string(entityId));
         }
     }
 
