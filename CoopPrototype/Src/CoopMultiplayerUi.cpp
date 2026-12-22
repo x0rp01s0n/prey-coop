@@ -566,6 +566,52 @@ void ModMain::DrawMultiplayerUi()
             ImGui::Separator();
             ImGui::Spacing();
         }
+        const auto joinBrowserEntry = [&](const ServerBrowserEntry& target)
+        {
+            if (target.isCoopNetOnline)
+            {
+                m_lastUiNetworkMode = CoopNetworkMode::Client;
+                StartClientRoom(target.roomCode);
+            }
+            else
+            {
+                const std::string targetAddress = FormatIpv4(target.address);
+                m_hostAddress = targetAddress;
+                m_networkPort = target.port;
+                identity.recentServers.erase(
+                    std::remove_if(identity.recentServers.begin(), identity.recentServers.end(), [&](const CoopServerBookmark& bookmark)
+                    {
+                        return BookmarkMatches(bookmark, targetAddress, target.port);
+                    }),
+                    identity.recentServers.end());
+                identity.recentServers.insert(identity.recentServers.begin(), {target.serverName, targetAddress, target.port});
+                if (identity.recentServers.size() > 16)
+                    identity.recentServers.resize(16);
+                SavePersistentConfig("join server browser");
+                m_lastUiNetworkMode = CoopNetworkMode::Client;
+                m_clientUsesCoopNet = false;
+                StartClient();
+            }
+        };
+        const auto toggleFavoriteEntry = [&](ServerBrowserEntry& target)
+        {
+            const std::string targetAddress = FormatIpv4(target.address);
+            const bool isFavorite = std::any_of(identity.favoriteServers.begin(), identity.favoriteServers.end(), [&](const CoopServerBookmark& bookmark)
+            {
+                return BookmarkMatches(bookmark, targetAddress, target.port);
+            });
+            identity.favoriteServers.erase(
+                std::remove_if(identity.favoriteServers.begin(), identity.favoriteServers.end(), [&](const CoopServerBookmark& bookmark)
+                {
+                    return BookmarkMatches(bookmark, targetAddress, target.port);
+                }),
+                identity.favoriteServers.end());
+            if (!isFavorite)
+                identity.favoriteServers.push_back({target.serverName, targetAddress, target.port});
+            target.favorite = !isFavorite;
+            SavePersistentConfig("server favorite");
+        };
+
         int visibleServers = 0;
         for (size_t index = 0; index < m_serverBrowserEntries.size(); ++index)
         {
@@ -585,24 +631,85 @@ void ModMain::DrawMultiplayerUi()
             }
             ++visibleServers;
             const bool selected = m_selectedServerIndex == static_cast<int>(index);
+            const float rowH = std::max(C(66.0f), ImGui::GetTextLineHeight() * 2.0f + C(26.0f));
+            const float btnH = BtnHeight(34.0f);
+            const float joinW = BtnWidth("JOIN", 74.0f, 22.0f);
+            const float favW = entry.isCoopNetOnline ? 0.0f : BtnWidth("UNFAV", 74.0f, 20.0f);
+            const float actionGap = S(8.0f);
+            const float actionsTotalW = joinW + (favW > 0.0f ? (actionGap + favW) : 0.0f) + S(10.0f);
+            const float popColW = std::max(BtnWidth("OFFLINE", 64.0f, 12.0f), BtnWidth("LOCKED", 64.0f, 12.0f));
+            const float selectableW = std::max(S(160.0f), ImGui::GetContentRegionAvail().x - actionsTotalW);
+
+            const bool serverOnline = entry.lastSeenTime >= 0.0f && entry.modBuild == CoopProtocol::kModBuild;
+            const bool onlineConsentBlocked = entry.isCoopNetOnline && !m_onlineCoopAccepted;
+            const bool serverFull = entry.maxPlayers > 0 && entry.playerCount >= entry.maxPlayers;
+            const bool canJoin = offline && serverOnline && !onlineConsentBlocked && !serverFull;
+
             ImGui::PushID(static_cast<int>(index));
-            const bool serverPressed = ImGui::Selectable("##server_row", selected, 0, ImVec2(0.0f, C(64.0f)));
+            const float rowStartY = ImGui::GetCursorPosY();
+            const bool serverPressed = ImGui::Selectable("##server_row", selected, 0, ImVec2(selectableW, rowH));
+            const float nextRowY = ImGui::GetCursorPosY();
             trackUiItem("server_row_" + std::to_string(index));
             if (serverPressed)
                 m_selectedServerIndex = static_cast<int>(index);
+            const bool doubleClickJoin =
+                canJoin && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left);
             const ImVec2 rowMin = ImGui::GetItemRectMin();
+            const ImVec2 rowMax = ImGui::GetItemRectMax();
+            const float popX = std::max(rowMin.x + S(120.0f), rowMax.x - popColW - S(6.0f));
             ImDrawList* draw = ImGui::GetWindowDrawList();
+            draw->PushClipRect(rowMin, ImVec2(popX - S(6.0f), rowMax.y), true);
             draw->AddText(ImVec2(rowMin.x + S(14.0f), rowMin.y + C(8.0f)), IM_COL32(235, 239, 236, 255), entry.serverName.empty() ? "Unnamed server" : entry.serverName.c_str());
             const std::string endpoint = entry.isCoopNetOnline
                 ? ("[ONLINE] " + entry.roomCode)
                 : (address + ":" + std::to_string(entry.port));
             draw->AddText(ImVec2(rowMin.x + S(14.0f), rowMin.y + C(34.0f)), entry.isCoopNetOnline ? IM_COL32(112, 219, 148, 255) : IM_COL32(137, 177, 180, 255), endpoint.c_str());
+            draw->PopClipRect();
             const std::string population = entry.maxPlayers > 0
                 ? std::to_string(entry.playerCount) + "/" + std::to_string(entry.maxPlayers)
                 : "OFFLINE";
-            draw->AddText(ImVec2(ImGui::GetItemRectMax().x - C(82.0f), rowMin.y + C(8.0f)), IM_COL32(218, 165, 82, 255), population.c_str());
+            draw->AddText(ImVec2(popX, rowMin.y + C(8.0f)), IM_COL32(218, 165, 82, 255), population.c_str());
             if (entry.passworded)
-                draw->AddText(ImVec2(ImGui::GetItemRectMax().x - C(82.0f), rowMin.y + C(34.0f)), IM_COL32(194, 204, 204, 255), "LOCKED");
+                draw->AddText(ImVec2(popX, rowMin.y + C(34.0f)), IM_COL32(194, 204, 204, 255), "LOCKED");
+
+            const float btnY = rowStartY + std::max(0.0f, (rowH - btnH) * 0.5f);
+            ImGui::SameLine(0.0f, S(8.0f));
+            ImGui::SetCursorPosY(btnY);
+            ImGui::BeginDisabled(!canJoin);
+            if (canJoin)
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.44f, 0.46f, 1.0f));
+            const bool joinPressed = ImGui::Button("JOIN", ImVec2(joinW, btnH));
+            if (canJoin)
+                ImGui::PopStyleColor();
+            trackUiItem("server_row_join_" + std::to_string(index));
+            ImGui::EndDisabled();
+
+            bool favPressed = false;
+            if (!entry.isCoopNetOnline)
+            {
+                ImGui::SameLine(0.0f, actionGap);
+                ImGui::SetCursorPosY(btnY);
+                const bool isFavorite = std::any_of(identity.favoriteServers.begin(), identity.favoriteServers.end(), [&](const CoopServerBookmark& bookmark)
+                {
+                    return BookmarkMatches(bookmark, address, entry.port);
+                });
+                favPressed = ImGui::Button(isFavorite ? "UNFAV" : "FAV", ImVec2(favW, btnH));
+                trackUiItem("server_row_fav_" + std::to_string(index));
+            }
+
+            if (joinPressed || doubleClickJoin)
+            {
+                m_selectedServerIndex = static_cast<int>(index);
+                joinBrowserEntry(entry);
+            }
+            else if (favPressed)
+            {
+                m_selectedServerIndex = static_cast<int>(index);
+                toggleFavoriteEntry(entry);
+            }
+
+            ImGui::SetCursorPosY(nextRowY);
+            ImGui::Dummy(ImVec2(0.0f, 0.0f));
             ImGui::PopID();
         }
         if (visibleServers == 0 && (m_onlineCoopAccepted || (m_serverBrowserFilter != 0 && m_serverBrowserFilter != 1)))
@@ -642,6 +749,7 @@ void ModMain::DrawMultiplayerUi()
             ImGui::Spacing();
             if (selected->passworded)
             {
+                ImGui::TextDisabled("PASSWORD (OPTIONAL)");
                 ImGui::SetNextItemWidth(-1.0f);
                 ImGui::InputText("##join_password", &m_joinPassword, ImGuiInputTextFlags_Password);
                 trackUiItem("join_password");
@@ -660,60 +768,7 @@ void ModMain::DrawMultiplayerUi()
                 }
                 trackUiItem("online_coop_accept_details");
             }
-            const bool serverOnline = selected->lastSeenTime >= 0.0f && selected->modBuild == CoopProtocol::kModBuild;
-            const bool onlineConsentBlocked = selected->isCoopNetOnline && !m_onlineCoopAccepted;
-            ImGui::BeginDisabled(!offline || !serverOnline || onlineConsentBlocked || (selected->maxPlayers > 0 && selected->playerCount >= selected->maxPlayers));
-            if (focusTabPrimaryCommand && offline)
-                ImGui::SetKeyboardFocusHere();
-            const bool joinPressed = ImGui::Button("JOIN SERVER", ImVec2(-1.0f, BtnHeight(38.0f)));
-            trackUiItem("join_server");
-            if (joinPressed)
-            {
-                if (selected->isCoopNetOnline)
-                {
-                    m_lastUiNetworkMode = CoopNetworkMode::Client;
-                    StartClientRoom(selected->roomCode);
-                }
-                else
-                {
-                    m_hostAddress = address;
-                    m_networkPort = selected->port;
-                    identity.recentServers.erase(
-                        std::remove_if(identity.recentServers.begin(), identity.recentServers.end(), [&](const CoopServerBookmark& bookmark)
-                        {
-                            return BookmarkMatches(bookmark, address, selected->port);
-                        }),
-                        identity.recentServers.end());
-                    identity.recentServers.insert(identity.recentServers.begin(), {selected->serverName, address, selected->port});
-                    if (identity.recentServers.size() > 16)
-                        identity.recentServers.resize(16);
-                    SavePersistentConfig("join server browser");
-                    m_lastUiNetworkMode = CoopNetworkMode::Client;
-                    m_clientUsesCoopNet = false;
-                    StartClient();
-                }
-            }
-            ImGui::EndDisabled();
-
-            const bool favorite = std::any_of(identity.favoriteServers.begin(), identity.favoriteServers.end(), [&](const CoopServerBookmark& bookmark)
-            {
-                return BookmarkMatches(bookmark, address, selected->port);
-            });
-            const bool favoritePressed = ImGui::Button(favorite ? "REMOVE FAVORITE" : "ADD FAVORITE", ImVec2(-1.0f, BtnHeight(32.0f)));
-            trackUiItem("server_favorite");
-            if (favoritePressed)
-            {
-                identity.favoriteServers.erase(
-                    std::remove_if(identity.favoriteServers.begin(), identity.favoriteServers.end(), [&](const CoopServerBookmark& bookmark)
-                    {
-                        return BookmarkMatches(bookmark, address, selected->port);
-                    }),
-                    identity.favoriteServers.end());
-                if (!favorite)
-                    identity.favoriteServers.push_back({selected->serverName, address, selected->port});
-                selected->favorite = !favorite;
-                SavePersistentConfig("server favorite");
-            }
+            ImGui::TextDisabled("Click JOIN on a server row to connect.");
         }
         else
         {
@@ -721,6 +776,8 @@ void ModMain::DrawMultiplayerUi()
         }
 
         ImGui::SetCursorPosY(std::max(ImGui::GetCursorPosY(), ImGui::GetWindowHeight() - C(265.0f)));
+        ImGui::Separator();
+        ImGui::Spacing();
         DrawSectionLabel("JOIN BY ROOM CODE");
         const float joinCodeBtnW = BtnWidth("JOIN CODE", 104.0f, 22.0f);
         ImGui::SetNextItemWidth(-(joinCodeBtnW + S(8.0f)));
