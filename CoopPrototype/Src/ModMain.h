@@ -1867,6 +1867,9 @@ public:
     void ArmMultiplayerUiInputGuard();
     bool ShouldBlockNativeLauncherInput() const;
     bool ShouldBlockNativePauseInput() const;
+    bool ShouldBlockClientManualSaveLoad() const;
+    bool ShouldBlockCryActionLoadGame(const char* path);
+    void NotifyClientManualLoadBlocked(const char* message, const char* logReason);
     bool ShouldSuppressDefocusedNativePauseMenu() const;
     bool HandleFocusedNativePauseMultiplayerInput(const SInputEvent& event);
     void CloseMultiplayerUi(const char* reason);
@@ -5039,6 +5042,9 @@ private:
     bool m_hasPendingHostWorldOffer = false;
     bool m_pendingHostSaveLoadBroadcastAfterLoad = false;
     bool m_hostManualLoadPreloadTransferStarted = false;
+    bool m_hostLoadAwaitingFullReloadContinuation = false;
+    std::string m_hostLoadPendingFullReloadPath;
+    bool m_allowAuthorizedClientLoadGame = false;
     bool m_clientParallelHostLoadActive = false;
     bool m_clientParallelHostLoadConfirmed = false;
     bool m_loadControlNetworkPumpActive = false;

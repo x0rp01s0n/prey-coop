@@ -8623,12 +8623,17 @@ static auto s_hookArkLauncherMenuOnUnload = ArkLauncherMenu::FOnUnload.MakeHook(
 static auto s_hookArkLauncherMenuOnInputEvent = ArkLauncherMenu::FOnInputEvent.MakeHook();
 static auto s_hookArkLauncherMenuOnAction = ArkLauncherMenu::FOnAction.MakeHook();
 static auto s_hookArkPauseMenuSetMode = ArkPauseMenu::FSetMode.MakeHook();
+static auto s_hookArkPauseMenuShowMenu = ArkPauseMenu::FShowMenu.MakeHook();
 static auto s_hookArkPauseMenuOnPauseSelect = ArkPauseMenu::FOnPauseSelect.MakeHook();
+static auto s_hookArkPauseMenuOpenSaveLoadMenu = ArkPauseMenu::FOpenSaveLoadMenu.MakeHook();
+static auto s_hookArkPauseMenuOnConfirmQuickLoad = ArkPauseMenu::FOnConfirmQuickLoad.MakeHook();
 static auto s_hookArkPauseMenuOnInputEvent = ArkPauseMenu::FOnInputEvent.MakeHook();
 static auto s_hookArkPauseMenuOnAction = ArkPauseMenu::FOnAction.MakeHook();
 static bool s_nativePauseMultiplayerFocusArmed = false;
+static thread_local bool s_inClientPauseShowMenu = false;
 static PreyFunction<void(IUIElement* const, const char* const, const char* const, const char* const, bool)>
     s_funcArkUiCallStringStringBool(0x135B640);
+static auto s_hookArkUiCallStringStringBool = s_funcArkUiCallStringStringBool.MakeHook();
 static PreyFunction<void(IUIElement* const, const char* const)> s_funcArkUiCallNoArgs(0x1162B70);
 static auto s_hookArkFireAndForgetEffectStart = ArkFireAndForgetEffect::FStart.MakeHook();
 thread_local bool s_coopScopedFireAndForgetWorldParticle = false;
@@ -18570,6 +18575,9 @@ static bool CryAction_SaveGame_Hook(
 
 static ELoadGameResult CryAction_LoadGame_Hook(CCryAction* action, const char* path, bool quick, bool ignoreDelay)
 {
+    if (gMod && gMod->ShouldBlockCryActionLoadGame(path))
+        return eLGR_Failed;
+
     if (gMod)
         gMod->OnCryActionLoadGameRequested(path, quick, ignoreDelay);
 
@@ -26690,6 +26698,48 @@ static bool ArkLauncherMenu_OnAction_Hook(
     return s_hookArkLauncherMenuOnAction.InvokeOrig(menu, action, activationMode, value, event);
 }
 
+static void ArkUiCallStringStringBool_Hook(
+    IUIElement* const uiElement,
+    const char* const funcName,
+    const char* const arg1,
+    const char* const arg2,
+    bool arg3)
+{
+    if (s_inClientPauseShowMenu &&
+        funcName && std::strcmp(funcName, "pauseAddButton") == 0 &&
+        arg1 && (std::strcmp(arg1, "QuickLoad") == 0 || std::strcmp(arg1, "Load") == 0))
+    {
+        return;
+    }
+    s_hookArkUiCallStringStringBool.InvokeOrig(uiElement, funcName, arg1, arg2, arg3);
+}
+
+static void ArkPauseMenu_ShowMenu_Hook(ArkPauseMenu* menu)
+{
+    const bool hideClientLoads = gMod && gMod->ShouldBlockClientManualSaveLoad();
+    struct ScopedFlag
+    {
+        bool previous;
+        explicit ScopedFlag(bool next) : previous(s_inClientPauseShowMenu) { s_inClientPauseShowMenu = next; }
+        ~ScopedFlag() { s_inClientPauseShowMenu = previous; }
+    } scoped(hideClientLoads);
+
+    s_hookArkPauseMenuShowMenu.InvokeOrig(menu);
+
+    if (hideClientLoads && menu)
+    {
+        menu->m_bLoadAvailable = false;
+        if (!menu->m_bCanSave && menu->m_pUIElement)
+        {
+            if (IFlashPlayer* player = menu->m_pUIElement->GetFlashPlayer())
+            {
+                const SFlashVarValue focusArgs[] = {SFlashVarValue("Resume")};
+                player->Invoke("pause.highlightID", focusArgs, std::size(focusArgs));
+            }
+        }
+    }
+}
+
 static void ArkPauseMenu_SetMode_Hook(ArkPauseMenu* menu, ArkPauseMenu::EArkPauseMode mode)
 {
     if (mode == ArkPauseMenu::EArkPauseMode::menu &&
@@ -26717,12 +26767,45 @@ static void ArkPauseMenu_OnPauseSelect_Hook(
     const SUIEventDesc& event,
     const SUIArguments& args)
 {
-    if (gMod && ReadFirstUiStringArgument(args) == "Multiplayer")
+    const std::string selected = ReadFirstUiStringArgument(args);
+    if (gMod && selected == "Multiplayer")
     {
         gMod->OpenMultiplayerFromNativePauseMenu();
         return;
     }
+    if (gMod && gMod->ShouldBlockClientManualSaveLoad() &&
+        (selected == "QuickLoad" || selected == "Load"))
+    {
+        gMod->NotifyClientManualLoadBlocked(
+            "LOAD DISABLED FOR CLIENT IN COOP",
+            ("blocked client pause menu select=" + selected).c_str());
+        return;
+    }
     s_hookArkPauseMenuOnPauseSelect.InvokeOrig(menu, sender, event, args);
+}
+
+static void ArkPauseMenu_OpenSaveLoadMenu_Hook(ArkPauseMenu* menu, bool save)
+{
+    if (!save && gMod && gMod->ShouldBlockClientManualSaveLoad())
+    {
+        gMod->NotifyClientManualLoadBlocked(
+            "LOAD DISABLED FOR CLIENT IN COOP",
+            "blocked client pause menu OpenSaveLoadMenu(load)");
+        return;
+    }
+    s_hookArkPauseMenuOpenSaveLoadMenu.InvokeOrig(menu, save);
+}
+
+static void ArkPauseMenu_OnConfirmQuickLoad_Hook(ArkPauseMenu* menu)
+{
+    if (gMod && gMod->ShouldBlockClientManualSaveLoad())
+    {
+        gMod->NotifyClientManualLoadBlocked(
+            "QUICK LOAD DISABLED FOR CLIENT IN COOP",
+            "blocked client pause menu OnConfirmQuickLoad");
+        return;
+    }
+    s_hookArkPauseMenuOnConfirmQuickLoad.InvokeOrig(menu);
 }
 
 static bool ArkPauseMenu_OnInputEvent_Hook(ArkPauseMenu* menu, const SInputEvent& event)
@@ -28697,9 +28780,13 @@ void ModMain::EndCoopLoadGuard(const char* reason)
                 m_lastWorldSyncEvent = "confirmed parallel host load complete";
                 m_hostManualLoadPreloadTransferStarted = false;
                 m_pendingHostSaveLoadBroadcastAfterLoad = false;
+                m_hostLoadAwaitingFullReloadContinuation = false;
+                m_hostLoadPendingFullReloadPath.clear();
             }
             else
             {
+                m_hostLoadAwaitingFullReloadContinuation = false;
+                m_hostLoadPendingFullReloadPath.clear();
                 m_hasPendingHostWorldOffer = true;
                 m_worldSyncRequestAccumulator = kWorldSyncRequestSeconds;
                 m_hostPlayerStatePreloadSent = false;
@@ -28744,6 +28831,8 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     {
         m_pendingHostSaveLoadBroadcastAfterLoad = false;
         m_hostManualLoadPreloadTransferStarted = false;
+        m_hostLoadAwaitingFullReloadContinuation = false;
+        m_hostLoadPendingFullReloadPath.clear();
     }
 
     m_arkLevelTransitionLoadActive = false;
@@ -32287,6 +32376,21 @@ void ModMain::OnCryActionLoadGameRequested(const char* path, bool quick, bool ig
 
     ++m_loadGameHookCalls;
     m_lastSaveLoadPath = path && path[0] ? path : "-";
+    const bool isFullReloadContinuation =
+        m_networkMode == CoopNetworkMode::Host &&
+        m_hostLoadAwaitingFullReloadContinuation &&
+        m_saveLoadGuardActive &&
+        !m_arkLevelTransitionLoadActive &&
+        !m_lastSaveLoadPath.empty() &&
+        m_lastSaveLoadPath != "-" &&
+        m_lastSaveLoadPath == m_hostLoadPendingFullReloadPath;
+    m_hostLoadAwaitingFullReloadContinuation = false;
+    m_hostLoadPendingFullReloadPath.clear();
+    if (isFullReloadContinuation)
+    {
+        LogCoop("continuing full host save reload after eLGR_CantQuick_NeedFullLoad; preserving active timeline and preload");
+        return;
+    }
     if (!m_arkLevelTransitionLoadActive)
     {
         m_pendingHostInventoryLoadPath = m_lastSaveLoadPath;
@@ -32307,18 +32411,14 @@ void ModMain::OnCryActionLoadGameRequested(const char* path, bool quick, bool ig
         SetCurrentHostSaveStateKey(BuildHostSaveStateKey(m_lastSaveLoadPath), false);
         if (!m_arkLevelTransitionLoadActive && m_networkMode == CoopNetworkMode::Host)
             OpenHostPlayerStateTimeline(m_lastSaveLoadPath, true);
-        const std::string lowerPath = ToLowerAscii(m_lastSaveLoadPath);
-        const bool looksLikeSaveFile =
-            lowerPath.find("savegames") != std::string::npos ||
-            lowerPath.find(".csf") != std::string::npos ||
-            lowerPath.find("autosave") != std::string::npos ||
-            lowerPath.find("quicksave") != std::string::npos ||
-            lowerPath.find("manual") != std::string::npos;
+        const bool hasSaveTarget =
+            !m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-";
         m_pendingHostSaveLoadBroadcastAfterLoad =
             m_networkMode == CoopNetworkMode::Host &&
             m_hasRemoteEndpoint &&
             !m_arkLevelTransitionLoadActive &&
-            looksLikeSaveFile;
+            hasSaveTarget;
     }
     SaveLocalPlayerSidecar("before native load");
     m_playerSidecarInventoryNativeRestoreReady = false;
@@ -32340,11 +32440,21 @@ void ModMain::OnCryActionLoadGameFinished(const char* path, int result)
     m_lastSaveLoadEvent = "LoadGame returned " + std::to_string(result);
     if (result == eLGR_CantQuick_NeedFullLoad)
     {
+        if (m_networkMode == CoopNetworkMode::Host &&
+            !m_arkLevelTransitionLoadActive &&
+            !m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-")
+        {
+            m_hostLoadAwaitingFullReloadContinuation = true;
+            m_hostLoadPendingFullReloadPath = m_lastSaveLoadPath;
+        }
         LogCoop("LoadGame requested full reload (eLGR_CantQuick_NeedFullLoad); keeping host load guard and peer preload active");
         return;
     }
     if (result != eLGR_Ok && result != eLGR_Streaming && result != eLGR_CantQuick_NeedFullLoad)
     {
+        m_hostLoadAwaitingFullReloadContinuation = false;
+        m_hostLoadPendingFullReloadPath.clear();
         if (m_networkMode == CoopNetworkMode::Host && m_hostManualLoadPreloadTransferStarted)
         {
             CoopProtocol::SaveTransferPacket abortPacket = {};
@@ -33997,9 +34107,13 @@ void ModMain::InitHooks()
     s_hookArkLauncherMenuOnInputEvent.SetHookFunc(&ArkLauncherMenu_OnInputEvent_Hook);
     s_hookArkLauncherMenuOnAction.SetHookFunc(&ArkLauncherMenu_OnAction_Hook);
     s_hookArkPauseMenuOnPauseSelect.SetHookFunc(&ArkPauseMenu_OnPauseSelect_Hook);
+    s_hookArkPauseMenuOpenSaveLoadMenu.SetHookFunc(&ArkPauseMenu_OpenSaveLoadMenu_Hook);
+    s_hookArkPauseMenuOnConfirmQuickLoad.SetHookFunc(&ArkPauseMenu_OnConfirmQuickLoad_Hook);
     s_hookArkPauseMenuOnInputEvent.SetHookFunc(&ArkPauseMenu_OnInputEvent_Hook);
     s_hookArkPauseMenuOnAction.SetHookFunc(&ArkPauseMenu_OnAction_Hook);
     s_hookArkPauseMenuSetMode.SetHookFunc(&ArkPauseMenu_SetMode_Hook);
+    s_hookArkPauseMenuShowMenu.SetHookFunc(&ArkPauseMenu_ShowMenu_Hook);
+    s_hookArkUiCallStringStringBool.SetHookFunc(&ArkUiCallStringStringBool_Hook);
     if (!disableStoryEventHooks)
     {
         s_hookArkKeyCardComponentCollect.SetHookFunc(&ArkKeyCardComponent_Collect_Hook);
@@ -34696,6 +34810,43 @@ void ModMain::OnNativeLauncherOptionMenuClosed()
 bool ModMain::ShouldBlockNativePauseInput() const
 {
     return m_showMultiplayerUi && m_multiplayerOpenedFromNativePauseMenu;
+}
+
+bool ModMain::ShouldBlockClientManualSaveLoad() const
+{
+    return m_networkMode == CoopNetworkMode::Client;
+}
+
+void ModMain::NotifyClientManualLoadBlocked(const char* message, const char* logReason)
+{
+    if (logReason && logReason[0])
+        LogCoop(logReason);
+    if (message && message[0])
+        QueueCoopHudFeedback(message, 3.0f);
+}
+
+bool ModMain::ShouldBlockCryActionLoadGame(const char* path)
+{
+    if (m_networkMode != CoopNetworkMode::Client)
+        return false;
+
+    if (m_allowAuthorizedClientLoadGame || m_arkLevelTransitionLoadActive)
+        return false;
+
+    const std::string requestedPath = path && path[0] ? path : "";
+    if (m_pendingHostWorldEpoch != 0 && !requestedPath.empty())
+    {
+        if ((!m_pendingHostWorldSavePath.empty() && requestedPath == m_pendingHostWorldSavePath) ||
+            (!m_saveTransferReceivePath.empty() && requestedPath == m_saveTransferReceivePath))
+        {
+            return false;
+        }
+    }
+
+    NotifyClientManualLoadBlocked(
+        "LOAD DISABLED FOR CLIENT IN COOP",
+        ("blocked manual client LoadGame path=" + (requestedPath.empty() ? std::string("-") : requestedPath)).c_str());
+    return true;
 }
 
 bool ModMain::ShouldSuppressDefocusedNativePauseMenu() const
@@ -39979,6 +40130,13 @@ void ModMain::TickAutoLoadFromEnvironment(float frameTime)
         " ticks=" + std::to_string(m_autoLoadStartupTicks) +
         " gameReady=" + std::to_string(IsGameReady() ? 1 : 0) +
         " framework=1");
+    struct ScopedAuthorizedClientLoad
+    {
+        bool& flag;
+        bool previous;
+        explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ScopedAuthorizedClientLoad() { flag = previous; }
+    } allowClientLoad(m_allowAuthorizedClientLoadGame);
     const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(savePath.c_str(), false, true);
     if (result == eLGR_Ok || result == eLGR_Streaming)
     {
@@ -47242,6 +47400,13 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 if (m_networkMode == CoopNetworkMode::Host && m_hasRemoteEndpoint)
                     m_pendingHostSaveLoadBroadcastAfterLoad = true;
 
+                struct ScopedAuthorizedClientLoad
+                {
+                    bool& flag;
+                    bool previous;
+                    explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+                    ~ScopedAuthorizedClientLoad() { flag = previous; }
+                } allowClientLoad(m_allowAuthorizedClientLoadGame);
                 const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(savePath.c_str(), false, true);
                 ok = result == eLGR_Ok || result == eLGR_Streaming;
                 action = ok ? "load_game" : ("load_game_failed_" + std::to_string(static_cast<int>(result)));
@@ -55131,6 +55296,8 @@ void ModMain::ResetWorldSyncControlState(const char* lastEvent)
     m_hasPendingHostWorldOffer = false;
     m_pendingHostSaveLoadBroadcastAfterLoad = false;
     m_hostManualLoadPreloadTransferStarted = false;
+    m_hostLoadAwaitingFullReloadContinuation = false;
+    m_hostLoadPendingFullReloadPath.clear();
     m_clientParallelHostLoadActive = false;
     m_clientParallelHostLoadConfirmed = false;
     m_pendingHostWorldLoadAfterPlayerState = false;
@@ -56488,6 +56655,7 @@ void ModMain::StartClient()
 
 void ModMain::StopNetwork()
 {
+    m_allowAuthorizedClientLoadGame = false;
     const bool preserveHostInventoryWorld = HasContinuingHostInventoryWorld();
     if (!preserveHostInventoryWorld)
         ResetPendingHostCheckpointSave();
@@ -79963,6 +80131,13 @@ bool ModMain::TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet)
     m_clientAwaitingHostPlayerState = true;
     m_joinOverlayStageOverride = "Loading host map";
 
+    struct ScopedAuthorizedClientLoad
+    {
+        bool& flag;
+        bool previous;
+        explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ScopedAuthorizedClientLoad() { flag = previous; }
+    } allowClientLoad(m_allowAuthorizedClientLoadGame);
     const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(savePath.c_str(), false, true);
     if (result == eLGR_Ok || result == eLGR_Streaming)
         return true;
@@ -80441,6 +80616,13 @@ bool ModMain::TryLoadReceivedHostSave()
     m_clientAwaitingHostPlayerState = true;
     m_joinOverlayStageOverride = "Loading host map";
 
+    struct ScopedAuthorizedClientLoad
+    {
+        bool& flag;
+        bool previous;
+        explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ScopedAuthorizedClientLoad() { flag = previous; }
+    } allowClientLoad(m_allowAuthorizedClientLoadGame);
     const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(m_saveTransferReceivePath.c_str(), false, true);
     if (result == eLGR_Ok || result == eLGR_Streaming)
         return true;
