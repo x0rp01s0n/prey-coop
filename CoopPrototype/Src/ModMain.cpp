@@ -28443,6 +28443,8 @@ void ModMain::BeginCoopLoadGuard(const char* reason)
     }
     SetTransitionPhase("load_guard_begin_enter", reason);
     m_saveLoadGuardActive = true;
+    if (m_showMultiplayerUi)
+        CloseMultiplayerUi("load guard begin");
     m_waitingForPostLoadContinue = false;
     m_pendingPostLoadResync = true;
     m_postLoadInteractiveSeconds = 0.0f;
@@ -34793,7 +34795,9 @@ bool ModMain::IsClientWaitingInHostMainMenuLobby() const
 {
     if (m_networkMode != CoopNetworkMode::Client ||
         !m_hasRemoteSession ||
+        IsGameReady() ||
         m_sessionGameplayReady ||
+        m_clientParallelHostLoadActive ||
         m_saveTransferReceiving ||
         m_saveTransferSnapshotPending ||
         m_saveLoadGuardActive ||
@@ -38325,6 +38329,12 @@ void ModMain::MainUpdate(unsigned updateFlags)
         m_multiplayerOpenedFromNativePauseMenu = false;
         m_multiplayerUiTab = 4;
         ArmMultiplayerUiInputGuard();
+    }
+    if (m_showMultiplayerUi &&
+        m_multiplayerOpenedFromNativeMainMenu &&
+        (IsGameReady() || m_saveLoadGuardActive))
+    {
+        CloseMultiplayerUi("entered game from main menu");
     }
     if (m_multiplayerRestartRequired &&
         !m_sharedDropDeliveryRecoveryRequired &&
