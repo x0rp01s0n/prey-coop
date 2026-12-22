@@ -28813,7 +28813,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     }
     else if (!loadFailed &&
         m_networkMode == CoopNetworkMode::Host &&
-        m_pendingHostSaveLoadBroadcastAfterLoad)
+        (m_pendingHostSaveLoadBroadcastAfterLoad || m_hostManualLoadPreloadTransferStarted))
     {
         SetTransitionPhase("host_save_load_broadcast", reason);
         if (m_hasRemoteEndpoint)
@@ -74255,7 +74255,7 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::PlayerStatus:
     {
-        if (payloadSize != sizeof(CoopProtocol::PlayerStatusPacket) || !IsSessionGameplayReady())
+        if (payloadSize != sizeof(CoopProtocol::PlayerStatusPacket) || !HasConnectedWorldSession())
             return;
 
         CoopProtocol::PlayerStatusPacket packet = {};
@@ -76683,7 +76683,7 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             CoopProtocol::PlayerStatusPacket packet = {};
             std::memcpy(&packet, packetBuffer, sizeof(packet));
 
-            if (!IsSessionGameplayReady())
+            if (!HasConnectedWorldSession())
                 continue;
 
             HandlePlayerStatus(packet);
@@ -77142,6 +77142,23 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
         m_lastRuntimeCleanupRemoteUsername = m_lastRemoteUsername;
     }
 
+    if (m_networkMode == CoopNetworkMode::Client &&
+        m_clientParallelHostLoadActive &&
+        !m_clientParallelHostLoadConfirmed &&
+        packetWorldEpoch != 0 &&
+        packetWorldEpoch == m_saveTransferWorldEpoch &&
+        (peer.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0 &&
+        (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0)
+    {
+        m_clientParallelHostLoadConfirmed = true;
+        m_remoteHostLoadNoticeStartTime = -1.0f;
+        m_remoteHostLoadNoticeGraceUntil = -1.0f;
+        m_lastWorldSyncEvent = "confirmed parallel host load via host session hello";
+        LogCoop(m_lastWorldSyncEvent);
+        if (!m_saveLoadGuardActive && m_localWorldEpoch == packetWorldEpoch)
+            SendClientWorldReady();
+    }
+
     UpdateSessionGate();
     peer.sessionReady = m_sessionGameplayReady;
     StoreActiveRemotePeerContext();
@@ -77399,7 +77416,7 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
 
     if (targetLocalPlayer)
     {
-        if (teleport)
+        if (teleport && IsSessionGameplayReady())
             TeleportLocalPlayer(position, rotation);
 
         if (revived)
@@ -77424,7 +77441,7 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
         return;
     }
 
-    if (teleport)
+    if (teleport && IsSessionGameplayReady())
     {
         m_remotePlayerLocation = position;
         const auto peerIt = m_remotePeers.find(m_activeRemotePeerToken);
@@ -80049,6 +80066,19 @@ void ModMain::SendClientWorldReady()
         // bounded handshake window as soon as this client proves its load is
         // complete, including the parallel-load confirmation wait below.
         m_clientConnectStartTime = GetNowSeconds();
+    }
+
+    if (m_clientParallelHostLoadActive &&
+        !m_clientParallelHostLoadConfirmed &&
+        m_hasRemoteSession &&
+        m_saveTransferWorldEpoch != 0 &&
+        m_remoteWorldEpoch == m_saveTransferWorldEpoch &&
+        (m_remoteSessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0 &&
+        (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0)
+    {
+        m_clientParallelHostLoadConfirmed = true;
+        m_lastWorldSyncEvent = "confirmed parallel host load from existing host session";
+        LogCoop(m_lastWorldSyncEvent);
     }
 
     if (m_clientParallelHostLoadActive && !m_clientParallelHostLoadConfirmed)
@@ -86315,6 +86345,38 @@ void ModMain::ProcessPendingDebugActions()
 bool ModMain::IsSessionGameplayReady() const
 {
     return m_sessionGameplayReady;
+}
+
+bool ModMain::HasConnectedWorldSession() const
+{
+    if (m_networkMode == CoopNetworkMode::Off ||
+        !m_hasRemoteSession ||
+        m_saveLoadGuardActive ||
+        !IsGameReady() ||
+        m_localWorldEpoch == 0 ||
+        m_remoteWorldEpoch == 0 ||
+        m_localWorldEpoch != m_remoteWorldEpoch)
+    {
+        return false;
+    }
+    if (m_sessionGameplayReady)
+        return true;
+    if (m_networkMode == CoopNetworkMode::Client)
+    {
+        return !m_clientAwaitingHostPlayerState &&
+            (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
+    }
+    for (const auto& entry : m_remotePeers)
+    {
+        const RemotePeerSession& peer = entry.second;
+        if (peer.accountToken != 0 &&
+            peer.worldEpoch == m_localWorldEpoch &&
+            (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ModMain::IsEnemyReplicationGameplayReady() const

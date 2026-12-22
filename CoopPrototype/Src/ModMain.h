@@ -2459,6 +2459,7 @@ private:
         const char* reason);
     uint32_t SnapshotLatestHostPlayerStatesForSave(const std::string& saveKey, const char* reason);
     bool IsSessionGameplayReady() const;
+    bool HasConnectedWorldSession() const;
     bool IsEnemyReplicationGameplayReady() const;
     bool IsEnemyRosterReceiveReady() const;
     bool IsClientAreaAuthorityActive() const;

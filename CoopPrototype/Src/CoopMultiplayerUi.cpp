@@ -1574,9 +1574,41 @@ void ModMain::DrawMultiplayerUi()
         m_networkStatus.find("invalid") != std::string::npos ||
         m_sessionStatus.find("rejected") != std::string::npos ||
         m_sessionStatus.find("duplicate") != std::string::npos;
+    const bool clientSplitAreaConnected =
+        m_networkMode == CoopNetworkMode::Client &&
+        m_hasRemoteSession &&
+        localGameReady &&
+        !m_saveLoadGuardActive &&
+        !m_saveTransferReceiving &&
+        !m_clientAwaitingHostPlayerState &&
+        !m_pendingHostWorldLoadAfterPlayerState &&
+        m_localWorldEpoch != 0 &&
+        m_remoteWorldEpoch != 0 &&
+        m_localWorldEpoch == m_remoteWorldEpoch &&
+        (m_localLevelName != m_remoteLevelName ||
+            m_sessionStatus.rfind("level mismatch;", 0) == 0);
+    const bool clientStillJoining =
+        m_networkMode == CoopNetworkMode::Client &&
+        !m_sessionGameplayReady &&
+        !waitingInHostLobby &&
+        !clientSplitAreaConnected &&
+        (!m_hasRemoteSession ||
+            !localGameReady ||
+            m_saveTransferReceiving ||
+            m_saveLoadGuardActive ||
+            m_clientAwaitingHostPlayerState ||
+            m_pendingHostWorldLoadAfterPlayerState ||
+            m_localWorldEpoch == 0 ||
+            m_remoteWorldEpoch == 0 ||
+            m_localWorldEpoch != m_remoteWorldEpoch);
+
     const ImVec4 statusColor = errorState
         ? ImVec4(0.95f, 0.35f, 0.30f, 1.0f)
-        : (m_sessionGameplayReady ? ImVec4(0.35f, 0.85f, 0.55f, 1.0f) : ImVec4(0.72f, 0.76f, 0.76f, 1.0f));
+        : (m_sessionGameplayReady
+            ? ImVec4(0.35f, 0.85f, 0.55f, 1.0f)
+            : (clientSplitAreaConnected
+                ? ImVec4(0.45f, 0.85f, 0.90f, 1.0f)
+                : ImVec4(0.72f, 0.76f, 0.76f, 1.0f)));
     ImGui::TextColored(statusColor, "%s", m_sessionStatus.c_str());
     char protocolLabel[64] = {};
     std::snprintf(protocolLabel, sizeof(protocolLabel), "PROTOCOL %u  BUILD %u", CoopProtocol::kProtocolVersion, CoopProtocol::kModBuild);
@@ -1635,7 +1667,7 @@ void ModMain::DrawMultiplayerUi()
         }
     }
 
-    if (m_networkMode == CoopNetworkMode::Client && !m_sessionGameplayReady && !waitingInHostLobby)
+    if (clientStillJoining)
     {
         ImGui::OpenPopup("JOINING SESSION");
         ImGui::SetNextWindowSize(ImVec2(C(460.0f), C(215.0f)), ImGuiCond_Always);

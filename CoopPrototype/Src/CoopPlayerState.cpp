@@ -476,7 +476,7 @@ bool IsLocalAttentionClearSafeGameplay(std::string& reason)
 
 bool ModMain::ShouldSuppressArkPlayerDamage(float damage)
 {
-    if (!m_downedModeEnabled || damage <= 0.0f || !IsSessionGameplayReady() || !ArkPlayer::GetInstancePtr())
+    if (!m_downedModeEnabled || damage <= 0.0f || !HasConnectedWorldSession() || !ArkPlayer::GetInstancePtr())
         return false;
 
     if (m_networkMode == CoopNetworkMode::Off)
@@ -1683,7 +1683,7 @@ bool ModMain::ShouldSuppressArkPlayerAction(const CCryName& action, int activati
     if (!m_downedModeEnabled || !m_lockLocalInputWhileDowned || !m_localPlayerDowned)
         return false;
 
-    if (m_networkMode == CoopNetworkMode::Off || !IsSessionGameplayReady())
+    if (m_networkMode == CoopNetworkMode::Off || !HasConnectedWorldSession())
         return false;
 
     const std::string actionName = ToLowerAscii(action.c_str());
@@ -2173,7 +2173,12 @@ bool ModMain::AreAllConnectedRemotePlayersDowned() const
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
-        if (!peer.sessionReady || peer.accountToken == 0)
+        const bool peerInWorldSession =
+            peer.sessionReady ||
+            (peer.worldEpoch != 0 &&
+                peer.worldEpoch == m_localWorldEpoch &&
+                (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0);
+        if (!peerInWorldSession || peer.accountToken == 0)
             continue;
 
         const bool peerDowned = entry.first == m_activeRemotePeerToken
