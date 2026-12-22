@@ -2366,6 +2366,8 @@ private:
     void HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet);
     void HandleSaveTransfer(const CoopProtocol::SaveTransferPacket& packet);
     void HandleAreaJournalTransfer(const CoopProtocol::AreaJournalTransferPacket& packet);
+    bool IsHostWorldReadyForSaveTransfer() const;
+    bool HasCompletedSaveTransferForCurrentEpoch(uint64_t accountToken) const;
     void SendHostWorldOffer(bool loadCommand);
     void QueueClientHostWorldRequest();
     void SendClientWorldReady();

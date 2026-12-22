@@ -79917,12 +79917,29 @@ void ModMain::SendHostLoadStartingNotice(const char* reason)
     }
 }
 
+bool ModMain::IsHostWorldReadyForSaveTransfer() const
+{
+    return IsGameReady() &&
+        !m_saveLoadGuardActive &&
+        !m_waitingForPostLoadContinue &&
+        !m_pendingPostLoadResync;
+}
+
+bool ModMain::HasCompletedSaveTransferForCurrentEpoch(uint64_t accountToken) const
+{
+    return m_saveTransferStarted &&
+        m_saveTransferComplete &&
+        m_saveTransferWorldEpoch != 0 &&
+        m_saveTransferWorldEpoch == m_localWorldEpoch &&
+        (accountToken == 0 || m_saveTransferAccountToken == accountToken);
+}
+
 void ModMain::SendHostWorldOffer(bool loadCommand)
 {
     if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket || !m_hasRemoteEndpoint)
         return;
 
-    if (loadCommand && !IsGameReady())
+    if (loadCommand && !IsHostWorldReadyForSaveTransfer())
     {
         m_hasPendingHostWorldOffer = true;
         m_lastWorldSyncEvent = "host load command deferred; host not game ready";
@@ -79938,8 +79955,7 @@ void ModMain::SendHostWorldOffer(bool loadCommand)
     }
 
     if (loadCommand &&
-        m_saveTransferStarted &&
-        m_saveTransferAccountToken == m_activeRemotePeerToken &&
+        HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) &&
         !m_sessionGameplayReady &&
         !m_pendingHostSaveLoadBroadcastAfterLoad)
     {
@@ -80081,8 +80097,7 @@ void ModMain::TickWorldSyncControl(float frameTime)
             return;
 
         const bool waitingForPreviousTransferAck =
-            m_saveTransferStarted &&
-            m_saveTransferComplete &&
+            HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) &&
             !m_sessionGameplayReady;
         if (waitingForPreviousTransferAck && !m_hasPendingHostWorldOffer)
             return;
@@ -80097,9 +80112,9 @@ void ModMain::TickWorldSyncControl(float frameTime)
                 return;
             m_worldSyncRequestAccumulator = 0.0f;
 
-            if (IsGameReady())
+            if (IsHostWorldReadyForSaveTransfer())
                 SendHostWorldOffer(true);
-            else
+            else if (!m_saveLoadGuardActive && !m_waitingForPostLoadContinue && !m_pendingPostLoadResync)
                 SendHostWorldOffer(false);
         }
         return;
@@ -80281,7 +80296,7 @@ bool ModMain::BeginHostSaveTransfer()
     }
 
     const uint32_t nextTransferId = m_saveTransferId == std::numeric_limits<uint32_t>::max() ? 1u : m_saveTransferId + 1u;
-    if (!IsGameReady() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
+    if (!IsHostWorldReadyForSaveTransfer() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
     {
         m_lastSaveTransferEvent = "waiting for host gameplay before live snapshot";
         LogCoop(m_lastSaveTransferEvent);
@@ -80325,7 +80340,7 @@ bool ModMain::RequestHostSaveTransferSnapshot()
         return false;
     }
 
-    if (!IsGameReady() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
+    if (!IsHostWorldReadyForSaveTransfer() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
     {
         m_hostInternalSnapshotRetryPending = true;
         m_hostInternalSnapshotRetrySeconds = 0.0f;
@@ -85997,8 +86012,7 @@ void ModMain::HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet)
         m_lastWorldSyncEvent = "client requested host world";
         if (m_saveTransferSending ||
             m_saveTransferSnapshotPending ||
-            (m_saveTransferStarted && m_saveTransferComplete &&
-                m_saveTransferAccountToken == m_activeRemotePeerToken &&
+            (HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) &&
                 sourcePeer && !sourcePeer->sessionReady))
             return;
 
@@ -86008,7 +86022,7 @@ void ModMain::HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet)
             return;
         }
 
-        if (IsGameReady())
+        if (IsHostWorldReadyForSaveTransfer())
             SendHostWorldOffer(true);
         else
         {
@@ -86908,7 +86922,8 @@ void ModMain::UpdateSessionGate()
         m_sessionGameplayReady = false;
         if (m_networkMode == CoopNetworkMode::Host && (m_remoteSessionFlags & CoopProtocol::kSessionFlagNeedsHostWorld) != 0)
         {
-            if (!m_saveTransferSending && !(m_saveTransferStarted && m_saveTransferComplete && !m_sessionGameplayReady))
+            if (!m_saveTransferSending &&
+                !(HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) && !m_sessionGameplayReady))
                 m_hasPendingHostWorldOffer = true;
             m_sessionStatus = "client needs host world";
         }
