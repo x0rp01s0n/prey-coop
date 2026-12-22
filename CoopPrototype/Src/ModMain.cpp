@@ -80030,7 +80030,9 @@ bool ModMain::WriteDefaultHostPlayerStateFile(const std::string& path, const std
         output << "rotation=" << rotation.w << ' ' << rotation.v.x << ' ' << rotation.v.y << ' ' << rotation.v.z << "\n";
         output << "viewRotation=" << viewRotation.w << ' ' << viewRotation.v.x << ' ' << viewRotation.v.y << ' ' << viewRotation.v.z << "\n";
     }
-    output << "health=100.000000 100.000000\n";
+    // Prey stores player health internally scaled by 10x (1000.0 = 100 HUD HP).
+    constexpr float kDefaultFreshPlayerHealth = 1000.0f;
+    output << "health=" << kDefaultFreshPlayerHealth << ' ' << kDefaultFreshPlayerHealth << "\n";
     output << "psi=0.000000\n";
     output << "abilityCount=0\n";
     output << "researchCount=0\n";
