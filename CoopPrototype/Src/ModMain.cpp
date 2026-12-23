@@ -28422,6 +28422,11 @@ void ModMain::BeginCoopLoadGuard(const char* reason)
         m_dataVaultReleaseEpoch = 0;
         m_dataVaultReleaseActivatedLocally = false;
     }
+    if (!reason || std::strcmp(reason, "LEVEL_UNLOAD") != 0)
+    {
+        m_hostInNativeMainMenu = false;
+        m_clientReturningToHostMainMenu = false;
+    }
     const bool wasActive = m_saveLoadGuardActive;
     if (!wasActive)
     {
@@ -28647,6 +28652,11 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     m_pendingPostLoadResync = false;
     m_postLoadInteractiveSeconds = 0.0f;
     m_postLoadWaitReason = "-";
+    if (!loadFailed)
+    {
+        m_hostInNativeMainMenu = false;
+        m_clientReturningToHostMainMenu = false;
+    }
     if (!loadFailed)
     {
         if (hostWorldLoadComplete)
@@ -34694,6 +34704,25 @@ void ModMain::ShutdownSystem(bool isHotUnloading)
 //---------------------------------------------------------------------------------
 void ModMain::AddMultiplayerToNativeMainMenu(ArkLauncherMenu* menu)
 {
+    if (!IsGameReady())
+    {
+        ClearLoadGuardOnMainMenuReached("native main menu reached");
+        if (m_networkMode == CoopNetworkMode::Host && !m_hostInNativeMainMenu)
+        {
+            m_hostInNativeMainMenu = true;
+            if (m_areaLeaseActive)
+                ReleaseActiveAreaLease("host returned to main menu");
+            for (auto& entry : m_remotePeers)
+            {
+                entry.second.areaLeaseActive = false;
+                entry.second.areaLeaseLocalReady = false;
+                entry.second.areaLeasePeerReady = false;
+                entry.second.areaLeaseAwaitingHandoffSnapshot = false;
+            }
+            LogCoop("host returned to main menu; signaling clients to return to session lobby");
+        }
+    }
+
     if (!menu || !menu->m_pUIElement)
         return;
 
@@ -34827,6 +34856,66 @@ void ModMain::SetNativeOptionMenuInstance(ArkUIOptionMenu* menu)
 {
     if (menu)
         m_nativeOptionMenu = menu;
+}
+
+void ModMain::ClearLoadGuardOnMainMenuReached(const char* reason)
+{
+    if (IsGameReady())
+        return;
+
+    const bool hadGuardOrReturn = m_saveLoadGuardActive || m_clientReturningToHostMainMenu;
+    m_saveLoadGuardActive = false;
+    m_waitingForPostLoadContinue = false;
+    m_pendingPostLoadResync = false;
+    m_hostManualLoadPreloadTransferStarted = false;
+    m_pendingHostSaveLoadBroadcastAfterLoad = false;
+    m_arkLevelTransitionLoadActive = false;
+    m_clientParallelHostLoadActive = false;
+    m_clientReturningToHostMainMenu = false;
+    m_localLevelName = "unknown";
+    m_localLevelId = 0;
+    if (hadGuardOrReturn)
+    {
+        LogCoop(
+            std::string("cleared load guard on main menu reached: ") +
+            (reason && reason[0] ? reason : "main menu"));
+    }
+}
+
+void ModMain::ReturnClientToHostMainMenuLobby(const char* reason)
+{
+    if (m_networkMode != CoopNetworkMode::Client ||
+        !IsGameReady() ||
+        m_saveLoadGuardActive ||
+        m_clientReturningToHostMainMenu)
+    {
+        return;
+    }
+
+    m_clientReturningToHostMainMenu = true;
+    m_areaLeaseActive = false;
+    m_clientAreaAuthorityActive = false;
+    m_areaLeaseLocalReady = false;
+    m_areaLeasePeerReady = false;
+    m_areaLeaseAwaitingHandoffSnapshot = false;
+    CloseMultiplayerUi("returning to host main menu lobby");
+    QueueCoopHudFeedback("HOST RETURNED TO MAIN MENU", 4.0f);
+    LogCoop(
+        std::string("host returned to main menu; unloading client back to pre-join session lobby reason=") +
+        (reason && reason[0] ? reason : "host main menu"));
+    std::string guardReason;
+    TryGuardedVoidCall(
+        "client return to host main menu",
+        []()
+        {
+            ArkPauseMenu::FOnConfirmExitShell(nullptr);
+        },
+        &guardReason);
+    if (!guardReason.empty())
+    {
+        LogCoop("client return to host main menu failed: " + guardReason);
+        m_clientReturningToHostMainMenu = false;
+    }
 }
 
 bool ModMain::IsClientWaitingInHostMainMenuLobby() const
@@ -38367,6 +38456,29 @@ void ModMain::MainUpdate(unsigned updateFlags)
         m_multiplayerOpenedFromNativePauseMenu = false;
         m_multiplayerUiTab = 4;
         ArmMultiplayerUiInputGuard();
+    }
+    if (m_networkMode == CoopNetworkMode::Client &&
+        IsGameReady() &&
+        !m_saveLoadGuardActive &&
+        !m_clientReturningToHostMainMenu &&
+        !m_clientParallelHostLoadActive &&
+        !m_pendingHostWorldLoadAfterPlayerState &&
+        m_hasRemoteSession)
+    {
+        const auto hostIt = m_sessionHostAccountToken != 0
+            ? m_remotePeers.find(m_sessionHostAccountToken)
+            : std::find_if(
+                m_remotePeers.begin(),
+                m_remotePeers.end(),
+                [](const auto& entry)
+                {
+                    return (entry.second.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0;
+                });
+        if (hostIt != m_remotePeers.end() &&
+            (hostIt->second.sessionFlags & CoopProtocol::kSessionFlagHostInMainMenu) != 0)
+        {
+            ReturnClientToHostMainMenuLobby("host session flag");
+        }
     }
     if (m_showMultiplayerUi &&
         m_multiplayerOpenedFromNativeMainMenu &&
@@ -55797,6 +55909,8 @@ void ModMain::ResetAreaObjectEventState(const char* lastEvent, bool preserveArea
 
 void ModMain::StartHost()
 {
+    m_hostInNativeMainMenu = !IsGameReady() && !m_saveLoadGuardActive;
+    m_clientReturningToHostMainMenu = false;
     if (m_multiplayerRestartRequired && !m_sharedDropDeliveryRecoveryRequired && !m_saveLoadGuardActive && !IsGameReady())
         m_multiplayerRestartRequired = false;
     if (m_hostInventorySession == HostInventorySession::LoadingCheckpoint ||
@@ -56748,6 +56862,8 @@ void ModMain::StartClient()
 
 void ModMain::StopNetwork()
 {
+    m_hostInNativeMainMenu = false;
+    m_clientReturningToHostMainMenu = false;
     m_allowAuthorizedClientLoadGame = false;
     const bool preserveHostInventoryWorld = HasContinuingHostInventoryWorld();
     if (!preserveHostInventoryWorld)
@@ -58169,6 +58285,14 @@ bool ModMain::BuildSessionHelloPacket(CoopProtocol::SessionHelloPacket& packet)
         packet.flags |= CoopProtocol::kSessionFlagHostAuthority;
     if (m_networkMode == CoopNetworkMode::Host && m_identityConfig.Data().friendlyFire)
         packet.flags |= CoopProtocol::kSessionFlagFriendlyFire;
+    if (m_networkMode == CoopNetworkMode::Host &&
+        m_hostInNativeMainMenu &&
+        !IsGameReady() &&
+        !m_saveLoadGuardActive &&
+        !m_hostManualLoadPreloadTransferStarted)
+    {
+        packet.flags |= CoopProtocol::kSessionFlagHostInMainMenu;
+    }
     if (m_networkMode == CoopNetworkMode::Client &&
         (m_pendingHostWorldRequest ||
             (m_remoteWorldEpoch != 0 && m_localWorldEpoch != m_remoteWorldEpoch)))

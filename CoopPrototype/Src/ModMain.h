@@ -2463,6 +2463,8 @@ private:
     bool IsEnemyReplicationGameplayReady() const;
     bool IsEnemyRosterReceiveReady() const;
     bool IsClientAreaAuthorityActive() const;
+    void ClearLoadGuardOnMainMenuReached(const char* reason);
+    void ReturnClientToHostMainMenuLobby(const char* reason);
     uint32_t GetHostActiveSessionWorldEpoch() const;
     void ResetHostLiveShadowAreaJournalIfScopeChanged(uint32_t epoch, uint64_t saveKeyHash);
     bool RecordHostLiveShadowAreaObjectEvent(
@@ -5298,6 +5300,8 @@ private:
     CoopAreaObjectJournal m_hostLiveShadowAreaObjectJournal;
     uint64_t m_hostLiveShadowJournalSaveKeyHash = 0;
     uint32_t m_hostLiveShadowJournalEpoch = 0;
+    bool m_hostInNativeMainMenu = false;
+    bool m_clientReturningToHostMainMenu = false;
     CoopEvents::Router m_eventRouter;
     CoopRuntimeExtractor m_runtimeExtractor;
     NullUi m_nullUi;

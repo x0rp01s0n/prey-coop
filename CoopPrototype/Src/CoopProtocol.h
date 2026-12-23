@@ -176,6 +176,7 @@ constexpr uint32_t kSessionFlagWorldReady = 1u << 0;
 constexpr uint32_t kSessionFlagHostAuthority = 1u << 1;
 constexpr uint32_t kSessionFlagNeedsHostWorld = 1u << 2;
 constexpr uint32_t kSessionFlagFriendlyFire = 1u << 3;
+constexpr uint32_t kSessionFlagHostInMainMenu = 1u << 4;
 constexpr uint32_t kWorldSyncFlagLoadSave = 1u << 0;
 constexpr uint32_t kWorldSyncFlagHasSavePath = 1u << 1;
 constexpr uint32_t kWorldSyncFlagNeedsSaveTransfer = 1u << 2;
