@@ -110,8 +110,11 @@ int main(int argc, char** argv)
     assert(gWrittenPayload.find("resetTransientState=1\n") != std::string::npos);
     assert(gWrittenPayload.find("abilityCount=0\n") != std::string::npos);
     assert(gWrittenPayload.find("inventoryCount=1\n") != std::string::npos);
-    assert(gWrittenPayload.find("item=10739735956144611849 1 -1 -1 0 1 3 16 0 1 1.000000 0 0 0 0\n") != std::string::npos);
+    assert(gWrittenPayload.find("item=10739735956144611849 1 -1 -1 0 2 1 17 -1 1 100.000000 0 0 0 0\n") != std::string::npos);
     assert(gWrittenPayload.find("equippedWeapon=10739735956144611849\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelectCount=2\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelect=0 0 1 10739735956144611849\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelect=1 0 1 10739735956144611849\n") != std::string::npos);
     assert(gWrittenPayload.find("position=1.500000 2.500000 3.500000\n") != std::string::npos);
 
     mod.gameReady = false;
@@ -121,8 +124,10 @@ int main(int argc, char** argv)
     assert(gWrittenPayload.find("psychoscopeAvailable=0\n") != std::string::npos);
     assert(gWrittenPayload.find("collectedWorldPickupCount=0\n") != std::string::npos);
     assert(gWrittenPayload.find("inventoryCount=1\n") != std::string::npos);
-    assert(gWrittenPayload.find("item=10739735956144611849 1 -1 -1 0 1 3 16 0 1 1.000000 0 0 0 0\n") != std::string::npos);
+    assert(gWrittenPayload.find("item=10739735956144611849 1 -1 -1 0 2 1 17 -1 1 100.000000 0 0 0 0\n") != std::string::npos);
     assert(gWrittenPayload.find("equippedWeapon=10739735956144611849\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelectCount=2\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelect=1 0 1 10739735956144611849\n") != std::string::npos);
     assert(gWrittenPayload.find("username=Player\n") != std::string::npos);
     assert(gWrittenPayload.find("position=") == std::string::npos);
     return 0;
@@ -140,6 +145,11 @@ int main(int argc, char** argv)
             check=True,
         )
         subprocess.run([str(binary), str(state_file)], check=True)
+
+    sidecar_cpp = (src / "CoopPlayerSidecar.cpp").read_text()
+    assert "item->SetFavorite(favorite);" in sidecar_cpp
+    assert "EnsureLocalPlayerWeaponRegistered(equippedId, \"sidecar equipment restore\");" in sidecar_cpp
+    assert "sidecar inventory already applied during native PostSerialize items=" in sidecar_cpp
 
     print("Default player state tests passed (health=1000.000000 1000.000000)")
 

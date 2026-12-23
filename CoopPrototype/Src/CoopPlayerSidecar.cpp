@@ -934,8 +934,10 @@ void TryApplySidecarFlagsToRestoredItem(
             "coop restore apply item flags",
             [&]()
             {
-                item->m_bFavorite = (sidecarItem.flags & kPlayerInventoryItemFlagFavorite) != 0;
-                item->m_bJunk = (sidecarItem.flags & kPlayerInventoryItemFlagJunk) != 0;
+                const bool favorite = (sidecarItem.flags & kPlayerInventoryItemFlagFavorite) != 0;
+                item->SetFavorite(favorite);
+                if (!favorite)
+                    item->m_bJunk = (sidecarItem.flags & kPlayerInventoryItemFlagJunk) != 0;
                 item->m_bPlotCritical = (sidecarItem.flags & kPlayerInventoryItemFlagPlotCritical) != 0;
             },
             &reason))
@@ -4899,6 +4901,12 @@ bool ModMain::ApplyLocalPlayerSidecar(const PlayerSidecarState& state, const cha
         queuedInventoryItems = static_cast<uint32_t>(state.inventory.size());
         QueuePlayerSidecarInventoryRestore(state.inventory, true, reason && reason[0] ? reason : "player sidecar apply");
     }
+    else if (state.hasInventory && m_suppressNextPlayerSidecarInventoryApply)
+    {
+        LogCoop(
+            "sidecar inventory already applied during native PostSerialize items=" +
+            std::to_string(state.inventory.size()));
+    }
     else if (state.hasInventory && !m_enableExperimentalInventoryRestore)
     {
         LogCoop(
@@ -4981,6 +4989,9 @@ bool ModMain::RestorePlayerSidecarEquipment(const PlayerSidecarState& state, con
     const unsigned equippedId = findWeaponId(state.equippedWeaponArchetypeId);
     if (equippedId != 0)
     {
+        const auto& weaponIds = player->m_weaponComponent.m_weaponEntityIds;
+        if (std::find(weaponIds.begin(), weaponIds.end(), equippedId) == weaponIds.end())
+            EnsureLocalPlayerWeaponRegistered(equippedId, "sidecar equipment restore");
         equipped = TryGuardedCall(
             "player sidecar EquipWeapon",
             [&]() { return player->m_weaponComponent.EquipWeapon(equippedId); },

@@ -80096,11 +80096,13 @@ bool ModMain::WriteDefaultHostPlayerStateFile(const std::string& path, const std
     output << "chipsetCount=0\n";
     output << "statusCount=0\n";
     // Starter loadout: give every fresh client a baseline Wrench so they are not defenseless mid-game.
-    // Archetype 10739735956144611849 = ArkPickups.Weapons.Wrench (1x3 grid, auto-placed, weapon flag 16).
+    // Archetype 10739735956144611849 = ArkPickups.Weapons.Wrench (2x1 grid, auto-placed, flags 17 = Weapon|Favorite, category -1, condition 100).
     output << "inventoryCount=1\n";
-    output << "item=10739735956144611849 1 -1 -1 0 1 3 16 0 1 1.000000 0 0 0 0\n";
+    output << "item=10739735956144611849 1 -1 -1 0 2 1 17 -1 1 100.000000 0 0 0 0\n";
     output << "equippedWeapon=10739735956144611849\n";
-    output << "quickSelectCount=0\n";
+    output << "quickSelectCount=2\n";
+    output << "quickSelect=0 0 1 10739735956144611849\n";
+    output << "quickSelect=1 0 1 10739735956144611849\n";
 
     const std::string payload = output.str();
     if (payload.empty() || !WriteTextFileWithIntegrityHash(filePath, payload))
