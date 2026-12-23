@@ -195,6 +195,8 @@ public:
     {
         Vec3 position = Vec3(ZERO);
         Vec3 direction = Vec3(0.0f, 1.0f, 0.0f);
+        uint64_t sourceGuid = 0;
+        float scale = 1.0f;
         int hitPhysicsId = 0;
         int attachedPhysicsId = 0;
         int partId = 0;
@@ -475,7 +477,13 @@ public:
         uint32_t flags,
         const char* reason,
         const Vec3* finalPositionOverride = nullptr);
-    void QueueLocalGooDestroyForHook(EntityId projectileEntityId, EntityId ownerEntityId, const char* reason);
+    void QueueLocalGooDestroyForHook(
+        EntityId projectileEntityId,
+        EntityId ownerEntityId,
+        const char* reason,
+        const GooSpawnContext* preCapturedContext = nullptr);
+    bool IsTrackedRemoteGooEntity(EntityId entityId) const;
+    void ForgetSentLocalGooDestroySource(EntityId entityId);
     bool IsNetworkOriginatedGooDestroyActive() const;
     bool IsNetworkOriginatedGooDestroyActive(EntityId gooEntityId) const;
     void MarkNetworkOriginatedGooDestroy(EntityId gooEntityId);
@@ -2735,6 +2743,7 @@ private:
     bool SendLocalPlayerStatus(uint32_t flags, uint32_t reason, const Vec3* overridePosition = nullptr, const Quat* overrideRotation = nullptr);
     bool TeleportLocalPlayer(const Vec3& position, const Quat& rotation);
     void SetLocalPlayerViewRotationAfterTeleport(const Quat& rotation);
+    void NormalizeGroundedLocalPlayerOrientation(const char* reason, bool clearTransientLeanAndRoll);
     bool TeleportLocalPlayerNearRemote(uint32_t reason);
     bool TeleportRemoteProxyNearLocal(uint32_t reason);
     void TickDownedState(float frameTime);
@@ -5302,6 +5311,9 @@ private:
     uint32_t m_hostLiveShadowJournalEpoch = 0;
     bool m_hostInNativeMainMenu = false;
     bool m_clientReturningToHostMainMenu = false;
+    bool m_wasSaveLoadGuardActiveForCameraNormalize = false;
+    bool m_wasWaitingForPostLoadContinueForCameraNormalize = false;
+    float m_postLoadUprightCameraGraceSeconds = 0.0f;
     CoopEvents::Router m_eventRouter;
     CoopRuntimeExtractor m_runtimeExtractor;
     NullUi m_nullUi;

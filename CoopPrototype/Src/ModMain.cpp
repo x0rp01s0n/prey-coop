@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include "CoopPlayerOrientationPolicy.h"
 #include "CoopNetConfig.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopChat.h"
@@ -13552,6 +13553,72 @@ static void ArkTurret_StopPickupMode_Hook(ArkTurret* turret)
     QueueTurretStateAfterNativeTransition(turret, "ArkTurret::StopPickupMode");
 }
 
+static bool CaptureGooDestroySnapshot(
+    EntityId projectileId,
+    CArkProjectileGoo* goo,
+    ModMain::GooSpawnContext& out)
+{
+    out = ModMain::GooSpawnContext();
+    bool hasPosition = false;
+    bool hasGuid = false;
+    if (projectileId != INVALID_ENTITYID && projectileId != 0 && gEnv && gEnv->pEntitySystem)
+    {
+        if (IEntity* gooEntity = gEnv->pEntitySystem->GetEntity(projectileId))
+        {
+            uint64_t guid = 0;
+            if (TryGuardedCall("goo destroy pre-capture guid", [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); }, guid, nullptr) &&
+                guid != 0)
+            {
+                out.sourceGuid = guid;
+                hasGuid = true;
+            }
+            Vec3 entityPos(ZERO);
+            if (TryGuardedCall("goo destroy pre-capture pos", [gooEntity]() -> Vec3 { return gooEntity->GetWorldPos(); }, entityPos, nullptr) &&
+                IsFiniteVec3Trace(entityPos) &&
+                entityPos.GetLengthSquared() > 0.0001f)
+            {
+                out.position = entityPos;
+                hasPosition = true;
+            }
+            Vec3 entityDir(0.0f, 1.0f, 0.0f);
+            if (TryGuardedCall("goo destroy pre-capture dir", [gooEntity]() -> Vec3 { return gooEntity->GetWorldRotation().GetColumn1(); }, entityDir, nullptr) &&
+                IsFiniteVec3Trace(entityDir) &&
+                entityDir.GetLengthSquared() > 0.0001f)
+            {
+                out.direction = entityDir;
+            }
+        }
+    }
+    if (!goo && projectileId != INVALID_ENTITYID && projectileId != 0)
+        goo = CArkProjectileGoo::GetProjectileGooFromEntityId(projectileId);
+    if (goo)
+    {
+        Vec3 finalPos(ZERO);
+        if (TryGuardedCall("goo destroy pre-capture finalPos", [goo]() -> Vec3 { return goo->m_finalPosition; }, finalPos, nullptr) &&
+            IsFiniteVec3Trace(finalPos) &&
+            finalPos.GetLengthSquared() > 0.0001f)
+        {
+            out.position = finalPos;
+            hasPosition = true;
+        }
+        Vec3 normal(0.0f, 1.0f, 0.0f);
+        if (TryGuardedCall("goo destroy pre-capture normal", [goo]() -> Vec3 { return goo->GetWorldInitialNormal(); }, normal, nullptr) &&
+            IsFiniteVec3Trace(normal) &&
+            normal.GetLengthSquared() > 0.0001f)
+        {
+            out.direction = normal;
+        }
+        float scale = 0.0f;
+        if (TryGuardedCall("goo destroy pre-capture scale", [goo]() -> float { return goo->m_currentScale; }, scale, nullptr) &&
+            std::isfinite(scale) &&
+            scale > 0.001f)
+        {
+            out.scale = scale;
+        }
+    }
+    return hasPosition || hasGuid;
+}
+
 static CArkProjectileGoo* ArkProjectileGoo_SpawnProjectileGoo_Hook(
     const CArkProjectileGoo::ArkGooSpawnParameters& params,
     const bool ammoIsPooled)
@@ -13578,14 +13645,30 @@ static CArkProjectileGoo* ArkProjectileGoo_SpawnProjectileGoo_Hook(
             ModMain::GooSpawnContext context;
             context.position = params.m_finalPoint;
             context.direction = params.m_spawnDirection;
+            context.scale = std::max(0.05f, params.m_spawnSize);
+            if (projectileId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            {
+                if (IEntity* gooEntity = gEnv->pEntitySystem->GetEntity(projectileId))
+                {
+                    TryGuardedCall(
+                        "goo spawn context guid",
+                        [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); },
+                        context.sourceGuid,
+                        nullptr);
+                }
+            }
             context.hitPhysicsId = params.m_hitPhysicsId;
             context.attachedPhysicsId = params.m_attachedPhysicsId;
             context.partId = params.m_partId;
             context.surfaceIndex = params.m_surfaceIndex;
             context.terrain = params.m_bTerrain;
+            gMod->ForgetSentLocalGooDestroySource(sourceProjectileId);
             gMod->RememberLocalGooSpawnContext(sourceProjectileId, context);
             if (params.m_projectileId != 0 && static_cast<EntityId>(params.m_projectileId) != sourceProjectileId)
+            {
+                gMod->ForgetSentLocalGooDestroySource(static_cast<EntityId>(params.m_projectileId));
                 gMod->RememberLocalGooSpawnContext(static_cast<EntityId>(params.m_projectileId), context);
+            }
         }
         if (goo &&
             IsValidGooSpawnParameters(params) &&
@@ -13830,6 +13913,31 @@ static void ArkProjectileGoo_SendOutMaxGooPackage_Hook(CArkProjectileGoo* goo, c
         return;
     }
 
+    if (IsFiniteVec3Trace(resultPosition) && resultPosition.GetLengthSquared() > 0.0001f)
+    {
+        ModMain::GooSpawnContext updatedContext = spawnContext;
+        updatedContext.position = resultPosition;
+        updatedContext.direction = resultDirection;
+        updatedContext.scale = resultScale > 0.0f ? resultScale : 1.0f;
+        updatedContext.hitPhysicsId = resultHitPhysicsId;
+        updatedContext.attachedPhysicsId = resultAttachedPhysicsId;
+        updatedContext.partId = resultPartId;
+        updatedContext.surfaceIndex = resultSurfaceIndex;
+        updatedContext.terrain = resultTerrain;
+        if (updatedContext.sourceGuid == 0 && gEnv && gEnv->pEntitySystem)
+        {
+            if (IEntity* gooEntity = gEnv->pEntitySystem->GetEntity(projectileId))
+            {
+                TryGuardedCall(
+                    "max goo context guid",
+                    [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); },
+                    updatedContext.sourceGuid,
+                    nullptr);
+            }
+        }
+        gMod->RememberLocalGooSpawnContext(projectileId, updatedContext);
+    }
+
     gMod->QueueLocalGooResultForHook(
         projectileId,
         INVALID_ENTITYID,
@@ -13872,6 +13980,8 @@ static void ArkProjectileGoo_StateUpdate_Hook(CArkProjectileGoo* goo, const SEnt
 static void ArkProjectileGoo_Destroy_Hook(CArkProjectileGoo* goo, const bool deleting, const bool destroyImmediate)
 {
     const EntityId projectileId = ResolveProjectileEntityId(goo, "goo Destroy GetEntity");
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(projectileId, goo, preCaptured);
     if (gMod)
     {
         std::string detail;
@@ -13899,9 +14009,13 @@ static void ArkProjectileGoo_Destroy_Hook(CArkProjectileGoo* goo, const bool del
                     detail.c_str());
             }
         }
-        else if (EnvFlagEnabled("COOP_GOO_DESTROY_FROM_PROJECTILE_DESTROY"))
+        else if (!deleting || EnvFlagEnabled("COOP_GOO_DESTROY_FROM_PROJECTILE_DESTROY"))
         {
-            gMod->QueueLocalGooDestroyForHook(projectileId, INVALID_ENTITYID, "Destroy before");
+            gMod->QueueLocalGooDestroyForHook(
+                projectileId,
+                INVALID_ENTITYID,
+                "Destroy before",
+                hasPreCaptured ? &preCaptured : nullptr);
         }
     }
     s_hookArkProjectileGooDestroy.InvokeOrig(goo, deleting, destroyImmediate);
@@ -13919,6 +14033,11 @@ static void ArkProjectileGoo_Destroy_Hook(CArkProjectileGoo* goo, const bool del
 static void ArkProjectileGoo_StartDestroy_Hook(CArkProjectileGoo* goo)
 {
     const EntityId projectileId = ResolveProjectileEntityId(goo, "goo StartDestroy GetEntity");
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(projectileId, goo, preCaptured);
+    bool wasAlreadyDestroying = false;
+    if (goo)
+        TryGuardedCall("goo StartDestroy read destroying", [goo]() -> bool { return goo->m_isDestroying; }, wasAlreadyDestroying, nullptr);
     if (gMod && GooProjectileTraceEnabled())
     {
         const std::string detail = BuildGooProjectileDetail(goo, "before");
@@ -13959,7 +14078,28 @@ static void ArkProjectileGoo_StartDestroy_Hook(CArkProjectileGoo* goo)
         }
         else
         {
-            gMod->QueueLocalGooDestroyForHook(projectileId, INVALID_ENTITYID, "StartDestroy after");
+            gMod->QueueLocalGooDestroyForHook(
+                projectileId,
+                INVALID_ENTITYID,
+                "StartDestroy after",
+                hasPreCaptured ? &preCaptured : nullptr);
+            if (!wasAlreadyDestroying &&
+                goo &&
+                gMod->IsTrackedRemoteGooEntity(projectileId) &&
+                gEnv &&
+                gEnv->pEntitySystem &&
+                gEnv->pEntitySystem->GetEntity(projectileId) != nullptr)
+            {
+                bool isDestroyingNow = false;
+                TryGuardedCall("goo StartDestroy remote destroying check", [goo]() -> bool { return goo->m_isDestroying; }, isDestroyingNow, nullptr);
+                if (isDestroyingNow)
+                {
+                    TryGuardedVoidCall(
+                        "remote goo local StartDestroy finish immediate",
+                        [goo]() { goo->Destroy(false, true); },
+                        nullptr);
+                }
+            }
         }
     }
 }
@@ -14076,7 +14216,12 @@ static void ArkProjectileGooPhysicsManager_AddGooOnDynamicEntity_Hook(
         "GooPhysics AddGooOnDynamicEntity after");
 }
 
-static void QueueGooDestroyFromNativeRemove(unsigned gooId, unsigned relatedEntityId, const char* stage, uint32_t flags)
+static void QueueGooDestroyFromNativeRemove(
+    unsigned gooId,
+    unsigned relatedEntityId,
+    const char* stage,
+    uint32_t flags,
+    const ModMain::GooSpawnContext* preCapturedContext = nullptr)
 {
     if (!gMod || gooId == 0 || gooId == INVALID_ENTITYID)
         return;
@@ -14116,7 +14261,8 @@ static void QueueGooDestroyFromNativeRemove(unsigned gooId, unsigned relatedEnti
     gMod->QueueLocalGooDestroyForHook(
         static_cast<EntityId>(gooId),
         static_cast<EntityId>(relatedEntityId),
-        stage && stage[0] ? stage : "Goo remove");
+        stage && stage[0] ? stage : "Goo remove",
+        preCapturedContext);
 }
 
 static void ArkProjectileGooPhysicsManager_RemoveGooOnDynamicEntity_Hook(
@@ -14125,6 +14271,8 @@ static void ArkProjectileGooPhysicsManager_RemoveGooOnDynamicEntity_Hook(
     const unsigned gooId,
     const bool updateListState)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkProjectileGooPhysicsManagerRemoveGooOnDynamicEntity.InvokeOrig(
         manager,
         dynamicEntityId,
@@ -14134,7 +14282,8 @@ static void ArkProjectileGooPhysicsManager_RemoveGooOnDynamicEntity_Hook(
         gooId,
         dynamicEntityId,
         "GooPhysics RemoveGooOnDynamicEntity after",
-        updateListState ? 1u : 0u);
+        updateListState ? 1u : 0u,
+        hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static void ArkProjectileGooPhysicsManager_RemoveStaticGoo_Hook(
@@ -14143,6 +14292,8 @@ static void ArkProjectileGooPhysicsManager_RemoveStaticGoo_Hook(
     const unsigned dynamicEntityId,
     const bool updateListState)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkProjectileGooPhysicsManagerRemoveStaticGoo.InvokeOrig(
         manager,
         gooId,
@@ -14152,7 +14303,8 @@ static void ArkProjectileGooPhysicsManager_RemoveStaticGoo_Hook(
         gooId,
         dynamicEntityId,
         "GooPhysics RemoveStaticGoo after",
-        updateListState ? 1u : 0u);
+        updateListState ? 1u : 0u,
+        hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static void ArkProjectileGooPhysicsManager_RemovePermStaticGoo_Hook(
@@ -14160,12 +14312,15 @@ static void ArkProjectileGooPhysicsManager_RemovePermStaticGoo_Hook(
     const unsigned gooId,
     const unsigned dynamicEntityId)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkProjectileGooPhysicsManagerRemovePermStaticGoo.InvokeOrig(manager, gooId, dynamicEntityId);
     QueueGooDestroyFromNativeRemove(
         gooId,
         dynamicEntityId,
         "GooPhysics RemovePermStaticGoo after",
-        0u);
+        0u,
+        hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static bool ArkProjectileGooPhysicsManager_RemoveTempStaticGoo_Hook(
@@ -14174,6 +14329,8 @@ static bool ArkProjectileGooPhysicsManager_RemoveTempStaticGoo_Hook(
     const unsigned dynamicEntityId,
     const bool deleteOverlappingGoo)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     const bool result = s_hookArkProjectileGooPhysicsManagerRemoveTempStaticGoo.InvokeOrig(
         manager,
         gooId,
@@ -14185,21 +14342,26 @@ static bool ArkProjectileGooPhysicsManager_RemoveTempStaticGoo_Hook(
             gooId,
             dynamicEntityId,
             "GooPhysics RemoveTempStaticGoo after",
-            deleteOverlappingGoo ? 1u : 0u);
+            deleteOverlappingGoo ? 1u : 0u,
+            hasPreCaptured ? &preCaptured : nullptr);
     }
     return result;
 }
 
 static void ArkGlooIslandNavLinkManager_Remove_Hook(CArkGlooIslandNavLinkManager* manager, const unsigned gooId)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkGlooIslandNavLinkManagerRemove.InvokeOrig(manager, gooId);
-    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Remove after", 0u);
+    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Remove after", 0u, hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static void ArkGlooIslandNavLinkManager_Break_Hook(CArkGlooIslandNavLinkManager* manager, const unsigned gooId)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkGlooIslandNavLinkManagerBreak.InvokeOrig(manager, gooId);
-    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Break after", 0u);
+    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Break after", 0u, hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static thread_local uint32_t s_playerGrenadeDetonationHookDepth = 0;
@@ -38553,6 +38715,7 @@ void ModMain::MainUpdate(unsigned updateFlags)
     }
     if (m_saveLoadGuardActive)
     {
+        m_wasSaveLoadGuardActiveForCameraNormalize = true;
         const bool traceLoadGuard = EnvFlagEnabled("COOP_TRACE_MAIN_LOAD_GUARD");
         const float loadGuardFrameTime = std::max(frameTime, 0.1f);
         TickLoadControlNetwork(loadGuardFrameTime);
@@ -38593,6 +38756,24 @@ void ModMain::MainUpdate(unsigned updateFlags)
     }
     EnforceClientPlayerStateApplyInvariant("main update before player sidecar");
     TickPlayerSidecar(frameTime);
+    if (m_wasSaveLoadGuardActiveForCameraNormalize && !m_saveLoadGuardActive)
+        m_postLoadUprightCameraGraceSeconds = 2.5f;
+    m_wasSaveLoadGuardActiveForCameraNormalize = m_saveLoadGuardActive;
+    if (m_wasWaitingForPostLoadContinueForCameraNormalize && !m_waitingForPostLoadContinue)
+        m_postLoadUprightCameraGraceSeconds = 2.5f;
+    m_wasWaitingForPostLoadContinueForCameraNormalize = m_waitingForPostLoadContinue;
+    if (IsGameReady() && !m_saveLoadGuardActive && !m_waitingForPostLoadContinue)
+    {
+        if (m_postLoadUprightCameraGraceSeconds > 0.0f)
+        {
+            m_postLoadUprightCameraGraceSeconds = std::max(0.0f, m_postLoadUprightCameraGraceSeconds - std::max(0.0f, realFrameTime));
+            NormalizeGroundedLocalPlayerOrientation("post_load_grace", true);
+        }
+        else
+        {
+            NormalizeGroundedLocalPlayerOrientation("grounded_roll_guard", false);
+        }
+    }
     if (m_pendingPostJoinModalCleanup &&
         m_networkMode == CoopNetworkMode::Client &&
         !m_saveLoadGuardActive &&
@@ -51451,6 +51632,229 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             action + "_state_" + std::to_string(parsedState) +
             "_detail_" + StatusToken(detail.empty() ? std::string("usage_state_bits_0_15") : detail);
     }
+    else if (command == "coop_goo_electrical_probe")
+    {
+        action = "goo_electrical_probe";
+        const std::string subcmd = args.empty() ? std::string() : args[0];
+        IEntity* bestBoxEntity = nullptr;
+        ArkElectricalBox* bestBox = nullptr;
+        Vec3 boxPos(ZERO);
+        float bestDistSq = 1e30f;
+        Vec3 playerPos(ZERO);
+        if (IsGameReady() && ArkPlayer::GetInstance().GetEntity())
+            playerPos = ArkPlayer::GetInstance().GetEntity()->GetWorldPos();
+        if (gEnv && gEnv->pEntitySystem)
+        {
+            IEntityIt* rawIt = gEnv->pEntitySystem->GetEntityIterator();
+            if (rawIt)
+            {
+                IEntityItPtr it = rawIt;
+                it->MoveFirst();
+                while (!it->IsEnd())
+                {
+                    IEntity* ent = it->Next();
+                    if (!ent)
+                        continue;
+                    IEntityClass* cls = ent->GetClass();
+                    const char* clsName = cls ? cls->GetName() : nullptr;
+                    if (!clsName || std::strcmp(clsName, "ArkElectricalBox") != 0)
+                        continue;
+                    const Vec3 p = ent->GetWorldPos();
+                    const float dSq = (p - playerPos).GetLengthSquared();
+                    if (dSq < bestDistSq)
+                    {
+                        ArkElectricalBox* candidate = nullptr;
+                        if (IGameObject* go = gEnv->pGame && gEnv->pGame->GetIGameFramework()
+                                ? gEnv->pGame->GetIGameFramework()->GetGameObject(ent->GetId())
+                                : nullptr)
+                        {
+                            candidate = static_cast<ArkElectricalBox*>(go->QueryExtension("ArkElectricalBox"));
+                        }
+                        if (candidate)
+                        {
+                            bestDistSq = dSq;
+                            bestBoxEntity = ent;
+                            bestBox = candidate;
+                            boxPos = p;
+                        }
+                    }
+                }
+            }
+        }
+        auto countGoo = [&boxPos](int& outTotal, int& outNearby, EntityId& outFirstNearby)
+        {
+            outTotal = 0;
+            outNearby = 0;
+            outFirstNearby = INVALID_ENTITYID;
+            if (!gEnv || !gEnv->pEntitySystem)
+                return;
+            IEntityIt* rawIt = gEnv->pEntitySystem->GetEntityIterator();
+            if (!rawIt)
+                return;
+            IEntityItPtr it = rawIt;
+            it->MoveFirst();
+            while (!it->IsEnd())
+            {
+                IEntity* ent = it->Next();
+                if (!ent)
+                    continue;
+                CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(ent->GetId());
+                if (!goo)
+                    continue;
+                ++outTotal;
+                Vec3 gooPos = ent->GetWorldPos();
+                TryGuardedCall("goo probe finalPos", [goo]() -> Vec3 { return goo->m_finalPosition; }, gooPos, nullptr);
+                if (!IsFiniteVec3Trace(gooPos) || gooPos.GetLengthSquared() <= 0.0001f)
+                    gooPos = ent->GetWorldPos();
+                if ((gooPos - boxPos).GetLengthSquared() <= 3.5f * 3.5f)
+                {
+                    ++outNearby;
+                    if (outFirstNearby == INVALID_ENTITYID)
+                        outFirstNearby = ent->GetId();
+                }
+            }
+        };
+        if (!bestBox || !bestBoxEntity)
+        {
+            ok = false;
+            commandDetail = "box=missing";
+        }
+        else
+        {
+            int totalBefore = 0, nearbyBefore = 0;
+            EntityId firstNearbyBefore = INVALID_ENTITYID;
+            countGoo(totalBefore, nearbyBefore, firstNearbyBefore);
+            EntityId spawnedId = INVALID_ENTITYID;
+            bool spawnOk = false;
+            bool explodeOk = false;
+            if (subcmd == "spawn_near_box")
+            {
+                QuatT sparkLoc;
+                sparkLoc.SetIdentity();
+                sparkLoc.t = boxPos;
+                TryGuardedCall("goo probe spark loc", [bestBox]() -> QuatT { return bestBox->GetSparkLoc(); }, sparkLoc, nullptr);
+                const Vec3 spawnPos = IsFiniteVec3Trace(sparkLoc.t) && sparkLoc.t.GetLengthSquared() > 0.0001f ? sparkLoc.t : boxPos;
+                CArkProjectileGoo::ArkGooSpawnParameters params;
+                params.m_projectileId = 0;
+                params.m_weaponClassName = "ArkWeaponGooGun";
+                params.m_hitPhysicsId = 0;
+                params.m_spawnerId = ArkPlayer::GetInstance().GetEntity() ? ArkPlayer::GetInstance().GetEntity()->GetId() : 0u;
+                params.m_ownerId = params.m_spawnerId;
+                params.m_finalPoint = spawnPos;
+                params.m_spawnDirection = Vec3(0.0f, 0.0f, 1.0f);
+                params.m_partId = 0;
+                params.m_spawnSize = 0.85f;
+                params.m_speedScale = 1.0f;
+                params.m_surfaceIndex = 0;
+                params.m_attachedPhysicsId = 0;
+                params.m_bTerrain = false;
+                CArkProjectileGoo* spawned = nullptr;
+                spawnOk = TryGuardedCall(
+                    "goo probe SpawnProjectileGoo",
+                    [&params]() -> CArkProjectileGoo* { return CArkProjectileGoo::SpawnProjectileGoo(params, false); },
+                    spawned,
+                    nullptr) && spawned != nullptr;
+                if (spawnOk)
+                {
+                    spawnedId = ResolveProjectileEntityId(spawned, "goo probe spawned GetEntity");
+                    TryGuardedVoidCall(
+                        "goo probe commit static goo",
+                        [spawned, spawnPos]()
+                        {
+                            spawned->UpdateFinalPosition(spawnPos);
+                            spawned->m_finalScale = 0.85f;
+                            spawned->m_currentScale = 0.85f;
+                            spawned->SetCurrentScale(0.85f, false);
+                            spawned->ChangeState(CArkProjectileGoo::EArkGooState::locked);
+                            spawned->StopScalingAndMoving();
+                            spawned->SwitchToStaticPhysics();
+                            spawned->SendOutMaxGooPackage(0.85f);
+                        },
+                        nullptr);
+                }
+            }
+            else if (subcmd == "explode")
+            {
+                explodeOk = TryGuardedVoidCall(
+                    "goo probe ExplodeNearbyGoo",
+                    [bestBox]() { bestBox->ExplodeNearbyGoo(); },
+                    nullptr);
+            }
+            int totalAfter = 0, nearbyAfter = 0;
+            EntityId firstNearbyAfter = INVALID_ENTITYID;
+            countGoo(totalAfter, nearbyAfter, firstNearbyAfter);
+            ok = subcmd.empty() ? true : (subcmd == "spawn_near_box" ? spawnOk : (subcmd == "explode" ? explodeOk : false));
+            std::ostringstream detail;
+            detail
+                << "sub=" << (subcmd.empty() ? "probe" : subcmd)
+                << ",box=" << bestBoxEntity->GetId()
+                << ",guid=" << bestBoxEntity->GetGuid()
+                << ",pos=" << FormatVec3Trace(boxPos)
+                << ",powered=" << (bestBox->m_bPowered ? 1 : 0)
+                << ",broken=" << (bestBox->m_repairable.m_bBroken ? 1 : 0)
+                << ",gooAccum=" << bestBox->m_gooAccumulation
+                << ",totalBefore=" << totalBefore
+                << ",nearbyBefore=" << nearbyBefore
+                << ",totalAfter=" << totalAfter
+                << ",nearbyAfter=" << nearbyAfter
+                << ",firstNearby=" << firstNearbyAfter
+                << ",spawned=" << spawnedId
+                << ",spawnOk=" << (spawnOk ? 1 : 0)
+                << ",explodeOk=" << (explodeOk ? 1 : 0);
+            commandDetail = detail.str();
+        }
+        m_networkStatus = (ok ? "goo_electrical_probe_ok_" : "goo_electrical_probe_failed_") + StatusToken(commandDetail);
+    }
+    else if (command == "coop_player_roll_probe")
+    {
+        action = "player_roll_probe";
+        if (!IsGameReady())
+        {
+            ok = false;
+            commandDetail = "game_not_ready";
+        }
+        else
+        {
+            ArkPlayer& player = ArkPlayer::GetInstance();
+            IEntity* playerEntity = player.GetEntity();
+            const std::string subcmd = args.empty() ? std::string() : args[0];
+            if (subcmd == "inject" && args.size() >= 2)
+            {
+                float degrees = 0.0f;
+                if (TryParseFloat(args[1], degrees))
+                {
+                    const float radians = degrees * (3.14159265f / 180.0f);
+                    const Quat current = player.GetViewRotation();
+                    const Quat rolled = (current * Quat::CreateRotationY(radians)).GetNormalized();
+                    player.SetViewRotation(rolled);
+                    player.m_movementFSM.m_cameraRoll = radians * 0.5f;
+                    player.m_camera.m_leanAmount = 0.5f;
+                    ok = true;
+                }
+            }
+            else
+            {
+                ok = subcmd.empty();
+            }
+            bool zeroG = false;
+            TryGuardedCall("roll probe IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr);
+            const Quat viewRot = player.GetViewRotation();
+            const Quat bodyRot = playerEntity ? playerEntity->GetWorldRotation() : Quat::CreateIdentity();
+            std::ostringstream detail;
+            detail
+                << "sub=" << (subcmd.empty() ? "probe" : subcmd)
+                << ",zeroG=" << (zeroG ? 1 : 0)
+                << ",state=" << static_cast<int>(player.m_movementFSM.m_currentStateId)
+                << ",camMode=" << static_cast<int>(player.m_camera.m_mode)
+                << ",viewRightZ=" << viewRot.GetColumn0().z
+                << ",bodyRightZ=" << bodyRot.GetColumn0().z
+                << ",cameraRoll=" << player.m_movementFSM.m_cameraRoll
+                << ",leanAmount=" << player.m_camera.m_leanAmount
+                << ",transRemain=" << player.m_camera.m_transitionTimeRemain;
+            commandDetail = detail.str();
+        }
+        m_networkStatus = (ok ? "player_roll_probe_ok_" : "player_roll_probe_failed_") + StatusToken(commandDetail);
+    }
     else if (command == "coop_hazard_repairable")
     {
         uint64_t parsedState = 0;
@@ -58631,6 +59035,11 @@ bool ModMain::TryCorrectRemoteGooFinalTransform(CArkProjectileGoo* goo, EntityId
     if (!isRemoteGoo)
         return false;
 
+    bool isDestroying = false;
+    TryGuardedCall("remote goo final transform read destroying", [goo]() -> bool { return goo->m_isDestroying; }, isDestroying, nullptr);
+    if (isDestroying)
+        return false;
+
     Vec3 finalPosition(ZERO);
     std::string guardReason;
     if (!TryGuardedCall(
@@ -58754,12 +59163,35 @@ void ModMain::ClearNetworkOriginatedGooDestroy(EntityId gooEntityId)
         m_networkOriginatedGooDestroyEntityIds.erase(static_cast<EntityId>(sourceIt->second));
 }
 
-void ModMain::QueueLocalGooDestroyForHook(EntityId projectileEntityId, EntityId ownerEntityId, const char* reason)
+bool ModMain::IsTrackedRemoteGooEntity(EntityId entityId) const
+{
+    if (entityId == INVALID_ENTITYID || entityId == 0)
+        return false;
+    return m_remoteGooResultEntityIds.find(entityId) != m_remoteGooResultEntityIds.end() ||
+        m_remoteGooEntityToSourceIds.find(entityId) != m_remoteGooEntityToSourceIds.end();
+}
+
+void ModMain::ForgetSentLocalGooDestroySource(EntityId entityId)
+{
+    if (entityId == INVALID_ENTITYID || entityId == 0)
+        return;
+    m_sentLocalGooDestroySourceEntityIds.erase(entityId);
+}
+
+void ModMain::QueueLocalGooDestroyForHook(
+    EntityId projectileEntityId,
+    EntityId ownerEntityId,
+    const char* reason,
+    const GooSpawnContext* preCapturedContext)
 {
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
         !IsSessionGameplayReady() ||
+        m_saveLoadGuardActive ||
+        m_hostInNativeMainMenu ||
+        m_arkLevelTransitionLoadActive ||
+        !IsGameReady() ||
         projectileEntityId == INVALID_ENTITYID)
     {
         return;
@@ -58786,18 +59218,61 @@ void ModMain::QueueLocalGooDestroyForHook(EntityId projectileEntityId, EntityId 
     Vec3 position(ZERO);
     Vec3 direction(0.0f, 1.0f, 0.0f);
     float spawnSize = 1.0f;
+    auto applyFallbackContext = [&](const GooSpawnContext& ctx)
+    {
+        if (sourceGuid == 0 && ctx.sourceGuid != 0)
+            sourceGuid = ctx.sourceGuid;
+        if (position.GetLengthSquared() <= 0.0001f && IsFiniteVec3Trace(ctx.position) && ctx.position.GetLengthSquared() > 0.0001f)
+            position = ctx.position;
+        if (direction.GetLengthSquared() <= 0.0001f && IsFiniteVec3Trace(ctx.direction) && ctx.direction.GetLengthSquared() > 0.0001f)
+            direction = ctx.direction;
+        if (spawnSize <= 0.001f && std::isfinite(ctx.scale) && ctx.scale > 0.001f)
+            spawnSize = ctx.scale;
+    };
     if (IEntity* gooEntity = gEnv && gEnv->pEntitySystem ? gEnv->pEntitySystem->GetEntity(projectileEntityId) : nullptr)
     {
         TryGuardedCall("goo destroy source guid", [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); }, sourceGuid, nullptr);
-        position = gooEntity->GetWorldPos();
-        direction = gooEntity->GetWorldRotation().GetColumn1();
+        Vec3 entityPos(ZERO);
+        if (TryGuardedCall("goo destroy entity pos", [gooEntity]() -> Vec3 { return gooEntity->GetWorldPos(); }, entityPos, nullptr) &&
+            IsFiniteVec3Trace(entityPos) && entityPos.GetLengthSquared() > 0.0001f)
+        {
+            position = entityPos;
+        }
+        Vec3 entityDir(0.0f, 1.0f, 0.0f);
+        if (TryGuardedCall("goo destroy entity dir", [gooEntity]() -> Vec3 { return gooEntity->GetWorldRotation().GetColumn1(); }, entityDir, nullptr) &&
+            IsFiniteVec3Trace(entityDir) && entityDir.GetLengthSquared() > 0.0001f)
+        {
+            direction = entityDir;
+        }
     }
     if (CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(projectileEntityId))
     {
-        TryGuardedCall("goo destroy final position", [goo]() -> Vec3 { return goo->m_finalPosition; }, position, nullptr);
-        TryGuardedCall("goo destroy normal", [goo]() -> Vec3 { return goo->GetWorldInitialNormal(); }, direction, nullptr);
-        TryGuardedCall("goo destroy scale", [goo]() -> float { return goo->m_currentScale; }, spawnSize, nullptr);
+        Vec3 finalPos(ZERO);
+        if (TryGuardedCall("goo destroy final position", [goo]() -> Vec3 { return goo->m_finalPosition; }, finalPos, nullptr) &&
+            IsFiniteVec3Trace(finalPos) && finalPos.GetLengthSquared() > 0.0001f)
+        {
+            position = finalPos;
+        }
+        Vec3 normal(0.0f, 1.0f, 0.0f);
+        if (TryGuardedCall("goo destroy normal", [goo]() -> Vec3 { return goo->GetWorldInitialNormal(); }, normal, nullptr) &&
+            IsFiniteVec3Trace(normal) && normal.GetLengthSquared() > 0.0001f)
+        {
+            direction = normal;
+        }
+        float scale = 0.0f;
+        if (TryGuardedCall("goo destroy scale", [goo]() -> float { return goo->m_currentScale; }, scale, nullptr) &&
+            std::isfinite(scale) && scale > 0.001f)
+        {
+            spawnSize = scale;
+        }
     }
+    if (preCapturedContext)
+        applyFallbackContext(*preCapturedContext);
+    GooSpawnContext cachedContext;
+    if (TryGetLocalGooSpawnContext(projectileEntityId, cachedContext))
+        applyFallbackContext(cachedContext);
+    if (sourceProjectileId != projectileEntityId && TryGetLocalGooSpawnContext(sourceProjectileId, cachedContext))
+        applyFallbackContext(cachedContext);
     if (!IsFiniteVec3Trace(position))
         position = Vec3(ZERO);
     if (!IsFiniteVec3Trace(direction))
@@ -63260,9 +63735,29 @@ bool ModMain::SendAreaJournalTransferTo(const CoopProtocol::AreaJournalTransferP
 
 bool ModMain::SendGooResultTo(const CoopProtocol::GooResultPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix)
 {
-    const bool directOk = SendPacketTo(&packet, sizeof(packet), address, port, failurePrefix);
-    const bool reliableOk = SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::GooResult), &packet, sizeof(packet), address, port, failurePrefix);
-    if (!directOk && !reliableOk)
+    bool sent = false;
+    bool anyOk = false;
+    if (m_networkMode == CoopNetworkMode::Host && !m_remotePeers.empty())
+    {
+        for (const auto& entry : m_remotePeers)
+        {
+            const RemotePeerSession& peer = entry.second;
+            if (peer.address == 0 || peer.port == 0 || !peer.sessionReady)
+                continue;
+            sent = true;
+            const bool directOk = SendPacketTo(&packet, sizeof(packet), peer.address, peer.port, failurePrefix);
+            const bool reliableOk = SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::GooResult), &packet, sizeof(packet), peer.address, peer.port, failurePrefix);
+            if (directOk || reliableOk)
+                anyOk = true;
+        }
+    }
+    if (!sent)
+    {
+        const bool directOk = SendPacketTo(&packet, sizeof(packet), address, port, failurePrefix);
+        const bool reliableOk = SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::GooResult), &packet, sizeof(packet), address, port, failurePrefix);
+        anyOk = directOk || reliableOk;
+    }
+    if (!anyOk)
         return false;
 
     ++m_sentGooResultPackets;
@@ -78674,11 +79169,13 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
 
         bool removed = false;
         bool nativeBreak = false;
+        bool immediateDestroy = false;
         bool fallbackRemove = false;
         bool islandBreak = false;
         bool physicsRemove = false;
         bool guidMatch = false;
         bool nearestMatch = false;
+        bool stillExists = false;
         std::string removeReason;
         std::string identityReason;
         if (remoteGooEntityId != INVALID_ENTITYID &&
@@ -78716,7 +79213,9 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                 }
             }
         }
-        if (remoteGooEntityId == INVALID_ENTITYID && IsFiniteVec3Trace(destroyPosition))
+        if (remoteGooEntityId == INVALID_ENTITYID &&
+            IsFiniteVec3Trace(destroyPosition) &&
+            destroyPosition.GetLengthSquared() > 0.0001f)
         {
             EntityId nearestEntityId = INVALID_ENTITYID;
             std::string nearestDetail;
@@ -78757,6 +79256,21 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                     &removeReason);
             }
 
+            if (gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr)
+            {
+                if (CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId))
+                {
+                    immediateDestroy = TryGuardedVoidCall(
+                        "remote goo destroy projectile Destroy immediate",
+                        [goo]()
+                        {
+                            goo->Destroy(false, true);
+                        },
+                        removeReason.empty() ? &removeReason : nullptr);
+                }
+            }
+
+            stillExists = gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
             CGame* game = gEnv->pGame ? static_cast<CGame*>(gEnv->pGame) : nullptr;
             CArkProjectileGooPhysicsManager* gooPhysicsManager =
                 game && game->m_pArkProjectileGooPhysicsManager
@@ -78766,7 +79280,7 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                 game && game->m_pArkGlooIslandNavLinkManager
                     ? game->m_pArkGlooIslandNavLinkManager.get()
                     : nullptr;
-            if (!nativeBreak && glooIslandManager)
+            if (stillExists && glooIslandManager)
             {
                 islandBreak = TryGuardedVoidCall(
                     "remote goo destroy GlooIsland::Break",
@@ -78778,7 +79292,7 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             }
 
             const unsigned relatedEntityId = packet.ownerId != 0 ? packet.ownerId : INVALID_ENTITYID;
-            if (!nativeBreak && gooPhysicsManager)
+            if (stillExists && gooPhysicsManager)
             {
                 bool dynamicRemove = false;
                 bool staticRemove = false;
@@ -78867,8 +79381,7 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
 
             const bool stillExistsAfterBreak =
                 gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
-            if (((!nativeBreak && !islandBreak && !physicsRemove) || EnvFlagEnabled("COOP_GOO_REMOTE_DESTROY_FALLBACK_REMOVE")) &&
-                stillExistsAfterBreak)
+            if (stillExistsAfterBreak)
             {
                 fallbackRemove = TryGuardedVoidCall(
                     "remote goo destroy RemoveEntity fallback",
@@ -78879,37 +79392,8 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                     removeReason.empty() ? &removeReason : nullptr);
             }
 
-            removed =
-                nativeBreak ||
-                islandBreak ||
-                physicsRemove ||
-                fallbackRemove ||
-                gEnv->pEntitySystem->GetEntity(remoteGooEntityId) == nullptr;
-            if (!removed && CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId))
-            {
-                CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId);
-                fallbackRemove = TryGuardedVoidCall(
-                    "remote goo destroy projectile Destroy fallback",
-                    [goo]()
-                    {
-                        goo->Destroy(false, true);
-                    },
-                    removeReason.empty() ? &removeReason : nullptr);
-                removed = fallbackRemove ||
-                    gEnv->pEntitySystem->GetEntity(remoteGooEntityId) == nullptr;
-            }
-            if (!removed && gEnv->pEntitySystem->GetEntity(remoteGooEntityId))
-            {
-                fallbackRemove = TryGuardedVoidCall(
-                    "remote goo destroy RemoveEntity final fallback",
-                    [remoteGooEntityId]()
-                    {
-                        gEnv->pEntitySystem->RemoveEntity(remoteGooEntityId, true);
-                    },
-                    removeReason.empty() ? &removeReason : nullptr);
-                removed = fallbackRemove ||
-                    gEnv->pEntitySystem->GetEntity(remoteGooEntityId) == nullptr;
-            }
+            stillExists = gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
+            removed = !stillExists || fallbackRemove || immediateDestroy || nativeBreak;
             m_applyingRemoteGooResult = false;
             if (m_networkOriginatedGooDestroyDepth > 0)
                 --m_networkOriginatedGooDestroyDepth;
@@ -78920,6 +79404,9 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             m_remoteGooSourceToEntityIds.erase(packet.projectileId);
             m_remoteGooSourceToEntityIds.erase(remoteGooEntityId);
             m_remoteGooSourceToEnemyNetIds.erase(packet.projectileId);
+            ForgetLocalGooSpawnContext(remoteGooEntityId);
+            if (packet.projectileId != 0)
+                ForgetLocalGooSpawnContext(static_cast<EntityId>(packet.projectileId));
         }
 
         if (remoteGooEntityId == INVALID_ENTITYID &&
@@ -78942,7 +79429,20 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                     },
                     &removeReason);
             }
-            if (!nativeBreak || EnvFlagEnabled("COOP_GOO_REMOTE_DESTROY_FALLBACK_REMOVE"))
+            if (gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr)
+            {
+                if (CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId))
+                {
+                    immediateDestroy = TryGuardedVoidCall(
+                        "remote goo destroy local source Destroy immediate",
+                        [goo]()
+                        {
+                            goo->Destroy(false, true);
+                        },
+                        removeReason.empty() ? &removeReason : nullptr);
+                }
+            }
+            if (gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr)
             {
                 fallbackRemove = TryGuardedVoidCall(
                     "remote goo destroy local source RemoveEntity fallback",
@@ -78955,7 +79455,8 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             m_applyingRemoteGooResult = false;
             if (m_networkOriginatedGooDestroyDepth > 0)
                 --m_networkOriginatedGooDestroyDepth;
-            removed = nativeBreak || fallbackRemove;
+            stillExists = gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
+            removed = !stillExists || nativeBreak || immediateDestroy || fallbackRemove;
         }
 
         ++m_appliedGooDestroyPackets;
@@ -78966,6 +79467,8 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             " guid=" + std::to_string(packet.sourceGuid) +
             " removed=" + std::to_string(removed ? 1 : 0) +
             " nativeBreak=" + std::to_string(nativeBreak ? 1 : 0) +
+            " immediateDestroy=" + std::to_string(immediateDestroy ? 1 : 0) +
+            " stillExists=" + std::to_string(stillExists ? 1 : 0) +
             " islandBreak=" + std::to_string(islandBreak ? 1 : 0) +
             " physicsRemove=" + std::to_string(physicsRemove ? 1 : 0) +
             " fallback=" + std::to_string(fallbackRemove ? 1 : 0) +
@@ -79114,11 +79617,31 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
         if (spawnedGooEntityId != INVALID_ENTITYID)
         {
             m_remoteGooResultEntityIds.insert(spawnedGooEntityId);
+            ForgetSentLocalGooDestroySource(spawnedGooEntityId);
             if (packet.projectileId != 0)
             {
                 m_remoteGooSourceToEntityIds[packet.projectileId] = spawnedGooEntityId;
                 m_remoteGooEntityToSourceIds[spawnedGooEntityId] = packet.projectileId;
+                ForgetSentLocalGooDestroySource(static_cast<EntityId>(packet.projectileId));
             }
+            GooSpawnContext remoteContext;
+            remoteContext.position = hardFinalPosition;
+            remoteContext.direction = direction;
+            remoteContext.scale = scale;
+            remoteContext.sourceGuid = packet.sourceGuid;
+            if (gEnv && gEnv->pEntitySystem)
+            {
+                if (IEntity* entity = gEnv->pEntitySystem->GetEntity(spawnedGooEntityId))
+                {
+                    uint64_t localGuid = 0;
+                    if (TryGuardedCall("remote goo context guid", [entity]() -> EntityGUID { return entity->GetGuid(); }, localGuid, nullptr) &&
+                        localGuid != 0)
+                    {
+                        remoteContext.sourceGuid = localGuid;
+                    }
+                }
+            }
+            RememberLocalGooSpawnContext(spawnedGooEntityId, remoteContext);
         }
     }
 
@@ -81374,8 +81897,21 @@ bool ModMain::WriteDefaultHostPlayerStateFile(const std::string& path, const std
         ArkPlayer& player = ArkPlayer::GetInstance();
         if (IEntity* playerEntity = player.GetEntity())
         {
-            rotation = MakeUprightPlayerBodyRotation(playerEntity->GetWorldRotation());
-            viewRotation = player.GetViewRotation();
+            bool zeroG = false;
+            TryGuardedCall("default player state IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr);
+            const Quat rawBodyRot = playerEntity->GetWorldRotation();
+            const Quat rawViewRot = player.GetViewRotation();
+            rotation = zeroG ? rawBodyRot : MakeUprightPlayerBodyRotation(rawBodyRot);
+            if (zeroG)
+            {
+                viewRotation = rawViewRot;
+            }
+            else
+            {
+                const auto cleanView = CoopPlayerOrientationPolicy::MakeRollFreeViewQuat(
+                    CoopPlayerOrientationPolicy::QuatLike{rawViewRot.w, rawViewRot.v.x, rawViewRot.v.y, rawViewRot.v.z});
+                viewRotation = Quat(cleanView.w, cleanView.x, cleanView.y, cleanView.z);
+            }
             // A fresh joining profile starts at the host's exact feet position.
             // Keep view rotation separate so looking up/down is not copied into
             // the body transform that must remain perpendicular to the ground.

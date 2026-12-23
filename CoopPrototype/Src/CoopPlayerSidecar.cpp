@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include "CoopPlayerOrientationPolicy.h"
 #include "CoopRuntimeConfig.h"
 #include "CoopFilesystem.h"
 #include "CoopProfilePath.h"
@@ -3434,8 +3435,16 @@ bool ModMain::SaveLocalPlayerSidecar(const char* reason)
         FinalizeNativeSideBlobCaptureForPlayerState(reason && reason[0] ? reason : "player sidecar save");
 
     const Vec3 position = playerEntity->GetWorldPos();
-    const Quat rotation = playerEntity->GetWorldRotation();
-    const Quat viewRotation = player.GetViewRotation();
+    bool zeroGForSave = false;
+    TryGuardedCall("save player sidecar IsZeroG", [&player]() { return player.IsZeroG(); }, zeroGForSave, nullptr);
+    const Quat rawRotation = playerEntity->GetWorldRotation();
+    const Quat rawViewRotation = player.GetViewRotation();
+    const auto uprightBody = CoopPlayerOrientationPolicy::MakeUprightPlayerBodyQuat(
+        CoopPlayerOrientationPolicy::QuatLike{rawRotation.w, rawRotation.v.x, rawRotation.v.y, rawRotation.v.z});
+    const auto cleanView = CoopPlayerOrientationPolicy::MakeRollFreeViewQuat(
+        CoopPlayerOrientationPolicy::QuatLike{rawViewRotation.w, rawViewRotation.v.x, rawViewRotation.v.y, rawViewRotation.v.z});
+    const Quat rotation = zeroGForSave ? rawRotation : Quat(uprightBody.w, uprightBody.x, uprightBody.y, uprightBody.z);
+    const Quat viewRotation = zeroGForSave ? rawViewRotation : Quat(cleanView.w, cleanView.x, cleanView.y, cleanView.z);
     const uint32_t flags = m_localPlayerDowned ? kPlayerSidecarFlagDowned : 0u;
 
     output << "version=1\n";
@@ -4636,7 +4645,12 @@ bool ModMain::ApplyLocalPlayerSidecar(const PlayerSidecarState& state, const cha
         const std::string currentLevel = NormalizeLevelName(GetCurrentLevelName());
         if (IsKnownSameLevel(state.levelName, currentLevel))
         {
-            if (ShouldApplyPlayerSidecarTransform(*playerEntity, playerPosition, playerRotation))
+            bool zeroGForBody = false;
+            TryGuardedCall("sidecar body IsZeroG", [&player]() { return player.IsZeroG(); }, zeroGForBody, nullptr);
+            const Quat currentBodyRot = playerEntity->GetWorldRotation();
+            const bool bodyTilted = !zeroGForBody && CoopPlayerOrientationPolicy::HasUnwantedCameraRoll(
+                CoopPlayerOrientationPolicy::QuatLike{currentBodyRot.w, currentBodyRot.v.x, currentBodyRot.v.y, currentBodyRot.v.z});
+            if (bodyTilted || ShouldApplyPlayerSidecarTransform(*playerEntity, playerPosition, playerRotation))
                 appliedPosition = TeleportLocalPlayer(playerPosition, playerRotation);
         }
         else
@@ -4655,6 +4669,9 @@ bool ModMain::ApplyLocalPlayerSidecar(const PlayerSidecarState& state, const cha
         if (!zeroG || ShouldApplyPlayerSidecarViewRotation(player, playerViewRotation))
             SetLocalPlayerViewRotationAfterTeleport(playerViewRotation);
     }
+
+    m_postLoadUprightCameraGraceSeconds = 2.5f;
+    NormalizeGroundedLocalPlayerOrientation(reason && reason[0] ? reason : "sidecar apply", true);
 
     if (applyPosition && useNativePlayerCapture && state.nativeCapture.stance > static_cast<int>(EStance::STANCE_NULL))
         SetLocalPlayerStanceSafe(state.nativeCapture.stance, "apply native player sidecar stance");

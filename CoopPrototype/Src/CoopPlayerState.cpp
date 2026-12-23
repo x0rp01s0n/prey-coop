@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include "CoopPlayerOrientationPolicy.h"
 #include "CoopRuntimeLog.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopPtrHygiene.h"
@@ -90,19 +91,24 @@ constexpr float kDamageTimeBucketSeconds = 0.5f;
 
 Quat MakeUprightTeleportBodyRotation(const Quat& rotation)
 {
-    Vec3 forward = rotation.GetColumn1();
-    forward.z = 0.0f;
-    if (!std::isfinite(forward.GetLengthSquared()) || forward.GetLengthSquared() < 0.000001f)
-        return Quat::CreateIdentity();
-    return Quat::CreateRotationZ(std::atan2(-forward.x, forward.y));
+    const CoopPlayerOrientationPolicy::QuatLike upright =
+        CoopPlayerOrientationPolicy::MakeUprightPlayerBodyQuat(
+            CoopPlayerOrientationPolicy::QuatLike{rotation.w, rotation.v.x, rotation.v.y, rotation.v.z});
+    return Quat(upright.w, upright.x, upright.y, upright.z);
 }
 
 Quat MakeRollFreeViewRotation(const Quat& rotation)
 {
-    const Vec3 forward = rotation.GetColumn1();
-    if (!std::isfinite(forward.GetLengthSquared()) || forward.GetLengthSquared() < 0.000001f)
-        return Quat::CreateIdentity();
-    return Quat::CreateRotationVDir(forward.GetNormalized());
+    const CoopPlayerOrientationPolicy::QuatLike clean =
+        CoopPlayerOrientationPolicy::MakeRollFreeViewQuat(
+            CoopPlayerOrientationPolicy::QuatLike{rotation.w, rotation.v.x, rotation.v.y, rotation.v.z});
+    return Quat(clean.w, clean.x, clean.y, clean.z);
+}
+
+bool HasUnwantedCameraRollQuat(const Quat& rotation)
+{
+    return CoopPlayerOrientationPolicy::HasUnwantedCameraRoll(
+        CoopPlayerOrientationPolicy::QuatLike{rotation.w, rotation.v.x, rotation.v.y, rotation.v.z});
 }
 
 void LogCoop(std::string_view msg)
@@ -2596,7 +2602,90 @@ void ModMain::SetLocalPlayerViewRotationAfterTeleport(const Quat& rotation)
     ArkPlayer& player = ArkPlayer::GetInstance();
     bool zeroG = false;
     TryGuardedCall("teleport view IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr);
-    player.SetViewRotation(zeroG ? rotation : MakeRollFreeViewRotation(rotation));
+    const Quat appliedView = zeroG ? rotation : MakeRollFreeViewRotation(rotation);
+    player.SetViewRotation(appliedView);
+    if (!zeroG)
+    {
+        TryGuardedVoidCall(
+            "teleport view clear stale camera roll and lean",
+            [&player]()
+            {
+                player.m_movementFSM.m_cameraRoll = 0.0f;
+                player.m_camera.m_leanAmount = 0.0f;
+                player.m_camera.m_transitionTimeRemain = 0.0f;
+                if (player.m_camera.m_mode == ArkPlayerCamera::Mode::animationToPlayerControl)
+                    player.m_camera.m_mode = ArkPlayerCamera::Mode::playerControl;
+            },
+            nullptr);
+    }
+}
+
+void ModMain::NormalizeGroundedLocalPlayerOrientation(const char* reason, bool clearTransientLeanAndRoll)
+{
+    if (!IsGameReady() || m_saveLoadGuardActive || m_localPlayerDowned)
+        return;
+
+    ArkPlayer& player = ArkPlayer::GetInstance();
+    bool zeroG = false;
+    int movementStateId = 0;
+    int cameraMode = 0;
+    Quat viewRot = Quat::CreateIdentity();
+    if (!TryGuardedCall("normalize view IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr))
+        return;
+    TryGuardedCall(
+        "normalize view movement state",
+        [&player]() { return static_cast<int>(player.m_movementFSM.m_currentStateId); },
+        movementStateId,
+        nullptr);
+    TryGuardedCall(
+        "normalize view camera mode",
+        [&player]() { return static_cast<int>(player.m_camera.m_mode); },
+        cameraMode,
+        nullptr);
+    if (!CoopPlayerOrientationPolicy::ShouldEnforceGroundedRollFreeCamera(
+            zeroG,
+            m_localPlayerDowned,
+            movementStateId,
+            cameraMode))
+    {
+        return;
+    }
+
+    if (clearTransientLeanAndRoll)
+    {
+        TryGuardedVoidCall(
+            "normalize view clear transient roll and lean",
+            [&player]()
+            {
+                player.m_movementFSM.m_cameraRoll = 0.0f;
+                player.m_camera.m_leanAmount = 0.0f;
+                player.m_camera.m_transitionTimeRemain = 0.0f;
+            },
+            nullptr);
+    }
+
+    if (!TryGuardedCall("normalize view GetViewRotation", [&player]() { return player.GetViewRotation(); }, viewRot, nullptr))
+        return;
+
+    if (!HasUnwantedCameraRollQuat(viewRot))
+        return;
+
+    const float beforeRightZ = viewRot.GetColumn0().z;
+    const Quat cleanView = MakeRollFreeViewRotation(viewRot);
+    const float afterRightZ = cleanView.GetColumn0().z;
+    TryGuardedVoidCall(
+        "normalize view SetViewRotation",
+        [&player, cleanView]()
+        {
+            player.SetViewRotation(cleanView);
+        },
+        nullptr);
+    LogCoop(
+        "normalized grounded player camera roll reason=" +
+        std::string(reason && reason[0] ? reason : "-") +
+        " state=" + std::to_string(movementStateId) +
+        " beforeRightZ=" + std::to_string(beforeRightZ) +
+        " afterRightZ=" + std::to_string(afterRightZ));
 }
 
 bool ModMain::TeleportLocalPlayerNearRemote(uint32_t reason)
