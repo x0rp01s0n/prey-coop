@@ -84172,10 +84172,16 @@ void ModMain::TickAreaJournalTransferForActivePeer(float frameTime)
     if (EnvFlagEnabled("COOP_DISABLE_AREA_JOURNAL_TRANSFER"))
         return;
 
-    if (m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive || !IsGameReady())
+    const bool hostLoadControlPump =
+        m_networkMode == CoopNetworkMode::Host &&
+        m_loadControlNetworkPumpActive &&
+        m_saveLoadGuardActive;
+    if (!hostLoadControlPump &&
+        (m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive || !IsGameReady()))
         return;
 
-    TryRequestPendingRemoteAreaHandoff("area handoff tick");
+    if (!hostLoadControlPump)
+        TryRequestPendingRemoteAreaHandoff("area handoff tick");
 
     if (m_deferredAreaJournalTransferPending)
         TryStartDeferredAreaJournalTransfer("deferred area journal tick");
