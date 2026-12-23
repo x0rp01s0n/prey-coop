@@ -2463,6 +2463,15 @@ private:
     bool IsEnemyReplicationGameplayReady() const;
     bool IsEnemyRosterReceiveReady() const;
     bool IsClientAreaAuthorityActive() const;
+    uint32_t GetHostActiveSessionWorldEpoch() const;
+    void ResetHostLiveShadowAreaJournalIfScopeChanged(uint32_t epoch, uint64_t saveKeyHash);
+    bool RecordHostLiveShadowAreaObjectEvent(
+        const std::string& levelName,
+        const CoopProtocol::AreaObjectEventPacket& packet);
+    bool FlushHostLiveShadowAreaJournalForLevel(
+        const std::string& levelName,
+        const char* reason,
+        bool applyToCurrentLiveLevel);
     void TickAreaLease(float frameTime);
     void TickHostAreaLeaseForActivePeer(float frameTime);
     bool ReleaseActiveAreaLease(const char* reason, bool holdReleasedForDebug = false);
@@ -5286,6 +5295,9 @@ private:
     CoopRenderListener m_coopRenderListener;
     CoopAreaStateJournal m_areaStateJournal;
     CoopAreaObjectJournal m_areaObjectJournal;
+    CoopAreaObjectJournal m_hostLiveShadowAreaObjectJournal;
+    uint64_t m_hostLiveShadowJournalSaveKeyHash = 0;
+    uint32_t m_hostLiveShadowJournalEpoch = 0;
     CoopEvents::Router m_eventRouter;
     CoopRuntimeExtractor m_runtimeExtractor;
     NullUi m_nullUi;

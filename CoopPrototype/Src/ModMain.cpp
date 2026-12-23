@@ -28694,6 +28694,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
         // previously loaded save into the new host/save scope.
         m_areaStateJournal.Reset();
         m_areaObjectJournal.Reset();
+        ResetHostLiveShadowAreaJournalIfScopeChanged(m_localWorldEpoch, CurrentHostSaveKeyHash());
         m_appliedAreaObjectEventIds.clear();
         m_areaObjectRevision = 0;
         m_pendingAreaOverlayApply = false;
@@ -28934,6 +28935,43 @@ void ModMain::EndCoopLoadGuard(const char* reason)
 
     if (!loadFailed)
     {
+        if (m_networkMode == CoopNetworkMode::Host && !arkLevelTransitionComplete)
+        {
+            const std::string resumedLevel = NormalizeLevelName(GetCurrentLevelName());
+            if (!resumedLevel.empty() && resumedLevel != "unknown")
+            {
+                bool waitingForPeerHandoff = false;
+                for (auto& entry : m_remotePeers)
+                {
+                    RemotePeerSession& peer = entry.second;
+                    if (peer.areaLeaseActive &&
+                        IsKnownSameLevel(peer.areaLeaseLevelName, resumedLevel))
+                    {
+                        peer.areaLeaseAwaitingHandoffSnapshot = true;
+                        peer.areaLeaseHandoffWaitSeconds = 15.0f;
+                        if (entry.first == m_activeRemotePeerToken)
+                        {
+                            m_areaLeaseAwaitingHandoffSnapshot = true;
+                            m_areaLeaseHandoffWaitSeconds = 15.0f;
+                        }
+                        waitingForPeerHandoff = true;
+                    }
+                }
+                if (waitingForPeerHandoff)
+                {
+                    LogCoop(
+                        "host resumed from continue; awaiting client area authority handoff level=" +
+                        resumedLevel);
+                }
+                else if (m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(resumedLevel))
+                {
+                    FlushHostLiveShadowAreaJournalForLevel(
+                        resumedLevel,
+                        "host resumed after client authority disconnect",
+                        true);
+                }
+            }
+        }
         if (EnvFlagEnabled("COOP_DISABLE_AREA_JOURNAL_TRANSFER") ||
             EnvFlagEnabled("COOP_DISABLE_POST_LOAD_AREA_TRANSFER"))
         {
@@ -58102,7 +58140,9 @@ bool ModMain::BuildSessionHelloPacket(CoopProtocol::SessionHelloPacket& packet)
     packet.modelArchetypeId = m_identityConfig.Data().selectedModelArchetypeId;
     packet.modBuild = CoopProtocol::kModBuild;
     packet.levelId = m_localLevelId;
-    packet.worldEpoch = m_localWorldEpoch;
+    packet.worldEpoch = m_networkMode == CoopNetworkMode::Host
+        ? GetHostActiveSessionWorldEpoch()
+        : m_localWorldEpoch;
     packet.levelEpoch = m_localLevelEpoch;
     if (ArkPlayer::GetInstancePtr() && ArkPlayer::GetInstance().GetEntity())
     {
@@ -58155,7 +58195,7 @@ bool ModMain::BuildAreaLeasePacket(CoopProtocol::AreaLeasePacket& packet, CoopPr
     packet.type = static_cast<uint16_t>(CoopProtocol::PacketType::AreaLease);
     packet.sequence = CoopSerialSequence::Advance(m_areaLeaseSequence);
     packet.command = static_cast<uint32_t>(command);
-    packet.worldEpoch = m_localWorldEpoch;
+    packet.worldEpoch = GetHostActiveSessionWorldEpoch();
     packet.leaseEpoch = m_areaLeaseEpoch;
     packet.areaLevelEpoch = m_areaLeaseLevelEpoch;
     packet.areaId = m_areaLeaseAreaId;
@@ -61911,7 +61951,9 @@ bool ModMain::BuildAreaJournalTransferPacket(CoopProtocol::AreaJournalTransferPa
     packet.sequence = CoopSerialSequence::Advance(m_areaJournalTransferSequence);
     packet.command = static_cast<uint32_t>(command);
     packet.transferId = transferId;
-    packet.worldEpoch = m_localWorldEpoch;
+    packet.worldEpoch = m_networkMode == CoopNetworkMode::Host
+        ? GetHostActiveSessionWorldEpoch()
+        : m_localWorldEpoch;
     packet.totalBytes = m_areaJournalTransferTotalBytes;
     packet.chunkCount = m_areaJournalTransferChunkCount;
     packet.checksum = m_areaJournalTransferChecksum;
@@ -68044,7 +68086,8 @@ bool ModMain::QueueLocalAreaObjectEventForHook(
 
     if (m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
-        !IsSessionGameplayReady())
+        !(IsSessionGameplayReady() ||
+            (m_networkMode == CoopNetworkMode::Client && IsClientAreaAuthorityActive())))
     {
         m_lastAreaObjectEvent =
             "journaled_area_object_event_kind_" + std::to_string(eventKind) +
@@ -73056,6 +73099,23 @@ void ModMain::HandleAreaObjectEvent(const CoopProtocol::AreaObjectEventPacket& p
 {
     ++m_receivedAreaObjectEventPackets;
 
+    if (m_networkMode == CoopNetworkMode::Host)
+    {
+        const bool wrongLiveLevel =
+            packet.levelId != 0 && m_localLevelId != 0 && packet.levelId != m_localLevelId;
+        if (!IsSessionGameplayReady() || wrongLiveLevel)
+        {
+            const std::string sourceLevel = NormalizeLevelName(m_remoteLevelName);
+            if (!sourceLevel.empty() &&
+                sourceLevel != "unknown" &&
+                (packet.levelId == 0 || HashLevelName(sourceLevel) == packet.levelId))
+            {
+                if (RecordHostLiveShadowAreaObjectEvent(sourceLevel, packet))
+                    return;
+            }
+        }
+    }
+
     if (!IsSessionGameplayReady())
     {
         ++m_droppedAreaObjectEventPackets;
@@ -73995,7 +74055,10 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         ? sourcePeerIt->second.levelName
         : m_remoteLevelName;
     const bool oldWorldPayload =
-        packet.worldEpoch != 0 && packet.worldEpoch != m_localWorldEpoch;
+        packet.worldEpoch != 0 &&
+        packet.worldEpoch != (m_networkMode == CoopNetworkMode::Host
+            ? GetHostActiveSessionWorldEpoch()
+            : m_localWorldEpoch);
     const bool knownAreaMismatch =
         isAreaScopedPayload &&
         !m_localLevelName.empty() && m_localLevelName != "unknown" &&
@@ -74028,6 +74091,13 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         ++m_reliableReceivedPackets;
         m_networkTelemetry.RecordReliablePayloadReceive(packet.payloadType, packet.payloadSize);
         SendReliableAckTo(endpointState.recvSequence, fromAddress, fromPort, "reliable remote-area route ack failed");
+        if (static_cast<CoopProtocol::PacketType>(packet.payloadType) == CoopProtocol::PacketType::AreaObjectEvent &&
+            packet.payloadSize == sizeof(CoopProtocol::AreaObjectEventPacket))
+        {
+            CoopProtocol::AreaObjectEventPacket areaPacket = {};
+            std::memcpy(&areaPacket, packet.payload, sizeof(areaPacket));
+            RecordHostLiveShadowAreaObjectEvent(payloadRemoteLevel, areaPacket);
+        }
         RelayReliablePayloadToPeers(packet, fromAddress, fromPort);
         m_lastReliableEvent =
             "routed reliable remote-area payload seq " +
@@ -74427,7 +74497,8 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::AreaObjectEvent:
     {
-        if (payloadSize != sizeof(CoopProtocol::AreaObjectEventPacket) || !IsSessionGameplayReady())
+        if (payloadSize != sizeof(CoopProtocol::AreaObjectEventPacket) ||
+            (m_networkMode != CoopNetworkMode::Host && !IsSessionGameplayReady()))
             return;
 
         CoopProtocol::AreaObjectEventPacket packet = {};
@@ -74927,7 +74998,9 @@ void ModMain::RelayReliablePayloadToPeers(
     {
         return;
     }
-    const bool sourceInHostArea = IsKnownSameLevel(sourcePeer->levelName, m_localLevelName);
+    const bool sourceInHostArea =
+        IsHostWorldReadyForSaveTransfer() &&
+        IsKnownSameLevel(sourcePeer->levelName, m_localLevelName);
     const bool remoteAreaAuthorityRequest =
         !sourceInHostArea &&
         (type == CoopProtocol::PacketType::EnemyDamageRequest ||
@@ -74985,8 +75058,9 @@ void ModMain::RelayReliablePayloadToPeers(
         const auto target = m_remotePeers.find(interaction.targetAccountToken);
         // The host routes but does not simulate this area. The destination
         // validates stable NPC identity and the current enemy lease itself.
-        if (target == m_remotePeers.end() || sourcePeer->worldEpoch != m_localWorldEpoch ||
-            !CoopInteractionPolicy::CanRelay(interaction, m_localWorldEpoch, CurrentHostSaveKeyHash(),
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
+        if (target == m_remotePeers.end() || sourcePeer->worldEpoch != activeHostEpoch ||
+            !CoopInteractionPolicy::CanRelay(interaction, activeHostEpoch, CurrentHostSaveKeyHash(),
                 packet.sourceAccountToken, sourcePeer->levelId, target->second.levelId))
             return;
         targetAccountToken = interaction.targetAccountToken;
@@ -75004,12 +75078,13 @@ void ModMain::RelayReliablePayloadToPeers(
     if (remoteEnemyAuthorityCandidate)
     {
         const RemotePeerSession* areaAuthorityPeer = nullptr;
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
         for (const auto& entry : m_remotePeers)
         {
             const RemotePeerSession& peer = entry.second;
             const bool worldReady =
                 (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
-                peer.worldEpoch != 0 && peer.worldEpoch == m_localWorldEpoch;
+                peer.worldEpoch != 0 && peer.worldEpoch == activeHostEpoch;
             if (!worldReady ||
                 !IsKnownSameLevel(sourcePeer->levelName, peer.levelName) ||
                 !peer.areaLeaseActive || !peer.areaLeaseLocalReady || !peer.areaLeasePeerReady ||
@@ -75034,12 +75109,13 @@ void ModMain::RelayReliablePayloadToPeers(
         return;
 
     const bool travelSafeStory = IsTravelSafeStoryPayload(packet.payloadType, packet.payload, packet.payloadSize);
+    const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
         const bool worldReady =
             (travelSafeStory || (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0) &&
-            peer.worldEpoch != 0 && peer.worldEpoch == m_localWorldEpoch;
+            peer.worldEpoch != 0 && peer.worldEpoch == activeHostEpoch;
         if (peer.address == 0 || peer.port == 0 || !worldReady ||
             (peer.address == fromAddress && peer.port == fromPort) ||
             (targetAccountToken != 0 && peer.accountToken != targetAccountToken) ||
@@ -75949,6 +76025,8 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
         return;
     ClearAdditionalProxyWeaponMuzzleEffects(it->second, "remove remote peer");
     const RemotePeerSession peer = it->second;
+    const bool hadAreaLease = peer.areaLeaseActive;
+    const std::string leasedLevel = NormalizeLevelName(peer.areaLeaseLevelName);
     m_livePropSequencesBySource.erase(accountToken);
 
     // A host save transfer is shared by the active peer context, but its
@@ -76047,6 +76125,35 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
     if (peer.runtimeSessionNonce != 0)
         m_retiredRuntimeSessionNonces[accountToken].insert(peer.runtimeSessionNonce);
     m_remotePeers.erase(it);
+    if (m_networkMode == CoopNetworkMode::Host &&
+        hadAreaLease &&
+        !leasedLevel.empty() &&
+        leasedLevel != "unknown")
+    {
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
+        bool otherPeerReadyInLevel = false;
+        for (const auto& entry : m_remotePeers)
+        {
+            const RemotePeerSession& remaining = entry.second;
+            if ((remaining.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+                remaining.worldEpoch != 0 &&
+                remaining.worldEpoch == activeHostEpoch &&
+                IsKnownSameLevel(remaining.levelName, leasedLevel))
+            {
+                otherPeerReadyInLevel = true;
+                break;
+            }
+        }
+        if (!otherPeerReadyInLevel &&
+            m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(leasedLevel))
+        {
+            FlushHostLiveShadowAreaJournalForLevel(
+                leasedLevel,
+                "client area authority disconnected",
+                IsHostWorldReadyForSaveTransfer() &&
+                    IsKnownSameLevel(leasedLevel, m_localLevelName));
+        }
+    }
     ReleaseSharedDropReservationsForPeer(accountToken);
     for (const EntityId entityId : reclaimedTurretEntities)
     {
@@ -77196,11 +77303,12 @@ void ModMain::HandleAreaLease(const CoopProtocol::AreaLeasePacket& packet)
     if (command == CoopProtocol::AreaLeaseCommand::Ready ||
         command == CoopProtocol::AreaLeaseCommand::Freeze)
     {
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
         const bool validReady =
             m_networkMode == CoopNetworkMode::Host &&
             m_areaLeaseActive &&
             packet.worldEpoch != 0 &&
-            packet.worldEpoch == m_localWorldEpoch &&
+            packet.worldEpoch == activeHostEpoch &&
             packet.leaseEpoch == m_areaLeaseEpoch &&
             packet.areaId == m_areaLeaseAreaId &&
             packet.areaLevelEpoch == m_areaLeaseLevelEpoch &&
@@ -77270,6 +77378,9 @@ void ModMain::HandleAreaLease(const CoopProtocol::AreaLeasePacket& packet)
         return;
     }
 
+    const bool hostActiveInSameLevel =
+        (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+        IsKnownSameLevel(m_localLevelName, m_remoteLevelName);
     if (command != CoopProtocol::AreaLeaseCommand::Grant ||
         packet.areaId == 0 ||
         packet.areaLevelEpoch == 0 ||
@@ -77278,7 +77389,7 @@ void ModMain::HandleAreaLease(const CoopProtocol::AreaLeasePacket& packet)
         packet.areaId != m_localLevelId ||
         packet.areaLevelEpoch != m_localLevelEpoch ||
         !IsKnownSameLevel(levelName, m_localLevelName) ||
-        IsKnownSameLevel(m_localLevelName, m_remoteLevelName) ||
+        hostActiveInSameLevel ||
         (m_areaLeaseActive && packet.leaseEpoch < m_areaLeaseEpoch))
     {
         ++m_areaLeaseDroppedPackets;
@@ -83702,6 +83813,16 @@ bool ModMain::ExportAreaJournalTransferFile(const std::string& levelName, uint32
         m_lastAreaJournalTransferEvent = "area object journal export failed";
         return false;
     }
+    if (m_networkMode == CoopNetworkMode::Host &&
+        (!IsHostWorldReadyForSaveTransfer() || !IsKnownSameLevel(normalizedLevel, m_localLevelName)) &&
+        m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(normalizedLevel))
+    {
+        if (!m_hostLiveShadowAreaObjectJournal.ExportLevelJsonl(normalizedLevel, output))
+        {
+            m_lastAreaJournalTransferEvent = "host shadow area object journal export failed";
+            return false;
+        }
+    }
 
     return true;
 }
@@ -84243,6 +84364,14 @@ bool ModMain::StoreReceivedAreaJournalTransfer(const char* reason)
             LogCoop(m_lastAreaLeaseEvent);
         }
 
+        if (m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(m_areaJournalTransferLevel))
+        {
+            m_hostLiveShadowAreaObjectJournal.ClearLevel(m_areaJournalTransferLevel);
+            LogCoop(
+                "replaced host live shadow journal with client handoff journal level=" +
+                m_areaJournalTransferLevel);
+        }
+
         const std::string currentLevel = NormalizeLevelName(GetCurrentLevelName());
         const bool sameLiveLevel = IsKnownSameLevel(m_areaJournalTransferLevel, currentLevel);
         if (sameLiveLevel)
@@ -84267,10 +84396,19 @@ bool ModMain::StoreReceivedAreaJournalTransfer(const char* reason)
         const bool hostIsInSameLevel =
             !m_remoteLevelName.empty() &&
             IsKnownSameLevel(m_remoteLevelName, m_areaJournalTransferLevel);
+        const bool hostActiveInSameLevel =
+            (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+            hostIsInSameLevel;
         if (m_clientAreaAuthorityActive && !enteredByLocalTransition && !hostIsInSameLevel)
         {
             m_lastAreaJournalTransferEvent =
                 "server area state ignored: inherited live area owns level=" + m_areaJournalTransferLevel;
+            LogCoop(m_lastAreaJournalTransferEvent);
+        }
+        else if (m_areaLeaseActive && !enteredByLocalTransition && !hostActiveInSameLevel)
+        {
+            m_lastAreaJournalTransferEvent =
+                "server area state ignored: client already live in leased area level=" + m_areaJournalTransferLevel;
             LogCoop(m_lastAreaJournalTransferEvent);
         }
         else
@@ -84770,11 +84908,14 @@ void ModMain::HandleAreaJournalTransfer(const CoopProtocol::AreaJournalTransferP
         const uint64_t localSaveKeyHash = CurrentHostSaveKeyHash();
         const bool authorityHandoff =
             (packet.flags & CoopProtocol::kAreaJournalTransferFlagAuthorityHandoff) != 0;
+        const uint32_t expectedEpoch = m_networkMode == CoopNetworkMode::Host
+            ? GetHostActiveSessionWorldEpoch()
+            : m_localWorldEpoch;
         const bool validSnapshot =
             packet.totalBytes != 0 &&
             packet.chunkCount != 0 &&
             packet.worldEpoch != 0 &&
-            packet.worldEpoch == m_localWorldEpoch &&
+            packet.worldEpoch == expectedEpoch &&
             (packet.flags & CoopProtocol::kAreaJournalTransferFlagSnapshot) != 0 &&
             packet.snapshotSequence != 0 &&
             packet.areaId != 0 &&
@@ -86421,8 +86562,130 @@ bool ModMain::IsEnemyRosterReceiveReady() const
         m_localLevelName != "unknown";
 }
 
+uint32_t ModMain::GetHostActiveSessionWorldEpoch() const
+{
+    if (m_networkMode == CoopNetworkMode::Host &&
+        m_saveLoadGuardActive &&
+        m_hostManualLoadPreloadTransferStarted &&
+        m_saveTransferWorldEpoch != 0)
+    {
+        return m_saveTransferWorldEpoch;
+    }
+    return m_localWorldEpoch;
+}
+
+void ModMain::ResetHostLiveShadowAreaJournalIfScopeChanged(uint32_t epoch, uint64_t saveKeyHash)
+{
+    if (epoch != m_hostLiveShadowJournalEpoch ||
+        saveKeyHash != m_hostLiveShadowJournalSaveKeyHash)
+    {
+        m_hostLiveShadowAreaObjectJournal.Reset();
+        m_hostLiveShadowJournalEpoch = epoch;
+        m_hostLiveShadowJournalSaveKeyHash = saveKeyHash;
+    }
+}
+
+bool ModMain::RecordHostLiveShadowAreaObjectEvent(
+    const std::string& levelName,
+    const CoopProtocol::AreaObjectEventPacket& packet)
+{
+    const std::string normalizedLevel = NormalizeLevelName(levelName);
+    if (m_networkMode != CoopNetworkMode::Host ||
+        normalizedLevel.empty() ||
+        normalizedLevel == "unknown")
+    {
+        return false;
+    }
+
+    const uint32_t activeEpoch = GetHostActiveSessionWorldEpoch();
+    const uint64_t saveHash = CurrentHostSaveKeyHash();
+    if (saveHash == 0 || packet.hostSaveKeyHash != saveHash)
+        return false;
+    if (packet.worldEpoch != 0 && packet.worldEpoch != activeEpoch)
+        return false;
+
+    ResetHostLiveShadowAreaJournalIfScopeChanged(activeEpoch, saveHash);
+    if (!m_hostLiveShadowAreaObjectJournal.Record(normalizedLevel, packet))
+        return false;
+
+    m_lastAreaObjectEvent =
+        "host_shadow_journaled_area_object_event_kind_" + std::to_string(packet.eventKind) +
+        "_guid_" + std::to_string(packet.targetGuid) +
+        "_level_" + StatusToken(normalizedLevel);
+    LogCoop(m_lastAreaObjectEvent);
+    return true;
+}
+
+bool ModMain::FlushHostLiveShadowAreaJournalForLevel(
+    const std::string& levelName,
+    const char* reason,
+    bool applyToCurrentLiveLevel)
+{
+    const std::string normalizedLevel = NormalizeLevelName(levelName);
+    if (m_networkMode != CoopNetworkMode::Host ||
+        !m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(normalizedLevel))
+    {
+        return false;
+    }
+
+    const uint64_t saveHash = CurrentHostSaveKeyHash();
+    if (saveHash == 0)
+        return false;
+    const std::filesystem::path root = CoopFilesystem::FromUtf8(
+        GetScopedReceivedAreaJournalRoot(saveHash));
+    if (root.empty())
+        return false;
+
+    const std::string safeLevel = SanitizePathComponent(normalizedLevel);
+    const std::filesystem::path dest = root / safeLevel / "journal_host_shadow.jsonl";
+    std::error_code error;
+    std::filesystem::create_directories(dest.parent_path(), error);
+    if (error)
+        return false;
+
+    std::ofstream output(dest, std::ios::binary | std::ios::trunc);
+    if (!output)
+        return false;
+
+    output.imbue(std::locale::classic());
+    output << std::fixed << std::setprecision(6);
+    output
+        << "{\"type\":\"area_journal_summary\""
+        << ",\"levels\":1"
+        << ",\"dirtyEntities\":0"
+        << ",\"observedEvents\":0"
+        << ",\"trackedEvents\":0"
+        << ",\"guardSkips\":0"
+        << ",\"saveBoundaries\":0"
+        << ",\"loadBoundaries\":0"
+        << ",\"level\":\"" << normalizedLevel << "\""
+        << ",\"lastEvent\":\"host_live_shadow_fallback\""
+        << "}\n";
+    if (!m_hostLiveShadowAreaObjectJournal.ExportLevelJsonl(normalizedLevel, output))
+        return false;
+    output.close();
+
+    if (applyToCurrentLiveLevel)
+    {
+        QueueAreaStateOverlayApply(
+            normalizedLevel,
+            CoopFilesystem::ToUtf8(dest),
+            reason && reason[0] ? reason : "host live shadow fallback");
+        m_hostLiveShadowAreaObjectJournal.ClearLevel(normalizedLevel);
+    }
+
+    LogCoop(
+        "flushed host live shadow journal level=" + normalizedLevel +
+        " apply=" + (applyToCurrentLiveLevel ? std::string("1") : std::string("0")) +
+        " reason=" + (reason && reason[0] ? std::string(reason) : std::string("fallback")));
+    return true;
+}
+
 void ModMain::ResetAreaLeaseState(const char* reason)
 {
+    m_hostLiveShadowAreaObjectJournal.Reset();
+    m_hostLiveShadowJournalEpoch = 0;
+    m_hostLiveShadowJournalSaveKeyHash = 0;
     m_areaLeaseSequence = 0;
     m_areaLeaseEpochCounter = 0;
     m_areaLeaseEpoch = 0;
@@ -86485,17 +86748,21 @@ void ModMain::TickAreaLease(float frameTime)
     for (const auto& entry : m_remotePeers)
         peerTokens.push_back(entry.first);
 
-    const auto peerNeedsAreaLease = [this](const RemotePeerSession& peer)
+    const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
+    const auto peerNeedsAreaLease = [this, activeHostEpoch](const RemotePeerSession& peer)
     {
+        const bool hostActiveInPeerLevel =
+            IsHostWorldReadyForSaveTransfer() &&
+            IsKnownSameLevel(m_localLevelName, peer.levelName);
         return
             (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
             peer.worldEpoch != 0 &&
-            peer.worldEpoch == m_localWorldEpoch &&
+            peer.worldEpoch == activeHostEpoch &&
             peer.levelId != 0 &&
             peer.levelEpoch != 0 &&
             !peer.levelName.empty() &&
             peer.levelName != "unknown" &&
-            !IsKnownSameLevel(m_localLevelName, peer.levelName);
+            !hostActiveInPeerLevel;
     };
 
     std::unordered_map<std::string, uint64_t> authorityByLevel;
@@ -86558,12 +86825,13 @@ void ModMain::TickAreaLease(float frameTime)
 
 void ModMain::TickHostAreaLeaseForActivePeer(float frameTime)
 {
+    const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
     if (m_networkMode != CoopNetworkMode::Host ||
         !m_hasRemoteSession ||
         !m_hasRemoteEndpoint ||
-        m_localWorldEpoch == 0 ||
+        activeHostEpoch == 0 ||
         m_remoteWorldEpoch == 0 ||
-        m_localWorldEpoch != m_remoteWorldEpoch)
+        activeHostEpoch != m_remoteWorldEpoch)
     {
         return;
     }
@@ -86571,13 +86839,16 @@ void ModMain::TickHostAreaLeaseForActivePeer(float frameTime)
     if (m_areaLeaseDebugHoldReleased)
         return;
 
+    const bool hostActiveInRemoteLevel =
+        IsHostWorldReadyForSaveTransfer() &&
+        IsKnownSameLevel(m_localLevelName, m_remoteLevelName);
     const bool remoteNeedsLease =
         (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
         m_remoteLevelId != 0 &&
         m_remoteLevelEpoch != 0 &&
         !m_remoteLevelName.empty() &&
         m_remoteLevelName != "unknown" &&
-        !IsKnownSameLevel(m_localLevelName, m_remoteLevelName);
+        !hostActiveInRemoteLevel;
 
     if (remoteNeedsLease)
     {
@@ -86639,6 +86910,14 @@ void ModMain::TickHostAreaLeaseForActivePeer(float frameTime)
         m_areaLeaseAwaitingHandoffSnapshot = false;
         m_lastAreaLeaseEvent = "area lease handoff snapshot timeout";
         LogCoop(m_lastAreaLeaseEvent);
+        if (m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(m_areaLeaseLevelName))
+        {
+            FlushHostLiveShadowAreaJournalForLevel(
+                m_areaLeaseLevelName,
+                "area lease handoff timeout shadow fallback",
+                IsHostWorldReadyForSaveTransfer() &&
+                    IsKnownSameLevel(m_areaLeaseLevelName, m_localLevelName));
+        }
     }
 
     ReleaseActiveAreaLease("area lease no longer needed");
@@ -86757,21 +87036,24 @@ bool ModMain::IsClientAreaAuthorityActive() const
     // In a three-player remote area that peer may be a same-area Client, not
     // the session Host. Resolve the admitted Host explicitly so packet order
     // cannot make AreaAuthority flicker on and off.
-    bool hostInDifferentArea = false;
+    bool hostUnavailableInArea = false;
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
         if ((peer.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) == 0 ||
-            peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch ||
-            peer.levelName.empty() || peer.levelName == "unknown")
+            peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch)
         {
             continue;
         }
 
-        hostInDifferentArea = !IsKnownSameLevel(m_localLevelName, peer.levelName);
+        const bool hostWorldReady = (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
+        if (!hostWorldReady)
+            hostUnavailableInArea = true;
+        else if (!peer.levelName.empty() && peer.levelName != "unknown")
+            hostUnavailableInArea = !IsKnownSameLevel(m_localLevelName, peer.levelName);
         break;
     }
-    if (!hostInDifferentArea)
+    if (!hostUnavailableInArea)
         return false;
 
     return m_areaLeaseActive &&
@@ -86964,6 +87246,13 @@ void ModMain::UpdateSessionGate()
             }
             return;
         }
+    }
+
+    if (m_networkMode == CoopNetworkMode::Client && IsClientAreaAuthorityActive())
+    {
+        m_sessionGameplayReady = false;
+        m_sessionStatus = "temporary area authority; host paused";
+        return;
     }
 
     if ((m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) == 0)

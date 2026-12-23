@@ -231,6 +231,7 @@ struct TransportHarness
     static uint64_t MakeEndpointKey(uint32_t address, uint16_t port)
     { return (static_cast<uint64_t>(address) << 16) | port; }
     bool IsGameReady() const { return true; }
+    uint32_t GetHostActiveSessionWorldEpoch() const { return m_localWorldEpoch; }
     void ClearRemotePeerPoseSmoothing(Peer&) { ++smoothingResets; }
     void ResetReplicationSequenceGuardsForWorldChange(const char*) { ++replicationResets; }
     void DetachRuntimeEntitiesForIncomingWorldReset(const char*) { ++detachments; }

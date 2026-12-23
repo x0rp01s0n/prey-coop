@@ -1587,11 +1587,15 @@ void ModMain::DrawMultiplayerUi()
         m_localWorldEpoch == m_remoteWorldEpoch &&
         (m_localLevelName != m_remoteLevelName ||
             m_sessionStatus.rfind("level mismatch;", 0) == 0);
+    const bool clientTempAreaAuthority =
+        m_networkMode == CoopNetworkMode::Client &&
+        IsClientAreaAuthorityActive();
     const bool clientStillJoining =
         m_networkMode == CoopNetworkMode::Client &&
         !m_sessionGameplayReady &&
         !waitingInHostLobby &&
         !clientSplitAreaConnected &&
+        !clientTempAreaAuthority &&
         (!m_hasRemoteSession ||
             !localGameReady ||
             m_saveTransferReceiving ||
@@ -1606,7 +1610,7 @@ void ModMain::DrawMultiplayerUi()
         ? ImVec4(0.95f, 0.35f, 0.30f, 1.0f)
         : (m_sessionGameplayReady
             ? ImVec4(0.35f, 0.85f, 0.55f, 1.0f)
-            : (clientSplitAreaConnected
+            : ((clientSplitAreaConnected || clientTempAreaAuthority)
                 ? ImVec4(0.45f, 0.85f, 0.90f, 1.0f)
                 : ImVec4(0.72f, 0.76f, 0.76f, 1.0f)));
     ImGui::TextColored(statusColor, "%s", m_sessionStatus.c_str());
