@@ -57338,6 +57338,11 @@ void ModMain::TickLoadControlNetwork(float frameTime)
         TickReliableTransport(frameTime);
         TickSaveTransfer(frameTime);
         TickPlayerStateTransfer(frameTime);
+        if (m_networkMode == CoopNetworkMode::Host)
+        {
+            TickAreaLease(frameTime);
+            TickAreaJournalTransfer(frameTime);
+        }
     }
     m_loadControlNetworkPumpActive = false;
     m_loadControlNetworkPumpRunning = false;
@@ -87180,13 +87185,6 @@ void ModMain::UpdateSessionGate()
         return;
     }
 
-    if (m_remoteLevelName.empty() || m_remoteLevelName == "unknown")
-    {
-        m_sessionGameplayReady = false;
-        m_sessionStatus = "waiting for remote level";
-        return;
-    }
-
     if (m_saveLoadGuardActive ||
         m_pendingPostLoadResync ||
         m_arkLevelTransitionLoadActive ||
@@ -87252,6 +87250,13 @@ void ModMain::UpdateSessionGate()
     {
         m_sessionGameplayReady = false;
         m_sessionStatus = "temporary area authority; host paused";
+        return;
+    }
+
+    if (m_remoteLevelName.empty() || m_remoteLevelName == "unknown")
+    {
+        m_sessionGameplayReady = false;
+        m_sessionStatus = "waiting for remote level";
         return;
     }
 

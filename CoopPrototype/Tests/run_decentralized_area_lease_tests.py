@@ -49,6 +49,7 @@ def main() -> int:
         (mod_main, "client area authority disconnected", "RemoveRemotePeer crash fallback"),
         (mod_main, "area lease handoff timeout shadow fallback", "handoff timeout crash fallback"),
         (mod_main, "server area state ignored: client already live in leased area level=", "client keeps live leased area on failover or pause"),
+        (mod_main, "if (m_networkMode == CoopNetworkMode::Host)\n        {\n            TickAreaLease(frameTime);\n            TickAreaJournalTransfer(frameTime);\n        }", "TickLoadControlNetwork pumps host area lease and journal transfer"),
         (ui, "clientTempAreaAuthority", "UI suppresses blocking connecting modal during temp authority"),
     ]
     for text, needle, label in checks:
