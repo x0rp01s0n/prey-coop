@@ -51636,12 +51636,19 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
     {
         action = "goo_electrical_probe";
         const std::string subcmd = args.empty() ? std::string() : args[0];
+        if (!IsGameReady() || m_saveLoadGuardActive)
+        {
+            ok = false;
+            commandDetail = "not_ready_or_load_guard";
+        }
+        else
+        {
         IEntity* bestBoxEntity = nullptr;
         ArkElectricalBox* bestBox = nullptr;
         Vec3 boxPos(ZERO);
         float bestDistSq = 1e30f;
         Vec3 playerPos(ZERO);
-        if (IsGameReady() && ArkPlayer::GetInstance().GetEntity())
+        if (ArkPlayer::GetInstance().GetEntity())
             playerPos = ArkPlayer::GetInstance().GetEntity()->GetWorldPos();
         if (gEnv && gEnv->pEntitySystem)
         {
@@ -51663,22 +51670,28 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                     const float dSq = (p - playerPos).GetLengthSquared();
                     if (dSq < bestDistSq)
                     {
-                        ArkElectricalBox* candidate = nullptr;
-                        if (IGameObject* go = gEnv->pGame && gEnv->pGame->GetIGameFramework()
-                                ? gEnv->pGame->GetIGameFramework()->GetGameObject(ent->GetId())
-                                : nullptr)
-                        {
-                            candidate = static_cast<ArkElectricalBox*>(go->QueryExtension("ArkElectricalBox"));
-                        }
-                        if (candidate)
-                        {
-                            bestDistSq = dSq;
-                            bestBoxEntity = ent;
-                            bestBox = candidate;
-                            boxPos = p;
-                        }
+                        bestDistSq = dSq;
+                        bestBoxEntity = ent;
+                        boxPos = p;
                     }
                 }
+            }
+        }
+        if (bestBoxEntity && gEnv && gEnv->pGame && gEnv->pGame->GetIGameFramework())
+        {
+            IGameFramework* framework = gEnv->pGame->GetIGameFramework();
+            IGameObject* gameObject = nullptr;
+            IGameObjectSystem::ExtensionID extensionId = 0;
+            IGameObjectExtension* extension = nullptr;
+            const EntityId boxEntityId = bestBoxEntity->GetId();
+            if (TryGuardedCall("goo probe GetGameObject", [framework, boxEntityId]() { return framework->GetGameObject(boxEntityId); }, gameObject, nullptr) &&
+                gameObject &&
+                TryGuardedCall("goo probe GetExtensionId", [gameObject]() { return gameObject->GetExtensionId("ArkElectricalBox"); }, extensionId, nullptr) &&
+                extensionId != 0 &&
+                TryGuardedCall("goo probe QueryExtension id", [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); }, extension, nullptr) &&
+                extension)
+            {
+                bestBox = static_cast<ArkElectricalBox*>(extension);
             }
         }
         auto countGoo = [&boxPos](int& outTotal, int& outNearby, EntityId& outFirstNearby)
@@ -51698,9 +51711,13 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 IEntity* ent = it->Next();
                 if (!ent)
                     continue;
-                CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(ent->GetId());
-                if (!goo)
+                const EntityId entId = ent->GetId();
+                CArkProjectileGoo* goo = nullptr;
+                if (!TryGuardedCall("goo probe GetProjectileGooFromEntityId", [entId]() { return CArkProjectileGoo::GetProjectileGooFromEntityId(entId); }, goo, nullptr) ||
+                    !goo)
+                {
                     continue;
+                }
                 ++outTotal;
                 Vec3 gooPos = ent->GetWorldPos();
                 TryGuardedCall("goo probe finalPos", [goo]() -> Vec3 { return goo->m_finalPosition; }, gooPos, nullptr);
@@ -51710,7 +51727,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 {
                     ++outNearby;
                     if (outFirstNearby == INVALID_ENTITYID)
-                        outFirstNearby = ent->GetId();
+                        outFirstNearby = entId;
                 }
             }
         };
@@ -51802,6 +51819,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 << ",spawnOk=" << (spawnOk ? 1 : 0)
                 << ",explodeOk=" << (explodeOk ? 1 : 0);
             commandDetail = detail.str();
+        }
         }
         m_networkStatus = (ok ? "goo_electrical_probe_ok_" : "goo_electrical_probe_failed_") + StatusToken(commandDetail);
     }

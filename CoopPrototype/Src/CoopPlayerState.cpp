@@ -2606,6 +2606,19 @@ void ModMain::SetLocalPlayerViewRotationAfterTeleport(const Quat& rotation)
     player.SetViewRotation(appliedView);
     if (!zeroG)
     {
+        if (IEntity* playerEntity = player.GetEntity())
+        {
+            Quat afterBodyRot = Quat::CreateIdentity();
+            if (TryGuardedCall("teleport view read body rot", [playerEntity]() { return playerEntity->GetWorldRotation(); }, afterBodyRot, nullptr) &&
+                HasUnwantedCameraRollQuat(afterBodyRot))
+            {
+                const Quat uprightBody = MakeUprightTeleportBodyRotation(afterBodyRot);
+                TryGuardedVoidCall(
+                    "teleport view upright body rot",
+                    [playerEntity, uprightBody]() { playerEntity->SetRotation(uprightBody, 0); },
+                    nullptr);
+            }
+        }
         TryGuardedVoidCall(
             "teleport view clear stale camera roll and lean",
             [&player]()
@@ -2626,10 +2639,15 @@ void ModMain::NormalizeGroundedLocalPlayerOrientation(const char* reason, bool c
         return;
 
     ArkPlayer& player = ArkPlayer::GetInstance();
+    IEntity* playerEntity = player.GetEntity();
+    if (!playerEntity)
+        return;
+
     bool zeroG = false;
     int movementStateId = 0;
     int cameraMode = 0;
     Quat viewRot = Quat::CreateIdentity();
+    Quat bodyRot = Quat::CreateIdentity();
     if (!TryGuardedCall("normalize view IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr))
         return;
     TryGuardedCall(
@@ -2664,28 +2682,59 @@ void ModMain::NormalizeGroundedLocalPlayerOrientation(const char* reason, bool c
             nullptr);
     }
 
-    if (!TryGuardedCall("normalize view GetViewRotation", [&player]() { return player.GetViewRotation(); }, viewRot, nullptr))
+    const bool gotView = TryGuardedCall("normalize view GetViewRotation", [&player]() { return player.GetViewRotation(); }, viewRot, nullptr);
+    const bool gotBody = TryGuardedCall("normalize body GetWorldRotation", [playerEntity]() { return playerEntity->GetWorldRotation(); }, bodyRot, nullptr);
+    if (!gotView && !gotBody)
         return;
 
-    if (!HasUnwantedCameraRollQuat(viewRot))
+    const bool viewRolled = gotView && HasUnwantedCameraRollQuat(viewRot);
+    const bool bodyRolled = gotBody && HasUnwantedCameraRollQuat(bodyRot);
+    if (!viewRolled && !bodyRolled)
         return;
 
-    const float beforeRightZ = viewRot.GetColumn0().z;
-    const Quat cleanView = MakeRollFreeViewRotation(viewRot);
-    const float afterRightZ = cleanView.GetColumn0().z;
-    TryGuardedVoidCall(
-        "normalize view SetViewRotation",
-        [&player, cleanView]()
-        {
-            player.SetViewRotation(cleanView);
-        },
-        nullptr);
+    const float beforeViewRightZ = gotView ? viewRot.GetColumn0().z : 0.0f;
+    const float beforeBodyRightZ = gotBody ? bodyRot.GetColumn0().z : 0.0f;
+    float afterViewRightZ = beforeViewRightZ;
+    float afterBodyRightZ = beforeBodyRightZ;
+
+    if (viewRolled)
+    {
+        const Quat cleanView = MakeRollFreeViewRotation(viewRot);
+        afterViewRightZ = cleanView.GetColumn0().z;
+        TryGuardedVoidCall(
+            "normalize view SetViewRotation",
+            [&player, cleanView]()
+            {
+                player.SetViewRotation(cleanView);
+            },
+            nullptr);
+    }
+
+    Quat postBodyRot = bodyRot;
+    if (TryGuardedCall("normalize body re-read GetWorldRotation", [playerEntity]() { return playerEntity->GetWorldRotation(); }, postBodyRot, nullptr) &&
+        HasUnwantedCameraRollQuat(postBodyRot))
+    {
+        const Quat uprightBody = MakeUprightTeleportBodyRotation(postBodyRot);
+        afterBodyRightZ = uprightBody.GetColumn0().z;
+        TryGuardedVoidCall(
+            "normalize body SetRotation",
+            [playerEntity, uprightBody]()
+            {
+                playerEntity->SetRotation(uprightBody, 0);
+            },
+            nullptr);
+    }
+    else
+    {
+        afterBodyRightZ = postBodyRot.GetColumn0().z;
+    }
+
     LogCoop(
-        "normalized grounded player camera roll reason=" +
+        "normalized grounded player orientation reason=" +
         std::string(reason && reason[0] ? reason : "-") +
         " state=" + std::to_string(movementStateId) +
-        " beforeRightZ=" + std::to_string(beforeRightZ) +
-        " afterRightZ=" + std::to_string(afterRightZ));
+        " viewRightZ=" + std::to_string(beforeViewRightZ) + "->" + std::to_string(afterViewRightZ) +
+        " bodyRightZ=" + std::to_string(beforeBodyRightZ) + "->" + std::to_string(afterBodyRightZ));
 }
 
 bool ModMain::TeleportLocalPlayerNearRemote(uint32_t reason)

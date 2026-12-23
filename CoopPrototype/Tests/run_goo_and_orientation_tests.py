@@ -51,6 +51,8 @@ def main() -> None:
     assert_contains(mod_main, "MakeRollFreeViewQuat", "WriteDefaultHostPlayerStateFile view sanitization")
     assert_contains(sidecar, "m_postLoadUprightCameraGraceSeconds = 2.5f;", "ApplyLocalPlayerSidecar arms grace window")
     assert_contains(player_state, "void ModMain::NormalizeGroundedLocalPlayerOrientation(", "NormalizeGroundedLocalPlayerOrientation present")
+    assert_contains(player_state, "const bool bodyRolled = gotBody && HasUnwantedCameraRollQuat(bodyRot);", "NormalizeGroundedLocalPlayerOrientation flattens tilted body")
+    assert_contains(mod_main, 'GetExtensionId("ArkElectricalBox")', "goo probe uses safe ExtensionID lookup")
     assert_contains(mod_main, 'NormalizeGroundedLocalPlayerOrientation("grounded_roll_guard", false);', "MainUpdate grounded roll guard")
 
     print("PASS source regression anchors for #6 (GLOO destroy) and #5 / Issue #7 (orientation)")
