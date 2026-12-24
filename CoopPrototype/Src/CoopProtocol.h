@@ -506,6 +506,7 @@ constexpr uint16_t kElectricalBoxStatePowered = 1u << 0;
 constexpr uint16_t kElectricalBoxStateBroken = 1u << 1;
 constexpr uint16_t kElectricalBoxStateDisrupted = 1u << 2;
 constexpr uint16_t kElectricalBoxStateFortified = 1u << 3;
+constexpr uint16_t kElectricalBoxStateGooed = 1u << 4;
 constexpr uint16_t kRepairableStateBroken = 1u << 0;
 constexpr uint16_t kRepairableStateFortified = 1u << 1;
 constexpr uint16_t kGravShaftStateEnabled = 1u << 0;

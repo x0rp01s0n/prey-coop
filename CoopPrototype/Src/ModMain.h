@@ -2280,7 +2280,7 @@ private:
     void TickSharedStorage(float frameTime);
     uint64_t BuildHazardEventId(uint16_t eventKind, uint64_t archetypeId, const Vec3& position, uint32_t sequence) const;
     bool QueueLocalLeakHazardEvent(ArkLeakable* leakable, CoopProtocol::HazardEventKind kind, const Vec3& position, const Vec3& direction, float length, uint16_t flags, const char* reason);
-    bool QueueLocalPersistentHazardState(IEntity* entity, CoopProtocol::HazardEventKind kind, uint16_t state, const char* reason);
+    bool QueueLocalPersistentHazardState(IEntity* entity, CoopProtocol::HazardEventKind kind, uint16_t state, const char* reason, float scalar = 0.0f);
     void ResetHazardEventState(const char* reason);
     bool ApplyEnemyDeathCommitToLocal(
         uint64_t enemyNetId,

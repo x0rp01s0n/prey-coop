@@ -55,7 +55,20 @@ def main() -> None:
     assert_contains(mod_main, 'GetExtensionId("ArkElectricalBox")', "goo probe uses safe ExtensionID lookup")
     assert_contains(mod_main, 'NormalizeGroundedLocalPlayerOrientation("grounded_roll_guard", false);', "MainUpdate grounded roll guard")
 
-    print("PASS source regression anchors for #6 (GLOO destroy) and #5 / Issue #7 (orientation)")
+    # Electrical box GLOO spark suppression sync regression anchors (#6b).
+    protocol_h = read_text("CoopProtocol.h")
+    hazard_sync = read_text("CoopHazardSync.cpp")
+    assert_contains(protocol_h, "kElectricalBoxStateGooed = 1u << 4;", "electrical box gooed flag")
+    assert_contains(hazard_sync, "packet.scalar = std::isfinite(scalar) ? scalar : 0.0f;", "QueueLocalPersistentHazardState scalar")
+    assert_contains(hazard_sync, "state |= CoopProtocol::kElectricalBoxStateGooed;", "OnNativeElectricalBoxStateChanged goo flag")
+    assert_contains(hazard_sync, "box->UpdateGooAccumulation(delta);", "HandleHazardEvent applies goo accumulation")
+    assert_contains(hazard_sync, "box->ClearGooAccumulation();", "HandleHazardEvent clears goo accumulation")
+    assert_contains(hazard_sync, "box->UpdateArcs();", "HandleHazardEvent refreshes arcs")
+    assert_contains(mod_main, "ArkElectricalBox::FUpdateGooAccumulation.MakeHook()", "UpdateGooAccumulation hook")
+    assert_contains(mod_main, "ArkElectricalBox::FClearGooAccumulation.MakeHook()", "ClearGooAccumulation hook")
+    assert_contains(mod_main, "beforeGoo <= 0.0f || (afterGoo - beforeGoo) >= 0.05f", "UpdateGooAccumulation anti-spam guard")
+
+    print("PASS source regression anchors for #6 (GLOO destroy), #6b (GLOO spark sync), and #5 / Issue #7 (orientation)")
 
 
 if __name__ == "__main__":

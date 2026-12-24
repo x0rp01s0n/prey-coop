@@ -8870,6 +8870,8 @@ static auto s_hookArkSurfaceHazardSetState = ArkSurfaceHazard::FSetState.MakeHoo
 static auto s_hookArkAreaHazardStart = ArkAreaHazard::FStartHazard.MakeHook();
 static auto s_hookArkAreaHazardClear = ArkAreaHazard::FClearHazard.MakeHook();
 static auto s_hookArkElectricalBoxSetPowered = ArkElectricalBox::FSetPowered.MakeHook();
+static auto s_hookArkElectricalBoxUpdateGooAccumulation = ArkElectricalBox::FUpdateGooAccumulation.MakeHook();
+static auto s_hookArkElectricalBoxClearGooAccumulation = ArkElectricalBox::FClearGooAccumulation.MakeHook();
 static auto s_hookArkRepairableSetBroken = ArkRepairable::FSetBroken.MakeHook();
 static auto s_hookArkRepairableUpdate = ArkRepairable::FUpdate.MakeHook();
 static auto s_hookArkRepairableLiteSetBroken = ArkRepairableLite::FSetBroken.MakeHook();
@@ -14865,6 +14867,51 @@ static void ArkElectricalBox_SetPowered_Hook(ArkElectricalBox* box, bool powered
             entity,
             before != box->m_bPowered,
             "ArkElectricalBox::SetPowered");
+    }
+}
+
+static void ArkElectricalBox_UpdateGooAccumulation_Hook(ArkElectricalBox* box, float delta)
+{
+    const float beforeGoo = (box && std::isfinite(box->m_gooAccumulation)) ? box->m_gooAccumulation : 0.0f;
+    s_hookArkElectricalBoxUpdateGooAccumulation.InvokeOrig(box, delta);
+    if (gMod && box)
+    {
+        const float afterGoo = std::isfinite(box->m_gooAccumulation) ? box->m_gooAccumulation : 0.0f;
+        const bool gooHit = delta > 0.0f && afterGoo > 0.0f &&
+            (beforeGoo <= 0.0f || (afterGoo - beforeGoo) >= 0.05f);
+        const bool gooDrainedToZero = beforeGoo > 0.0f && afterGoo <= 0.0f;
+        if (gooHit || gooDrainedToZero)
+        {
+            IEntity* entity = nullptr;
+            TryGuardedCall(
+                "ArkElectricalBox::UpdateGooAccumulation GetEntity",
+                [box]() { return box->GetEntity(); },
+                entity,
+                nullptr);
+            gMod->OnNativeElectricalBoxStateChanged(
+                entity,
+                true,
+                "ArkElectricalBox::UpdateGooAccumulation");
+        }
+    }
+}
+
+static void ArkElectricalBox_ClearGooAccumulation_Hook(ArkElectricalBox* box)
+{
+    const float beforeGoo = (box && std::isfinite(box->m_gooAccumulation)) ? box->m_gooAccumulation : 0.0f;
+    s_hookArkElectricalBoxClearGooAccumulation.InvokeOrig(box);
+    if (gMod && box && beforeGoo > 0.0f)
+    {
+        IEntity* entity = nullptr;
+        TryGuardedCall(
+            "ArkElectricalBox::ClearGooAccumulation GetEntity",
+            [box]() { return box->GetEntity(); },
+            entity,
+            nullptr);
+        gMod->OnNativeElectricalBoxStateChanged(
+            entity,
+            true,
+            "ArkElectricalBox::ClearGooAccumulation");
     }
 }
 
@@ -34815,6 +34862,8 @@ void ModMain::InitHooks()
         s_hookArkAreaHazardStart.SetHookFunc(&ArkAreaHazard_Start_Hook);
         s_hookArkAreaHazardClear.SetHookFunc(&ArkAreaHazard_Clear_Hook);
         s_hookArkElectricalBoxSetPowered.SetHookFunc(&ArkElectricalBox_SetPowered_Hook);
+        s_hookArkElectricalBoxUpdateGooAccumulation.SetHookFunc(&ArkElectricalBox_UpdateGooAccumulation_Hook);
+        s_hookArkElectricalBoxClearGooAccumulation.SetHookFunc(&ArkElectricalBox_ClearGooAccumulation_Hook);
         s_hookArkRepairableSetBroken.SetHookFunc(&ArkRepairable_SetBroken_Hook);
         s_hookArkRepairableUpdate.SetHookFunc(&ArkRepairable_Update_Hook);
         s_hookArkRepairableLiteSetBroken.SetHookFunc(&ArkRepairableLite_SetBroken_Hook);
@@ -51929,6 +51978,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             EntityId spawnedId = INVALID_ENTITYID;
             bool spawnOk = false;
             bool explodeOk = false;
+            bool gooOpOk = false;
             if (subcmd == "spawn_near_box")
             {
                 QuatT sparkLoc;
@@ -51982,10 +52032,38 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                     [bestBox]() { bestBox->ExplodeNearbyGoo(); },
                     nullptr);
             }
+            else if (subcmd == "apply_goo")
+            {
+                gooOpOk = TryGuardedVoidCall(
+                    "goo probe UpdateGooAccumulation",
+                    [bestBox]()
+                    {
+                        bestBox->UpdateGooAccumulation(2.0f);
+                        bestBox->UpdateArcs();
+                    },
+                    nullptr);
+            }
+            else if (subcmd == "clear_goo")
+            {
+                gooOpOk = TryGuardedVoidCall(
+                    "goo probe ClearGooAccumulation",
+                    [bestBox]()
+                    {
+                        bestBox->ClearGooAccumulation();
+                        bestBox->UpdateArcs();
+                    },
+                    nullptr);
+            }
             int totalAfter = 0, nearbyAfter = 0;
             EntityId firstNearbyAfter = INVALID_ENTITYID;
             countGoo(totalAfter, nearbyAfter, firstNearbyAfter);
-            ok = subcmd.empty() ? true : (subcmd == "spawn_near_box" ? spawnOk : (subcmd == "explode" ? explodeOk : false));
+            ok = subcmd.empty()
+                ? true
+                : (subcmd == "spawn_near_box"
+                    ? spawnOk
+                    : (subcmd == "explode"
+                        ? explodeOk
+                        : ((subcmd == "apply_goo" || subcmd == "clear_goo") ? gooOpOk : false)));
             std::ostringstream detail;
             detail
                 << "sub=" << (subcmd.empty() ? "probe" : subcmd)
@@ -51994,7 +52072,9 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 << ",pos=" << FormatVec3Trace(boxPos)
                 << ",powered=" << (bestBox->m_bPowered ? 1 : 0)
                 << ",broken=" << (bestBox->m_repairable.m_bBroken ? 1 : 0)
+                << ",disrupted=" << (bestBox->m_disruptable.m_bDisrupted ? 1 : 0)
                 << ",gooAccum=" << bestBox->m_gooAccumulation
+                << ",arcsCount=" << bestBox->m_arcs.size()
                 << ",totalBefore=" << totalBefore
                 << ",nearbyBefore=" << nearbyBefore
                 << ",totalAfter=" << totalAfter
@@ -52002,7 +52082,8 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 << ",firstNearby=" << firstNearbyAfter
                 << ",spawned=" << spawnedId
                 << ",spawnOk=" << (spawnOk ? 1 : 0)
-                << ",explodeOk=" << (explodeOk ? 1 : 0);
+                << ",explodeOk=" << (explodeOk ? 1 : 0)
+                << ",gooOpOk=" << (gooOpOk ? 1 : 0);
             commandDetail = detail.str();
         }
         }

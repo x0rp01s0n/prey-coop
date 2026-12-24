@@ -920,7 +920,8 @@ bool ModMain::QueueLocalPersistentHazardState(
     IEntity* entity,
     CoopProtocol::HazardEventKind kind,
     uint16_t state,
-    const char* reason)
+    const char* reason,
+    float scalar)
 {
     if (!entity || m_hazardEventApplyDepth != 0 || m_networkMode == CoopNetworkMode::Off ||
         !m_hasRemoteEndpoint || !IsSessionGameplayReady())
@@ -983,6 +984,7 @@ bool ModMain::QueueLocalPersistentHazardState(
     packet.targetGuid = guid;
     packet.eventKind = static_cast<uint16_t>(kind);
     packet.flags = state;
+    packet.scalar = std::isfinite(scalar) ? scalar : 0.0f;
     packet.px = position.x;
     packet.py = position.y;
     packet.pz = position.z;
@@ -1159,11 +1161,18 @@ void ModMain::OnNativeElectricalBoxStateChanged(
         state |= CoopProtocol::kElectricalBoxStateDisrupted;
     if (box->m_repairable.m_bFortified)
         state |= CoopProtocol::kElectricalBoxStateFortified;
+    const float gooAccumulation =
+        (std::isfinite(box->m_gooAccumulation) && box->m_gooAccumulation > 0.0f)
+            ? box->m_gooAccumulation
+            : 0.0f;
+    if (gooAccumulation > 0.0f)
+        state |= CoopProtocol::kElectricalBoxStateGooed;
     QueueLocalPersistentHazardState(
         entity,
         CoopProtocol::HazardEventKind::ElectricalBoxState,
         state,
-        reason);
+        reason,
+        gooAccumulation);
 }
 
 void ModMain::OnNativeRepairableStateChanged(
@@ -2024,7 +2033,8 @@ bool ModMain::DebugSetNearestElectricalBoxState(uint16_t state, std::string& det
         CoopProtocol::kElectricalBoxStatePowered |
         CoopProtocol::kElectricalBoxStateBroken |
         CoopProtocol::kElectricalBoxStateDisrupted |
-        CoopProtocol::kElectricalBoxStateFortified;
+        CoopProtocol::kElectricalBoxStateFortified |
+        CoopProtocol::kElectricalBoxStateGooed;
     detail.clear();
     if ((state & ~kValidStateMask) != 0 || !gEnv || !gEnv->pEntitySystem ||
         !ArkPlayer::GetInstancePtr() || !ArkPlayer::GetInstance().GetEntity())
@@ -2077,22 +2087,39 @@ bool ModMain::DebugSetNearestElectricalBoxState(uint16_t state, std::string& det
     const bool broken = (state & CoopProtocol::kElectricalBoxStateBroken) != 0;
     const bool disrupted = (state & CoopProtocol::kElectricalBoxStateDisrupted) != 0;
     const bool fortified = (state & CoopProtocol::kElectricalBoxStateFortified) != 0;
+    const bool gooed = (state & CoopProtocol::kElectricalBoxStateGooed) != 0;
     ++m_hazardEventApplyDepth;
     const bool called = CoopRuntimeGuards::TryGuardedVoidCall(
         "debug electrical box aggregate state",
-        [box, powered, broken, disrupted, fortified]()
+        [box, powered, broken, disrupted, fortified, gooed]()
         {
             box->SetPowered(powered, INVALID_ENTITYID);
             ArkRepairable::FSetBroken(&box->m_repairable, broken, true);
             ApplyRepairableFortifiedState(box->m_repairable, fortified);
             box->m_disruptable.SetDisrupted(disrupted, true);
+            if (gooed)
+            {
+                const float currentGoo = std::isfinite(box->m_gooAccumulation) ? std::max(0.0f, box->m_gooAccumulation) : 0.0f;
+                const float desiredGoo = std::max(currentGoo, 2.0f);
+                const float delta = desiredGoo - currentGoo;
+                if (std::fabs(delta) > 0.0005f)
+                    box->UpdateGooAccumulation(delta);
+                box->UpdateArcs();
+            }
+            else if (box->m_gooAccumulation > 0.0f)
+            {
+                box->ClearGooAccumulation();
+                box->UpdateArcs();
+            }
         },
         &reason);
     --m_hazardEventApplyDepth;
+    const bool gooMatched = gooed ? (box->m_gooAccumulation > 0.0f) : (box->m_gooAccumulation <= 0.0f);
     const bool matched = called && box->m_bPowered == powered &&
         box->m_repairable.m_bBroken == broken &&
         box->m_repairable.m_bFortified == fortified &&
-        box->m_disruptable.m_bDisrupted == disrupted;
+        box->m_disruptable.m_bDisrupted == disrupted &&
+        gooMatched;
     if (matched)
         OnNativeElectricalBoxStateChanged(best, true, "debug electrical aggregate");
     detail =
@@ -2526,7 +2553,8 @@ void ModMain::HandleHazardEvent(const CoopProtocol::HazardEventPacket& packet)
                 (packet.flags & ~(CoopProtocol::kElectricalBoxStatePowered |
                     CoopProtocol::kElectricalBoxStateBroken |
                     CoopProtocol::kElectricalBoxStateDisrupted |
-                    CoopProtocol::kElectricalBoxStateFortified)) != 0) ||
+                    CoopProtocol::kElectricalBoxStateFortified |
+                    CoopProtocol::kElectricalBoxStateGooed)) != 0) ||
             (kind == CoopProtocol::HazardEventKind::RepairableState &&
                 (packet.flags & ~(CoopProtocol::kRepairableStateBroken |
                     CoopProtocol::kRepairableStateFortified)) != 0) ||
@@ -2603,20 +2631,42 @@ void ModMain::HandleHazardEvent(const CoopProtocol::HazardEventPacket& packet)
                 const bool broken = (packet.flags & CoopProtocol::kElectricalBoxStateBroken) != 0;
                 const bool disrupted = (packet.flags & CoopProtocol::kElectricalBoxStateDisrupted) != 0;
                 const bool fortified = (packet.flags & CoopProtocol::kElectricalBoxStateFortified) != 0;
+                const bool gooed = (packet.flags & CoopProtocol::kElectricalBoxStateGooed) != 0;
+                const float desiredGoo = gooed
+                    ? std::max(std::isfinite(packet.scalar) ? packet.scalar : 0.0f, 0.01f)
+                    : 0.0f;
                 const bool called = CoopRuntimeGuards::TryGuardedVoidCall(
                     "persistent electrical box aggregate state",
-                    [box, powered, broken, disrupted, fortified]()
+                    [box, powered, broken, disrupted, fortified, gooed, desiredGoo]()
                     {
                         box->SetPowered(powered, INVALID_ENTITYID);
                         ArkRepairable::FSetBroken(&box->m_repairable, broken, true);
                         ApplyRepairableFortifiedState(box->m_repairable, fortified);
                         box->m_disruptable.SetDisrupted(disrupted, true);
+                        if (gooed)
+                        {
+                            const float currentGoo =
+                                std::isfinite(box->m_gooAccumulation) ? std::max(0.0f, box->m_gooAccumulation) : 0.0f;
+                            const float delta = desiredGoo - currentGoo;
+                            if (std::fabs(delta) > 0.0005f)
+                                box->UpdateGooAccumulation(delta);
+                            box->UpdateArcs();
+                        }
+                        else if (box->m_gooAccumulation > 0.0f)
+                        {
+                            box->ClearGooAccumulation();
+                            box->UpdateArcs();
+                        }
                     },
                     &detail);
+                const bool gooMatched = gooed
+                    ? (box->m_gooAccumulation > 0.0f)
+                    : (box->m_gooAccumulation <= 0.0f);
                 applied = called && box->m_bPowered == powered &&
                     box->m_repairable.m_bBroken == broken &&
                     box->m_repairable.m_bFortified == fortified &&
-                    box->m_disruptable.m_bDisrupted == disrupted;
+                    box->m_disruptable.m_bDisrupted == disrupted &&
+                    gooMatched;
             }
         }
         else if (kind == CoopProtocol::HazardEventKind::RepairableState)
