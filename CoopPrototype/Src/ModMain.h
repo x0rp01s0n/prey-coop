@@ -1824,6 +1824,7 @@ public:
         EntityId targetEntityId) const;
     bool ShouldDeferSharedStorageOpenFromPda(ArkPDAComponent* pda, ArkInventory* inventory, const char* reason);
     bool ShouldDeferSharedStorageOpen(CArkExternalInventoryUI* ui, ArkInventory* inventory, const char* reason);
+    void RestoreOrphanedExternalInventoryMenuIfNeeded(const char* reason);
     void OnSharedStorageTransfer(CArkItem* item, IArkInventory* source, IArkInventory* target, const char* reason);
     void OnSharedStorageClosed(ArkInventory* inventory, const char* reason);
     void OnNativeRecyclerGrenadeDetonated(CArkProjectileRecyclerGrenade* grenade, bool result, const char* reason);
@@ -2274,7 +2275,6 @@ private:
     bool ResolveSharedStoragePeerEndpoint(uint64_t targetPeerHash, uint32_t& outAddress, uint16_t& outPort) const;
     bool TryCompletePendingSharedStorageOpen(uint64_t guid, std::string& detail);
     void CancelPendingSharedStorageOpen(const char* reason, bool releaseHostLease);
-    void RestoreOrphanedExternalInventoryMenuIfNeeded(const char* reason);
     bool BuildSharedStoragePacket(CoopProtocol::SharedStoragePacket& packet, CoopProtocol::SharedStorageCommand command, const SharedStorageRecord& record, uint64_t targetPeerHash = 0) const;
     bool SendSharedStorageSnapshot(SharedStorageRecord& record, ArkInventory& inventory, bool commit, bool releaseAfterCommit, uint64_t targetPeerHash, const char* reason);
     bool TryFinalizeSharedStorageAssembly(uint64_t guid, std::string& detail);

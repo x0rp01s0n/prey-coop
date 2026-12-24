@@ -1,5 +1,6 @@
 #include "ModMain.h"
 #include "CoopRuntimeGuards.h"
+#include "CoopRuntimeLog.h"
 #include "CoopSerialSequence.h"
 #include "CoopSharedStoragePolicy.h"
 
@@ -430,7 +431,7 @@ void ModMain::RestoreOrphanedExternalInventoryMenuIfNeeded(const char* reason)
     if (stackAfter.empty())
         player->m_input.EnableInputMode(ArkPlayerInput::Mode::player);
     player->m_input.m_bRotationInhibited = false;
-    LogCoop(
+    CoopRuntimeLog::Write(
         "recovered orphaned external inventory menu handle=" + std::to_string(handle) +
         " reason=" + (reason && reason[0] ? reason : "-"));
 }
@@ -934,7 +935,8 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
         record.localGrantTransaction = packet.transactionId;
         std::string detail;
         TryFinalizeSharedStorageAssembly(record.guid, detail);
-        if (CoopSharedStoragePolicy::IsSharedStorageGrantAndSnapshotReady(
+        if (m_pendingSharedStorageGuid == record.guid &&
+            CoopSharedStoragePolicy::IsSharedStorageGrantAndSnapshotReady(
                 record.localGrantReceived,
                 record.localGrantTransaction,
                 record.lastAppliedSnapshotTransaction))
