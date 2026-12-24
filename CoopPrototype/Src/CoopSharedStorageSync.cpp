@@ -1,6 +1,7 @@
 #include "ModMain.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopSerialSequence.h"
+#include "CoopSharedStoragePolicy.h"
 
 #include <algorithm>
 #include <limits>
@@ -11,6 +12,9 @@
 #include <Prey/CryGame/IGameFramework.h>
 #include <Prey/CrySystem/ISystem.h>
 #include <Prey/GameDll/ArkInventory.h>
+#include <Prey/GameDll/ark/player/ArkPlayer.h>
+#include <Prey/GameDll/ark/player/ArkPlayerInput.h>
+#include <Prey/GameDll/ark/ui/ArkPDAComponent.h>
 #include <Prey/GameDll/ark/ui/arkexternalinventoryui.h>
 
 namespace
@@ -173,6 +177,32 @@ bool ModMain::BuildSharedStoragePacket(
     return true;
 }
 
+bool ModMain::ResolveSharedStoragePeerEndpoint(
+    uint64_t targetPeerHash,
+    uint32_t& outAddress,
+    uint16_t& outPort) const
+{
+    if (m_networkMode == CoopNetworkMode::Host && targetPeerHash != 0)
+    {
+        const auto it = m_remotePeers.find(targetPeerHash);
+        if (it != m_remotePeers.end() && it->second.address != 0 && it->second.port != 0)
+        {
+            outAddress = it->second.address;
+            outPort = it->second.port;
+            return true;
+        }
+    }
+    if (m_remoteAddress != 0 && m_remotePort != 0)
+    {
+        outAddress = m_remoteAddress;
+        outPort = m_remotePort;
+        return true;
+    }
+    outAddress = 0;
+    outPort = 0;
+    return false;
+}
+
 bool ModMain::SendSharedStorageTo(
     const CoopProtocol::SharedStoragePacket& packet,
     uint32_t address,
@@ -262,11 +292,20 @@ bool ModMain::SendSharedStorageSnapshot(
         ? CoopProtocol::SharedStorageCommand::CommitEnd
         : CoopProtocol::SharedStorageCommand::SnapshotEnd;
 
+    uint32_t targetAddress = m_remoteAddress;
+    uint16_t targetPort = m_remotePort;
+    if (!ResolveSharedStoragePeerEndpoint(targetPeerHash, targetAddress, targetPort))
+    {
+        ++m_sharedStorageDropped;
+        m_lastSharedStorageEvent = "snapshot_missing_peer_guid_" + std::to_string(record.guid);
+        return false;
+    }
+
     auto sendPacket = [&](CoopProtocol::SharedStoragePacket& packet, const char* failure) -> bool
     {
         packet.transactionId = transaction;
         packet.itemTotal = static_cast<uint16_t>(items.size());
-        return SendSharedStorageTo(packet, m_remoteAddress, m_remotePort, failure);
+        return SendSharedStorageTo(packet, targetAddress, targetPort, failure);
     };
 
     CoopSerialSequence::Advance(m_sharedStorageSequence);
@@ -338,6 +377,201 @@ bool ModMain::SendSharedStorageSnapshot(
     return true;
 }
 
+void ModMain::RestoreOrphanedExternalInventoryMenuIfNeeded(const char* reason)
+{
+    if (m_showMultiplayerUi || m_joinInputBlocked || m_localPlayerDowned)
+        return;
+    ArkPlayer* player = ArkPlayer::GetInstancePtr();
+    ArkPDAComponent* pda = player ? player->m_playerComponent.m_pPDAComponent.get() : nullptr;
+    CArkExternalInventoryUI* externalUi = pda ? pda->m_pExternalInventory.get() : nullptr;
+    if (!player || !pda || !externalUi ||
+        pda->m_bPDAOpened || pda->m_bPDATransitioning || externalUi->m_bIsOpen)
+    {
+        return;
+    }
+
+    const int handle = pda->m_inputHandle;
+    if (handle == 0)
+        return;
+
+    auto& stack = player->m_input.m_modeStack;
+    const auto found = std::find_if(
+        stack.begin(),
+        stack.end(),
+        [handle](const ArkPlayerInput::ModeAndHandle& entry)
+        {
+            return entry.m_handle == handle && entry.m_mode == ArkPlayerInput::Mode::menu;
+        });
+    if (found == stack.end())
+        return;
+
+    std::string callReason;
+    CoopRuntimeGuards::TryGuardedVoidCall(
+        "restore orphaned external inventory ToggleMenu",
+        [pda]() { pda->ToggleMenu(false, false); },
+        &callReason);
+
+    auto& stackAfter = player->m_input.m_modeStack;
+    const auto stillFound = std::find_if(
+        stackAfter.begin(),
+        stackAfter.end(),
+        [handle](const ArkPlayerInput::ModeAndHandle& entry)
+        {
+            return entry.m_handle == handle && entry.m_mode == ArkPlayerInput::Mode::menu;
+        });
+    if (stillFound != stackAfter.end())
+    {
+        CoopRuntimeGuards::TryGuardedVoidCall(
+            "restore orphaned external inventory DisableInputMode",
+            [player, handle]() { player->m_input.DisableInputMode(handle); },
+            &callReason);
+    }
+
+    if (stackAfter.empty())
+        player->m_input.EnableInputMode(ArkPlayerInput::Mode::player);
+    player->m_input.m_bRotationInhibited = false;
+    LogCoop(
+        "recovered orphaned external inventory menu handle=" + std::to_string(handle) +
+        " reason=" + (reason && reason[0] ? reason : "-"));
+}
+
+void ModMain::CancelPendingSharedStorageOpen(const char* reason, bool releaseHostLease)
+{
+    const uint64_t pendingGuid = m_pendingSharedStorageGuid;
+    m_pendingSharedStorageUi = nullptr;
+    m_pendingSharedStorageInventory = nullptr;
+    m_pendingSharedStorageGuid = 0;
+    m_pendingSharedStorageAreaId = 0;
+    m_pendingSharedStorageSeconds = 0.0f;
+
+    if (pendingGuid != 0 && m_networkMode == CoopNetworkMode::Client)
+    {
+        auto recordIt = m_sharedStorages.find(pendingGuid);
+        if (recordIt != m_sharedStorages.end())
+        {
+            SharedStorageRecord& record = recordIt->second;
+            if (releaseHostLease && m_hasRemoteEndpoint && IsSessionGameplayReady())
+            {
+                CoopSerialSequence::Advance(m_sharedStorageSequence);
+                CoopProtocol::SharedStoragePacket packet;
+                if (BuildSharedStoragePacket(packet, CoopProtocol::SharedStorageCommand::Release, record, 0))
+                    SendSharedStorageTo(packet, m_remoteAddress, m_remotePort, "shared storage cancel release failed");
+            }
+            record.leaseOwnerHash = 0;
+            record.localGrantReceived = false;
+            record.localGrantTransaction = 0;
+            record.lastAppliedSnapshotTransaction = 0;
+        }
+    }
+
+    RestoreOrphanedExternalInventoryMenuIfNeeded(reason);
+    if (pendingGuid != 0)
+    {
+        m_lastSharedStorageEvent =
+            std::string(reason && reason[0] ? reason : "pending_cancelled") +
+            "_guid_" + std::to_string(pendingGuid);
+    }
+}
+
+bool ModMain::TryCompletePendingSharedStorageOpen(uint64_t guid, std::string& detail)
+{
+    if (m_networkMode != CoopNetworkMode::Client ||
+        m_pendingSharedStorageGuid != guid ||
+        !m_pendingSharedStorageUi)
+    {
+        detail = "pending_open_not_active";
+        return false;
+    }
+
+    auto recordIt = m_sharedStorages.find(guid);
+    if (recordIt == m_sharedStorages.end())
+    {
+        CancelPendingSharedStorageOpen("pending_open_missing_record", false);
+        detail = "pending_open_missing_record";
+        return false;
+    }
+    SharedStorageRecord& record = recordIt->second;
+
+    if (!CoopSharedStoragePolicy::IsSharedStorageGrantAndSnapshotReady(
+            record.localGrantReceived,
+            record.localGrantTransaction,
+            record.lastAppliedSnapshotTransaction))
+    {
+        detail = "pending_open_waiting_pair";
+        return false;
+    }
+
+    EntityId entityId = INVALID_ENTITYID;
+    ArkInventory* inventory = ResolveSharedStorageInventory(guid, &entityId, detail);
+    ArkPlayer* player = ArkPlayer::GetInstancePtr();
+    ArkPDAComponent* pda = player ? player->m_playerComponent.m_pPDAComponent.get() : nullptr;
+    CArkExternalInventoryUI* externalUi = pda ? pda->m_pExternalInventory.get() : nullptr;
+    if (!inventory || !player || !pda || !externalUi ||
+        CoopSharedStoragePolicy::ShouldAbortPendingSharedStorageCompletion(
+            pda->m_bPDAOpened,
+            pda->m_bPDATransitioning,
+            externalUi->m_bIsOpen,
+            m_localPlayerDowned,
+            m_showMultiplayerUi,
+            IsSessionGameplayReady()))
+    {
+        CancelPendingSharedStorageOpen("pending_open_aborted", true);
+        detail = "pending_open_aborted";
+        return false;
+    }
+
+    record.leaseOwnerHash = GetLocalAccountToken();
+    record.localEntityId = entityId;
+    m_pendingSharedStorageUi = nullptr;
+    m_pendingSharedStorageInventory = nullptr;
+    m_pendingSharedStorageGuid = 0;
+    m_pendingSharedStorageAreaId = 0;
+    m_pendingSharedStorageSeconds = 0.0f;
+
+    m_activeSharedStorageUi = externalUi;
+    m_activeSharedStorageInventory = inventory;
+    m_activeSharedStorageGuid = guid;
+
+    std::string callReason;
+    const bool callOk = CoopRuntimeGuards::TryGuardedVoidCall(
+        "pending shared storage OpenExternalInventory",
+        [pda, inventory]() { pda->OpenExternalInventory(inventory); },
+        &callReason);
+    if (!callOk || !externalUi->m_bIsOpen)
+    {
+        m_activeSharedStorageUi = nullptr;
+        m_activeSharedStorageInventory = nullptr;
+        m_activeSharedStorageGuid = 0;
+        record.leaseOwnerHash = 0;
+        record.localGrantReceived = false;
+        record.localGrantTransaction = 0;
+        record.lastAppliedSnapshotTransaction = 0;
+        if (m_hasRemoteEndpoint && IsSessionGameplayReady())
+        {
+            CoopSerialSequence::Advance(m_sharedStorageSequence);
+            CoopProtocol::SharedStoragePacket packet;
+            if (BuildSharedStoragePacket(packet, CoopProtocol::SharedStorageCommand::Release, record, 0))
+                SendSharedStorageTo(packet, m_remoteAddress, m_remotePort, "shared storage open failure release failed");
+        }
+        RestoreOrphanedExternalInventoryMenuIfNeeded("pending open failed");
+        detail = "pending_open_failed_" + callReason;
+        return false;
+    }
+
+    detail = "pending_open_completed_guid_" + std::to_string(guid);
+    return true;
+}
+
+bool ModMain::ShouldDeferSharedStorageOpenFromPda(
+    ArkPDAComponent* pda,
+    ArkInventory* inventory,
+    const char* reason)
+{
+    if (!pda || !inventory || pda->m_bPDATransitioning || pda->m_bIsOpeningExternalInventory)
+        return false;
+    return ShouldDeferSharedStorageOpen(pda->m_pExternalInventory.get(), inventory, reason);
+}
+
 bool ModMain::ShouldDeferSharedStorageOpen(
     CArkExternalInventoryUI* ui,
     ArkInventory* inventory,
@@ -365,10 +599,16 @@ bool ModMain::ShouldDeferSharedStorageOpen(
     }
 
     const bool registered = IsSharedStorageInventory(inventory, &guid);
+    if (CoopSharedStoragePolicy::ShouldBypassSharedStorageDefer(
+            false,
+            guid,
+            IsSessionGameplayReady(),
+            m_hasRemoteEndpoint))
+    {
+        return false;
+    }
     if (!registered)
     {
-        if (guid == 0 || !m_hasRemoteEndpoint || !IsSessionGameplayReady())
-            return false;
         if (!RegisterSharedStorage(guid, true, "external inventory lazy register"))
         {
             ++m_sharedStorageDenied;
@@ -400,7 +640,7 @@ bool ModMain::ShouldDeferSharedStorageOpen(
         return true;
     }
 
-    if (m_networkMode != CoopNetworkMode::Client || !m_hasRemoteEndpoint || !IsSessionGameplayReady())
+    if (m_networkMode != CoopNetworkMode::Client)
         return false;
     if (record.leaseOwnerHash == localPeerHash && record.localGrantReceived)
     {
@@ -410,14 +650,24 @@ bool ModMain::ShouldDeferSharedStorageOpen(
         return false;
     }
 
+    if (m_pendingSharedStorageGuid != 0 && m_pendingSharedStorageGuid != guid)
+        CancelPendingSharedStorageOpen("pending_replaced", false);
+
     m_pendingSharedStorageUi = ui;
     m_pendingSharedStorageInventory = inventory;
+    m_pendingSharedStorageGuid = guid;
+    m_pendingSharedStorageAreaId = m_localLevelId;
+    m_pendingSharedStorageSeconds = 0.0f;
+    record.localGrantReceived = false;
+    record.localGrantTransaction = 0;
+    record.lastAppliedSnapshotTransaction = 0;
     CoopSerialSequence::Advance(m_sharedStorageSequence);
     CoopProtocol::SharedStoragePacket packet;
     if (!BuildSharedStoragePacket(packet, CoopProtocol::SharedStorageCommand::OpenRequest, record) ||
         !SendSharedStorageTo(packet, m_remoteAddress, m_remotePort, "shared storage open request failed"))
     {
         ++m_sharedStorageDropped;
+        CancelPendingSharedStorageOpen("open_request_send_failed", false);
     }
     else
     {
@@ -473,7 +723,13 @@ void ModMain::OnSharedStorageClosed(ArkInventory* inventory, const char* reason)
 
     SharedStorageRecord& record = found->second;
     if (m_networkMode == CoopNetworkMode::Client)
+    {
         SendSharedStorageSnapshot(record, *inventory, true, true, 0, reason);
+        record.leaseOwnerHash = 0;
+        record.localGrantReceived = false;
+        record.localGrantTransaction = 0;
+        record.lastAppliedSnapshotTransaction = 0;
+    }
     else
     {
         ++record.version;
@@ -541,25 +797,24 @@ bool ModMain::TryFinalizeSharedStorageAssembly(uint64_t guid, std::string& detai
     const uint32_t transaction = assembly.transactionId;
     const uint16_t expectedItems = assembly.expectedItems;
     const bool commit = assembly.commit;
+    if (!commit)
+        record.lastAppliedSnapshotTransaction = transaction;
     m_sharedStorageAssemblies.erase(assemblyIt);
     ++m_sharedStorageApplied;
 
-    if (!commit && record.localGrantReceived && record.localGrantTransaction == transaction &&
-        m_pendingSharedStorageUi && m_pendingSharedStorageInventory == inventory)
+    std::string openDetail;
+    if (!commit && CoopSharedStoragePolicy::IsSharedStorageGrantAndSnapshotReady(
+            record.localGrantReceived,
+            record.localGrantTransaction,
+            record.lastAppliedSnapshotTransaction))
     {
-        record.leaseOwnerHash = GetLocalAccountToken();
-        m_activeSharedStorageUi = m_pendingSharedStorageUi;
-        m_activeSharedStorageInventory = inventory;
-        m_activeSharedStorageGuid = guid;
-        CArkExternalInventoryUI* pendingUi = m_pendingSharedStorageUi;
-        m_pendingSharedStorageUi = nullptr;
-        m_pendingSharedStorageInventory = nullptr;
-        pendingUi->Open(*inventory);
+        TryCompletePendingSharedStorageOpen(guid, openDetail);
     }
     detail = std::string(commit ? "commit_applied" : "snapshot_applied") +
         "_guid_" + std::to_string(guid) +
         "_tx_" + std::to_string(transaction) +
-        "_items_" + std::to_string(expectedItems);
+        "_items_" + std::to_string(expectedItems) +
+        (openDetail.empty() ? std::string() : ("_" + openDetail));
     return true;
 }
 
@@ -586,8 +841,38 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
     }
 
     auto recordIt = m_sharedStorages.find(packet.storageGuid);
+    if ((recordIt == m_sharedStorages.end() || !recordIt->second.registered) &&
+        command == CoopProtocol::SharedStorageCommand::OpenRequest &&
+        m_networkMode == CoopNetworkMode::Host)
+    {
+        if (RegisterSharedStorage(packet.storageGuid, false, "host open request lazy register"))
+            recordIt = m_sharedStorages.find(packet.storageGuid);
+    }
     if (recordIt == m_sharedStorages.end() || !recordIt->second.registered)
     {
+        if (command == CoopProtocol::SharedStorageCommand::OpenRequest &&
+            m_networkMode == CoopNetworkMode::Host)
+        {
+            uint32_t targetAddress = 0;
+            uint16_t targetPort = 0;
+            if (ResolveSharedStoragePeerEndpoint(packet.sourcePeerHash, targetAddress, targetPort))
+            {
+                CoopSerialSequence::Advance(m_sharedStorageSequence);
+                CoopProtocol::SharedStoragePacket deny;
+                deny.sequence = m_sharedStorageSequence;
+                deny.worldEpoch = m_localWorldEpoch;
+                deny.storageVersion = 1;
+                deny.leaseEpoch = 0;
+                deny.hostSaveKeyHash = CurrentHostSaveKeyHash();
+                deny.areaId = packet.areaId;
+                deny.storageGuid = packet.storageGuid;
+                deny.sourcePeerHash = localPeerHash;
+                deny.targetPeerHash = packet.sourcePeerHash;
+                deny.command = static_cast<uint16_t>(CoopProtocol::SharedStorageCommand::OpenDeny);
+                SendSharedStorageTo(deny, targetAddress, targetPort, "shared storage unknown deny failed");
+                ++m_sharedStorageDenied;
+            }
+        }
         ++m_sharedStorageDropped;
         m_lastSharedStorageEvent = "unknown_storage_guid_" + std::to_string(packet.storageGuid);
         return;
@@ -598,12 +883,19 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
     {
         if (m_networkMode != CoopNetworkMode::Host)
             return;
+        uint32_t targetAddress = 0;
+        uint16_t targetPort = 0;
+        if (!ResolveSharedStoragePeerEndpoint(packet.sourcePeerHash, targetAddress, targetPort))
+        {
+            ++m_sharedStorageDropped;
+            return;
+        }
         CoopSerialSequence::Advance(m_sharedStorageSequence);
         CoopProtocol::SharedStoragePacket response;
         if (record.leaseOwnerHash != 0 && record.leaseOwnerHash != packet.sourcePeerHash)
         {
             BuildSharedStoragePacket(response, CoopProtocol::SharedStorageCommand::OpenDeny, record, packet.sourcePeerHash);
-            SendSharedStorageTo(response, m_remoteAddress, m_remotePort, "shared storage deny failed");
+            SendSharedStorageTo(response, targetAddress, targetPort, "shared storage deny failed");
             ++m_sharedStorageDenied;
             return;
         }
@@ -617,6 +909,10 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
         if (!inventory || !SendSharedStorageSnapshot(record, *inventory, false, false, packet.sourcePeerHash, "open request"))
         {
             record.leaseOwnerHash = 0;
+            CoopSerialSequence::Advance(m_sharedStorageSequence);
+            BuildSharedStoragePacket(response, CoopProtocol::SharedStorageCommand::OpenDeny, record, packet.sourcePeerHash);
+            SendSharedStorageTo(response, targetAddress, targetPort, "shared storage open failed deny");
+            ++m_sharedStorageDenied;
             ++m_sharedStorageDropped;
             return;
         }
@@ -624,7 +920,7 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
         CoopSerialSequence::Advance(m_sharedStorageSequence);
         BuildSharedStoragePacket(response, CoopProtocol::SharedStorageCommand::OpenGrant, record, packet.sourcePeerHash);
         response.transactionId = transaction;
-        SendSharedStorageTo(response, m_remoteAddress, m_remotePort, "shared storage grant failed");
+        SendSharedStorageTo(response, targetAddress, targetPort, "shared storage grant failed");
         return;
     }
 
@@ -638,6 +934,15 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
         record.localGrantTransaction = packet.transactionId;
         std::string detail;
         TryFinalizeSharedStorageAssembly(record.guid, detail);
+        if (CoopSharedStoragePolicy::IsSharedStorageGrantAndSnapshotReady(
+                record.localGrantReceived,
+                record.localGrantTransaction,
+                record.lastAppliedSnapshotTransaction))
+        {
+            std::string openDetail;
+            if (TryCompletePendingSharedStorageOpen(record.guid, openDetail) || !openDetail.empty())
+                detail = detail.empty() ? openDetail : (detail + "_" + openDetail);
+        }
         m_lastSharedStorageEvent = "open_grant_guid_" + std::to_string(record.guid) + "_" + detail;
         return;
     }
@@ -645,9 +950,7 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
     if (command == CoopProtocol::SharedStorageCommand::OpenDeny)
     {
         ++m_sharedStorageDenied;
-        m_pendingSharedStorageUi = nullptr;
-        m_pendingSharedStorageInventory = nullptr;
-        m_lastSharedStorageEvent = "open_denied_guid_" + std::to_string(record.guid);
+        CancelPendingSharedStorageOpen("open_denied", false);
         return;
     }
 
@@ -657,6 +960,7 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
         record.leaseOwnerHash = 0;
         record.localGrantReceived = false;
         record.localGrantTransaction = 0;
+        record.lastAppliedSnapshotTransaction = 0;
         record.leaseSeconds = 0.0f;
         if (m_activeSharedStorageGuid == record.guid)
         {
@@ -750,7 +1054,10 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
             record,
             packet.sourcePeerHash);
         response.transactionId = packet.transactionId;
-        SendSharedStorageTo(response, m_remoteAddress, m_remotePort, "shared storage commit ack failed");
+        uint32_t targetAddress = 0;
+        uint16_t targetPort = 0;
+        if (ResolveSharedStoragePeerEndpoint(packet.sourcePeerHash, targetAddress, targetPort))
+            SendSharedStorageTo(response, targetAddress, targetPort, "shared storage commit ack failed");
         if (finalCommit)
             record.leaseOwnerHash = 0;
     }
@@ -759,7 +1066,29 @@ void ModMain::HandleSharedStorage(const CoopProtocol::SharedStoragePacket& packe
 
 void ModMain::TickSharedStorage(float frameTime)
 {
-    if (m_networkMode != CoopNetworkMode::Host || frameTime <= 0.0f)
+    if (frameTime <= 0.0f)
+        return;
+
+    if (m_networkMode == CoopNetworkMode::Client)
+    {
+        if (m_pendingSharedStorageGuid != 0)
+        {
+            m_pendingSharedStorageSeconds += frameTime;
+            if (CoopSharedStoragePolicy::ShouldClearPendingSharedStorageOpen(
+                    true,
+                    m_pendingSharedStorageSeconds,
+                    CoopSharedStoragePolicy::kSharedStoragePendingOpenTimeoutSeconds,
+                    IsSessionGameplayReady(),
+                    m_pendingSharedStorageAreaId,
+                    m_localLevelId))
+            {
+                CancelPendingSharedStorageOpen("pending_open_timeout", false);
+            }
+        }
+        return;
+    }
+
+    if (m_networkMode != CoopNetworkMode::Host)
         return;
     const uint64_t localPeerHash = GetLocalAccountToken();
     for (auto& pair : m_sharedStorages)
@@ -774,10 +1103,15 @@ void ModMain::TickSharedStorage(float frameTime)
         const uint64_t expiredOwner = record.leaseOwnerHash;
         record.leaseOwnerHash = 0;
         record.leaseSeconds = 0.0f;
+        uint32_t targetAddress = 0;
+        uint16_t targetPort = 0;
         CoopSerialSequence::Advance(m_sharedStorageSequence);
         CoopProtocol::SharedStoragePacket packet;
-        if (BuildSharedStoragePacket(packet, CoopProtocol::SharedStorageCommand::Release, record, expiredOwner))
-            SendSharedStorageTo(packet, m_remoteAddress, m_remotePort, "shared storage timeout release failed");
+        if (ResolveSharedStoragePeerEndpoint(expiredOwner, targetAddress, targetPort) &&
+            BuildSharedStoragePacket(packet, CoopProtocol::SharedStorageCommand::Release, record, expiredOwner))
+        {
+            SendSharedStorageTo(packet, targetAddress, targetPort, "shared storage timeout release failed");
+        }
         m_lastSharedStorageEvent = "lease_timeout_guid_" + std::to_string(record.guid);
     }
 }
@@ -788,6 +1122,9 @@ void ModMain::ResetSharedStorageState(const char* reason)
     m_sharedStorageAssemblies.clear();
     m_pendingSharedStorageUi = nullptr;
     m_pendingSharedStorageInventory = nullptr;
+    m_pendingSharedStorageGuid = 0;
+    m_pendingSharedStorageAreaId = 0;
+    m_pendingSharedStorageSeconds = 0.0f;
     m_activeSharedStorageUi = nullptr;
     m_activeSharedStorageInventory = nullptr;
     m_activeSharedStorageGuid = 0;

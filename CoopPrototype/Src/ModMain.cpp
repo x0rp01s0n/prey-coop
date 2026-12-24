@@ -8791,6 +8791,7 @@ static auto s_hookArkInventoryNotifyOfItemCountChange = ArkInventory::FNotifyOfI
 static auto s_hookArkInventoryPlayOpenAnimation = ArkInventory::FPlayOpenAnimation.MakeHook();
 static auto s_hookArkInventoryPlayCloseAnimation = ArkInventory::FPlayCloseAnimation.MakeHook();
 static auto s_hookArkInventoryOnExternalInventoryUIClose = ArkInventory::FOnExternalInventoryUIClose.MakeHook();
+static auto s_hookArkPDAOpenExternalInventory = ArkPDAComponent::FOpenExternalInventory.MakeHook();
 static auto s_hookArkExternalInventoryOpen = CArkExternalInventoryUI::FOpen.MakeHook();
 static auto s_hookArkExternalInventoryOnTransferItem = CArkExternalInventoryUI::FOnTransferItem.MakeHook();
 static auto s_hookArkItemSystemSerialize = ArkItemSystem::FSerialize.MakeHook();
@@ -20397,10 +20398,23 @@ static void ArkInventory_OnExternalInventoryUIClose_Hook(ArkInventory* inventory
         gMod->OnSharedStorageClosed(inventory, "ArkInventory::OnExternalInventoryUIClose");
 }
 
+static void ArkPDAComponent_OpenExternalInventory_Hook(ArkPDAComponent* pda, ArkInventory* inventory)
+{
+    if (gMod && pda && inventory &&
+        gMod->ShouldDeferSharedStorageOpenFromPda(pda, inventory, "ArkPDAComponent::OpenExternalInventory"))
+    {
+        return;
+    }
+    s_hookArkPDAOpenExternalInventory.InvokeOrig(pda, inventory);
+}
+
 static void ArkExternalInventoryUI_Open_Hook(CArkExternalInventoryUI* ui, ArkInventory& inventory)
 {
     if (gMod && gMod->ShouldDeferSharedStorageOpen(ui, &inventory, "CArkExternalInventoryUI::Open"))
+    {
+        gMod->RestoreOrphanedExternalInventoryMenuIfNeeded("CArkExternalInventoryUI::Open deferred");
         return;
+    }
     s_hookArkExternalInventoryOpen.InvokeOrig(ui, inventory);
 }
 
@@ -34758,6 +34772,7 @@ void ModMain::InitHooks()
         s_hookArkInventoryPlayOpenAnimation.SetHookFunc(&ArkInventory_PlayOpenAnimation_Hook);
         s_hookArkInventoryPlayCloseAnimation.SetHookFunc(&ArkInventory_PlayCloseAnimation_Hook);
         s_hookArkInventoryOnExternalInventoryUIClose.SetHookFunc(&ArkInventory_OnExternalInventoryUIClose_Hook);
+        s_hookArkPDAOpenExternalInventory.SetHookFunc(&ArkPDAComponent_OpenExternalInventory_Hook);
         s_hookArkExternalInventoryOpen.SetHookFunc(&ArkExternalInventoryUI_Open_Hook);
         s_hookArkExternalInventoryOnTransferItem.SetHookFunc(&ArkExternalInventoryUI_OnTransferItem_Hook);
     }
@@ -52706,6 +52721,101 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             "_owner_" + std::to_string(leaseOwner) +
             "_dist_" + std::to_string(distance) +
             "_detail_" + StatusToken(detail.empty() ? std::string("-") : detail) +
+            "_reason_" + StatusToken(reason.empty() ? std::string("-") : reason);
+    }
+    else if (command == "coop_shared_storage_open_test" ||
+        command == "coop_shared_storage_close_test")
+    {
+        const bool openMode = command == "coop_shared_storage_open_test";
+        EntityId entityId = INVALID_ENTITYID;
+        uint64_t guid = 0;
+        float distance = -1.0f;
+        std::string detail;
+        std::string reason;
+        ArkPlayer* player = ArkPlayer::GetInstancePtr();
+        ArkPDAComponent* pda = player ? player->m_playerComponent.m_pPDAComponent.get() : nullptr;
+        CArkExternalInventoryUI* externalUi = pda ? pda->m_pExternalInventory.get() : nullptr;
+        if (!player || !pda || !externalUi)
+        {
+            ok = false;
+            action = openMode ? "shared_storage_open_test_no_pda" : "shared_storage_close_test_no_pda";
+        }
+        else if (openMode)
+        {
+            const std::string target = args.empty() ? std::string("nearest") : args[0];
+            ArkInventory* inventory = nullptr;
+            if (target == "nearest")
+            {
+                inventory = FindNearestArkInventoryForCoop(&entityId, &guid, &distance, &detail);
+            }
+            else if (target.rfind("guid:", 0) == 0)
+            {
+                uint64_t parsedGuid = 0;
+                if (TryParseUint64(std::string_view(target).substr(5), parsedGuid) && parsedGuid != 0)
+                {
+                    inventory = ResolveSharedStorageInventory(parsedGuid, &entityId, detail);
+                    guid = parsedGuid;
+                }
+            }
+            if (!inventory || guid == 0)
+            {
+                ok = false;
+                action = "shared_storage_open_test_missing";
+            }
+            else
+            {
+                ok = TryGuardedVoidCall(
+                    "runtime shared storage OpenExternalInventory",
+                    [pda, inventory]() { pda->OpenExternalInventory(inventory); },
+                    &reason);
+                action = ok ? "shared_storage_open_test" : "shared_storage_open_test_failed";
+            }
+        }
+        else
+        {
+            if (externalUi->m_bIsOpen)
+            {
+                ok = TryGuardedVoidCall(
+                    "runtime shared storage TogglePDA close",
+                    [pda]() { pda->TogglePDA(true, false); },
+                    &reason);
+            }
+            else
+            {
+                RestoreOrphanedExternalInventoryMenuIfNeeded("runtime close test");
+                ok = true;
+            }
+            action = ok ? "shared_storage_close_test" : "shared_storage_close_test_failed";
+        }
+
+        const bool externalOpen = externalUi && externalUi->m_bIsOpen;
+        const bool pdaOpened = pda && pda->m_bPDAOpened;
+        int inputMode = -1;
+        size_t inputDepth = 0;
+        bool rotInhib = false;
+        if (player)
+        {
+            inputDepth = player->m_input.m_modeStack.size();
+            if (!player->m_input.m_modeStack.empty())
+                inputMode = static_cast<int>(player->m_input.m_modeStack.back().m_mode);
+            rotInhib = player->m_input.m_bRotationInhibited;
+        }
+        const uint64_t activeGuid = m_activeSharedStorageGuid;
+        const auto activeIt = activeGuid != 0 ? m_sharedStorages.find(activeGuid) : m_sharedStorages.find(guid);
+        const uint64_t leaseOwner = activeIt != m_sharedStorages.end() ? activeIt->second.leaseOwnerHash : 0;
+        m_networkStatus =
+            action +
+            "_guid_" + std::to_string(guid) +
+            "_entity_" + std::to_string(entityId) +
+            "_externalOpen_" + std::to_string(externalOpen ? 1 : 0) +
+            "_pdaOpened_" + std::to_string(pdaOpened ? 1 : 0) +
+            "_inputMode_" + std::to_string(inputMode) +
+            "_inputDepth_" + std::to_string(inputDepth) +
+            "_rotInhib_" + std::to_string(rotInhib ? 1 : 0) +
+            "_pendingGuid_" + std::to_string(m_pendingSharedStorageGuid) +
+            "_activeGuid_" + std::to_string(activeGuid) +
+            "_owner_" + std::to_string(leaseOwner) +
+            "_last_" + StatusToken(m_lastSharedStorageEvent) +
             "_reason_" + StatusToken(reason.empty() ? std::string("-") : reason);
     }
     else if (command == "coop_area_container_probe" || command == "coop_area_container_set")

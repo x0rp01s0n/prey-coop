@@ -100,6 +100,7 @@ struct IUIElement;
 class CArkItem;
 class CArkBreakable;
 class CArkExternalInventoryUI;
+class ArkPDAComponent;
 class CArkProjectileGoo;
 class CArkProjectileRecyclerGrenade;
 class CArkProjectileGrenade;
@@ -1821,6 +1822,7 @@ public:
     bool ShouldSuppressRecyclerForSharedDrop(
         const CArkProjectileRecyclerGrenade* grenade,
         EntityId targetEntityId) const;
+    bool ShouldDeferSharedStorageOpenFromPda(ArkPDAComponent* pda, ArkInventory* inventory, const char* reason);
     bool ShouldDeferSharedStorageOpen(CArkExternalInventoryUI* ui, ArkInventory* inventory, const char* reason);
     void OnSharedStorageTransfer(CArkItem* item, IArkInventory* source, IArkInventory* target, const char* reason);
     void OnSharedStorageClosed(ArkInventory* inventory, const char* reason);
@@ -2254,6 +2256,7 @@ private:
         bool registered = false;
         bool localGrantReceived = false;
         uint32_t localGrantTransaction = 0;
+        uint32_t lastAppliedSnapshotTransaction = 0;
     };
     struct SharedStorageAssembly
     {
@@ -2268,6 +2271,10 @@ private:
         std::vector<PlayerInventoryItemState> items;
         std::vector<bool> received;
     };
+    bool ResolveSharedStoragePeerEndpoint(uint64_t targetPeerHash, uint32_t& outAddress, uint16_t& outPort) const;
+    bool TryCompletePendingSharedStorageOpen(uint64_t guid, std::string& detail);
+    void CancelPendingSharedStorageOpen(const char* reason, bool releaseHostLease);
+    void RestoreOrphanedExternalInventoryMenuIfNeeded(const char* reason);
     bool BuildSharedStoragePacket(CoopProtocol::SharedStoragePacket& packet, CoopProtocol::SharedStorageCommand command, const SharedStorageRecord& record, uint64_t targetPeerHash = 0) const;
     bool SendSharedStorageSnapshot(SharedStorageRecord& record, ArkInventory& inventory, bool commit, bool releaseAfterCommit, uint64_t targetPeerHash, const char* reason);
     bool TryFinalizeSharedStorageAssembly(uint64_t guid, std::string& detail);
@@ -3632,6 +3639,9 @@ private:
     std::unordered_map<uint64_t, SharedStorageAssembly> m_sharedStorageAssemblies;
     CArkExternalInventoryUI* m_pendingSharedStorageUi = nullptr;
     ArkInventory* m_pendingSharedStorageInventory = nullptr;
+    uint64_t m_pendingSharedStorageGuid = 0;
+    uint64_t m_pendingSharedStorageAreaId = 0;
+    float m_pendingSharedStorageSeconds = 0.0f;
     CArkExternalInventoryUI* m_activeSharedStorageUi = nullptr;
     ArkInventory* m_activeSharedStorageInventory = nullptr;
     uint64_t m_activeSharedStorageGuid = 0;
