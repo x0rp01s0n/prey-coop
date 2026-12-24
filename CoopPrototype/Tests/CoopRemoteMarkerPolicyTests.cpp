@@ -1,8 +1,11 @@
 #include "CoopRemoteMarkerPolicy.h"
 #include "Coop3dNametagRaster.h"
+#include "CoopPreyUiIcons.h"
 
 #include <cassert>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <vector>
@@ -176,8 +179,8 @@ int main()
         ri.shieldRatio = 0.78f;
         ri.showPsi = true;
         ri.psiRatio = 0.42f;
-        ri.hasRadiation = true;
-        ri.hasTrauma = true;
+        ri.statusBadgesMask = (1u << 0) | (1u << 1); // Radiation + SuitYellow
+        ri.iconSetRevision = 1;
 
         const uint64_t k1 = Coop3dNametagRaster::BuildNametagContentKey(ri);
         const uint64_t k2 = Coop3dNametagRaster::BuildNametagContentKey(ri);
@@ -185,6 +188,9 @@ int main()
         ri.distanceMeters = 9;
         assert(Coop3dNametagRaster::BuildNametagContentKey(ri) != k1);
         ri.distanceMeters = 8;
+        ri.iconSetRevision = 2;
+        assert(Coop3dNametagRaster::BuildNametagContentKey(ri) != k1);
+        ri.iconSetRevision = 1;
 
         std::vector<uint8_t> rgba;
         Coop3dNametagRaster::RasterizeNametagRgba8(ri, nullptr, rgba);
@@ -219,6 +225,68 @@ int main()
             for (int x = 235; x < 277; ++x)
                 if (sample(x, y)[3] > 180 && sample(x, y)[2] > 180) ++cyanTriPixels;
         assert(cyanTriPixels > 60);
+
+        // Verify custom IconSet bitmap compositing for both neuromod and status icons
+        std::vector<uint8_t> nmBmp(4 * 4 * 4, 255); // solid white 4x4 (tinted cyan in header)
+        std::vector<uint8_t> radBmp(4 * 4 * 4, 0);
+        for (size_t i = 0; i < 16; ++i)
+        {
+            radBmp[i * 4 + 0] = 40;
+            radBmp[i * 4 + 1] = 240; // distinctive bright green test marker
+            radBmp[i * 4 + 2] = 60;
+            radBmp[i * 4 + 3] = 255;
+        }
+        Coop3dNametagRaster::IconSet icons;
+        icons.neuromodIcon = { nmBmp.data(), 4, 4 };
+        icons.statusIcons[0] = { radBmp.data(), 4, 4 };
+        Coop3dNametagRaster::RasterizeNametagRgba8(ri, nullptr, rgba, &icons);
+        int greenStatusPixels = 0;
+        for (int y = 60; y < 120; ++y)
+            for (int x = 400; x < 500; ++x)
+                if (sample(x, y)[3] > 200 && sample(x, y)[1] > 200 && sample(x, y)[0] < 80)
+                    ++greenStatusPixels;
+        assert(greenStatusPixels > 400);
+    }
+
+    // 13. DXT5 DDS decoder & CropToOpaqueBounds unit tests
+    {
+        std::vector<uint8_t> dds(128 + 16, 0);
+        std::memcpy(dds.data(), "DDS ", 4);
+        auto writeU32 = [&](size_t off, uint32_t v)
+        {
+            dds[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+            dds[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+            dds[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+            dds[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        };
+        writeU32(4, 124);  // dwSize
+        writeU32(12, 4);   // dwHeight
+        writeU32(16, 4);   // dwWidth
+        writeU32(80, 0x4); // DDPF_FOURCC
+        std::memcpy(dds.data() + 84, "DXT5", 4);
+
+        // Alpha block: a0=200, a1=100, indices=0 (a0) everywhere
+        dds[128] = 200;
+        dds[129] = 100;
+        // Color block: c0=0xF800 (red), c1=0x001F (blue), indices=0 (red) everywhere
+        dds[136] = 0x00; dds[137] = 0xF8;
+        dds[138] = 0x1F; dds[139] = 0x00;
+
+        CoopPreyUiIcons::DecodedRgbaImage img;
+        assert(CoopPreyUiIcons::DecodeDdsToRgba8(dds.data(), dds.size(), img));
+        assert(img.width == 4 && img.height == 4 && img.rgba.size() == 64);
+        assert(img.rgba[0] == 255 && img.rgba[1] == 0 && img.rgba[2] == 0 && img.rgba[3] == 200);
+
+        // CropToOpaqueBounds trims transparent borders
+        CoopPreyUiIcons::DecodedRgbaImage padded;
+        padded.width = 6;
+        padded.height = 6;
+        padded.rgba.assign(6 * 6 * 4, 0);
+        for (int y = 2; y <= 4; ++y)
+            for (int x = 1; x <= 3; ++x)
+                padded.rgba[(y * 6 + x) * 4 + 3] = 255;
+        CoopPreyUiIcons::DecodedRgbaImage cropped = CoopPreyUiIcons::CropToOpaqueBounds(padded, 8);
+        assert(cropped.width == 3 && cropped.height == 3);
     }
 
     std::cout << "CoopRemoteMarkerPolicyTests: ALL PASS\n";

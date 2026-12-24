@@ -183,6 +183,7 @@
 #include <Prey/GameDll/ark/player/ArkPlayerSignalReceiver.h>
 #include <Prey/GameDll/ark/player/ArkQuickSelectComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerStatusComponent.h>
+#include <Prey/GameDll/ark/player/trauma/ArkTraumaBase.h>
 #include <Prey/GameDll/ark/player/ArkUtilityComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerWeaponComponent.h>
 #include <Prey/GameDll/ark/player/IArkPlayerInteractionListener.h>
@@ -53404,6 +53405,7 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
     else if (command == "coop_remote_marker_probe")
     {
         action = "remote_marker_probe";
+        m_nametagRenderer.RequestDepthProbe();
         m_lastRuntimeInteropEvent = m_lastRemoteMarkerProbeSummary.empty()
             ? std::string("marker_probe_empty")
             : m_lastRemoteMarkerProbeSummary;
@@ -59087,8 +59089,7 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
     {
         float localHealth = 0.0f;
         float localMaxHealth = 0.0f;
-        int localArmor = 0;
-        int localMaxArmor = 0;
+        float localSuitIntegrity = 100.0f;
         bool localShowArmor = false;
         float localPsi = 0.0f;
         float localMaxPsi = 0.0f;
@@ -59096,10 +59097,36 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
         const bool healthOk =
             TryGuardedCall("build local pose GetHealth", [vitalsPlayer]() { return vitalsPlayer->GetHealth(); }, localHealth, nullptr) &&
             TryGuardedCall("build local pose GetMaxHealth", [vitalsPlayer]() { return vitalsPlayer->GetMaxHealth(); }, localMaxHealth, nullptr);
-        const bool armorOk =
-            TryGuardedCall("build local pose GetArmor", [vitalsPlayer]() { return vitalsPlayer->GetArmor(); }, localArmor, nullptr) &&
-            TryGuardedCall("build local pose GetMaxArmor", [vitalsPlayer]() { return vitalsPlayer->GetMaxArmor(); }, localMaxArmor, nullptr) &&
+        ArkPlayerStatusComponent& statusComponent = vitalsPlayer->m_playerComponent.GetStatusComponent();
+        const bool showArmorOk =
             TryGuardedCall("build local pose m_bShowArmor", [vitalsPlayer]() { return vitalsPlayer->m_bShowArmor; }, localShowArmor, nullptr);
+        const ArkTraumaBase* suitTrauma = nullptr;
+        TryGuardedCall(
+            "build local pose GetTraumaForStatus SuitIntegrity",
+            [&statusComponent]() { return statusComponent.GetTraumaForStatus(EArkPlayerStatus::SuitIntegrity); },
+            suitTrauma,
+            nullptr);
+        bool armorOk = showArmorOk;
+        if (suitTrauma)
+        {
+            float maxSuitDmg = 0.0f;
+            float curSuitDmg = 0.0f;
+            const bool suitMaxOk = TryGuardedCall(
+                "build local pose suit GetMaxDamageThreshold",
+                [suitTrauma]() { return suitTrauma->m_desc.GetMaxDamageThreshold(); },
+                maxSuitDmg,
+                nullptr);
+            const bool suitCurOk = TryGuardedCall(
+                "build local pose suit m_currentAmount",
+                [suitTrauma]() { return suitTrauma->m_currentAmount; },
+                curSuitDmg,
+                nullptr);
+            if (suitMaxOk && suitCurOk && maxSuitDmg > 0.0f)
+            {
+                localSuitIntegrity = std::clamp(1.0f - (curSuitDmg / maxSuitDmg), 0.0f, 1.0f) * 100.0f;
+                armorOk = true;
+            }
+        }
         CArkPsiComponent& psiComponent = vitalsPlayer->m_playerComponent.GetPsiComponent();
         const bool psiOk =
             TryGuardedCall("build local pose psi GetPoints", [&psiComponent]() { return psiComponent.GetPoints(); }, localPsi, nullptr) &&
@@ -59116,9 +59143,9 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
             }
             if (armorOk)
             {
-                packet.armorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(static_cast<float>(localArmor));
-                packet.maxArmorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(static_cast<float>(localMaxArmor));
-                if (localShowArmor || localMaxArmor > 0)
+                packet.armorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localSuitIntegrity);
+                packet.maxArmorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(100.0f);
+                if (localShowArmor)
                     packet.flags |= CoopProtocol::kPlayerPoseFlagArmorVisible;
             }
             if (psiOk)
@@ -59141,7 +59168,18 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
             packet.neuromodsUsed = static_cast<uint16_t>(std::clamp(localNeuromodsUsed, 0, 65535));
         }
 
-        uint8_t badgesMask = 0;
+        uint32_t badgesMask = 0;
+        auto isStatusActive = [&statusComponent](EArkPlayerStatus status) -> bool
+        {
+            bool active = false;
+            TryGuardedCall(
+                "build local pose IsStatusActive",
+                [&statusComponent, status]() { return statusComponent.IsStatusActive(status); },
+                active,
+                nullptr);
+            return active;
+        };
+
         float radPercent = 0.0f;
         ArkPlayerRadiationComponent& radiation = vitalsPlayer->m_playerComponent.GetRadiationComponent();
         const bool radOk = TryGuardedCall(
@@ -59149,20 +59187,72 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
             [&radiation]() { return radiation.GetRadiationPercent(); },
             radPercent,
             nullptr);
-        if ((radOk && radPercent > 0.01f) || static_cast<int>(radiation.m_currentLevel) > 0)
-            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeRadiation;
-
-        std::vector<uint64_t> harmfulTraumas;
-        ArkPlayerStatusComponent& statusComponent = vitalsPlayer->m_playerComponent.GetStatusComponent();
-        if (TryGuardedCall(
-                "build local pose GetActiveHarmfulMedicalTraumas",
-                [&statusComponent]() { return statusComponent.GetActiveHarmfulMedicalTraumas(); },
-                harmfulTraumas,
-                nullptr) &&
-            !harmfulTraumas.empty())
+        if ((radOk && radPercent > 0.01f) ||
+            static_cast<int>(radiation.m_currentLevel) > 0 ||
+            isStatusActive(EArkPlayerStatus::Radiation))
         {
-            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeTrauma;
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeRadiation;
         }
+
+        int suitLevel = -1;
+        if (suitTrauma)
+        {
+            TryGuardedCall(
+                "build local pose suit m_currentLevel",
+                [suitTrauma]() { return suitTrauma->m_currentLevel; },
+                suitLevel,
+                nullptr);
+        }
+        if (isStatusActive(EArkPlayerStatus::SuitIntegrity) || suitLevel >= 0)
+        {
+            if (suitLevel >= 2)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeSuitRed;
+            else if (suitLevel == 1)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeSuitOrange;
+            else
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeSuitYellow;
+        }
+
+        if (isStatusActive(EArkPlayerStatus::Bleeding))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeBleeding;
+        if (isStatusActive(EArkPlayerStatus::Burning))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeBurns;
+        if (isStatusActive(EArkPlayerStatus::Concussion))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeConcussion;
+        if (isStatusActive(EArkPlayerStatus::Crippled))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeCrippled;
+        if (isStatusActive(EArkPlayerStatus::Blind))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeBlind;
+        if (isStatusActive(EArkPlayerStatus::Fear))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeFear;
+        if (isStatusActive(EArkPlayerStatus::Disruption))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeDisruption;
+        if (isStatusActive(EArkPlayerStatus::PsychoShock))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgePsychoShock;
+        if (isStatusActive(EArkPlayerStatus::Exhausted))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeExhausted;
+        if (isStatusActive(EArkPlayerStatus::Drunk))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeDrunkNeg;
+        if (isStatusActive(EArkPlayerStatus::GoodDrunk))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeDrunkPos;
+        if (isStatusActive(EArkPlayerStatus::WellFed))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeWellFed;
+        if (isStatusActive(EArkPlayerStatus::Oxygen))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeLowOxygen;
+
+        ArkTyphonStatus typhonStatus = ArkTyphonStatus::None;
+        if (TryGuardedCall(
+                "build local pose GetTyphonStatus",
+                [&abilityComponent]() { return abilityComponent.GetTyphonStatus(); },
+                typhonStatus,
+                nullptr))
+        {
+            if (typhonStatus == ArkTyphonStatus::Full)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeTyphonFull;
+            else if (typhonStatus == ArkTyphonStatus::Partial)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeTyphonPartial;
+        }
+
         packet.statusBadgesMask = badgesMask;
     }
 

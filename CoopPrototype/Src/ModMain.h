@@ -1519,7 +1519,7 @@ private:
         bool armorVisible = false;
         bool psiVisible = false;
         uint16_t neuromodsUsed = 0;
-        uint8_t statusBadgesMask = 0;
+        uint32_t statusBadgesMask = 0;
         float nameplateAlpha = 0.0f;
         bool nameplateLastOccluded = false;
         bool nameplateLastInFront = false;
@@ -1530,6 +1530,7 @@ private:
         float nameplateLastRectRight = 0.0f;
         float nameplateLastRectBottom = 0.0f;
         uint64_t nameplateContentKey = 0;
+        std::shared_ptr<std::vector<uint8_t>> nameplateCachedPixels;
         EntityEffects::CEffectsController muzzleEffects;
         EntityId muzzleEffectEntityId = INVALID_ENTITYID;
         std::vector<unsigned> muzzleEffectIds;

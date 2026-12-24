@@ -2,7 +2,10 @@
 #include "Coop3dNametagRaster.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <iomanip>
+#include <sstream>
 
 #include <Prey/CryCore/Platform/CryWindows.h>
 #include <Prey/CryRenderer/IRenderer.h>
@@ -21,7 +24,7 @@ struct alignas(16) NametagCB
 {
     float viewMatrix[16];
     float projMatrix[16];
-    float params[4];       // x = invFarPlane, y = alpha, z = hasSceneZ, w = depthBias
+    float params[4];       // x = farPlane, y = alpha, z = hasSceneZ, w = depthBiasMeters
     float screenParams[4]; // x = 1/bbW, y = 1/bbH, z = isDowned, w = 0
 };
 
@@ -30,7 +33,7 @@ cbuffer NametagCB : register(b0)
 {
     row_major float4x4 gView;
     row_major float4x4 gProj;
-    float4 gParams;       // x = invFarPlane, y = alpha, z = hasSceneZ, w = depthBias
+    float4 gParams;       // x = farPlane, y = alpha, z = hasSceneZ, w = depthBiasMeters
     float4 gScreenParams; // x = 1/bbW, y = 1/bbH, z = isDowned, w = 0
 };
 
@@ -46,9 +49,9 @@ struct VSIn
 
 struct VSOut
 {
-    float4 pos         : SV_Position;
-    float2 uv          : TEXCOORD0;
-    float  linearDepth : TEXCOORD1;
+    float4 pos       : SV_Position;
+    float2 uv        : TEXCOORD0;
+    float  viewDepth : TEXCOORD1;
 };
 
 VSOut VSMain(VSIn i)
@@ -57,7 +60,7 @@ VSOut VSMain(VSIn i)
     float4 viewPos = mul(float4(i.pos, 1.0), gView);
     o.pos = mul(viewPos, gProj);
     o.uv = i.uv;
-    o.linearDepth = (-viewPos.z) * gParams.x;
+    o.viewDepth = -viewPos.z;
     return o;
 }
 
@@ -78,7 +81,8 @@ float4 PSMain(VSOut i) : SV_Target
             float2 normUv = i.pos.xy * gScreenParams.xy;
             int2 zPix = clamp(int2(normUv * float2((float)zw, (float)zh)), int2(0, 0), int2((int)zw - 1, (int)zh - 1));
             float sceneDepth = gSceneZ.Load(int3(zPix, 0)).r;
-            if (sceneDepth > 0.0 && i.linearDepth > sceneDepth + gParams.w)
+            float sceneDepthMeters = sceneDepth * gParams.x;
+            if (sceneDepth > 0.0 && i.viewDepth > sceneDepthMeters + gParams.w)
             {
                 if (gScreenParams.z > 0.5)
                     col.a *= 0.40;
@@ -91,6 +95,91 @@ float4 PSMain(VSOut i) : SV_Target
     return col;
 }
 )";
+
+float HalfToFloat(uint16_t h)
+{
+    const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0;
+    if (exp == 0)
+    {
+        if (mant == 0)
+        {
+            out = sign;
+        }
+        else
+        {
+            float f = static_cast<float>(mant) / 1024.0f;
+            f = std::ldexp(f, -14);
+            return (h & 0x8000u) ? -f : f;
+        }
+    }
+    else if (exp == 31)
+    {
+        out = sign | 0x7F800000u | (mant << 13);
+    }
+    else
+    {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float res = 0.0f;
+    std::memcpy(&res, &out, sizeof(res));
+    return res;
+}
+
+float DecodeSingleChannelTexel(const void* data, DXGI_FORMAT fmt)
+{
+    if (!data)
+        return -1.0f;
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R32_TYPELESS:
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT:
+    {
+        float v = 0.0f;
+        std::memcpy(&v, data, sizeof(v));
+        return v;
+    }
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    {
+        uint16_t h = 0;
+        std::memcpy(&h, data, sizeof(h));
+        return HalfToFloat(h);
+    }
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_D16_UNORM:
+    {
+        uint16_t u = 0;
+        std::memcpy(&u, data, sizeof(u));
+        return static_cast<float>(u) / 65535.0f;
+    }
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    {
+        const uint8_t b = *static_cast<const uint8_t*>(data);
+        return static_cast<float>(b) / 255.0f;
+    }
+    default:
+        return -2.0f;
+    }
+}
+
+void MulRowVecMat4(const float v[4], const float m[16], float out[4])
+{
+    for (int col = 0; col < 4; ++col)
+    {
+        out[col] = v[0] * m[0 * 4 + col] +
+            v[1] * m[1 * 4 + col] +
+            v[2] * m[2 * 4 + col] +
+            v[3] * m[3 * 4 + col];
+    }
+}
 
 template <typename T>
 void SafeRelease(T*& p)
@@ -201,6 +290,11 @@ void Coop3dNametagRenderer::ClearFrame()
     std::lock_guard<std::mutex> lock(m_frameMutex);
     m_pendingFrame.valid = false;
     m_pendingFrame.quads.clear();
+}
+
+void Coop3dNametagRenderer::RequestDepthProbe()
+{
+    m_depthProbeRequested.store(true, std::memory_order_relaxed);
 }
 
 bool Coop3dNametagRenderer::EnsurePipelineResources(void* d3dDevicePtr)
@@ -490,6 +584,111 @@ void Coop3dNametagRenderer::RenderOnRenderThread()
         m_zH.store(0, std::memory_order_relaxed);
     }
 
+    // Prefer render-thread camera matrices so projection and $ZTarget frame match exactly.
+    float activeView[16];
+    float activeProj[16];
+    std::memcpy(activeView, frame.viewMatrix, sizeof(activeView));
+    std::memcpy(activeProj, frame.projMatrix, sizeof(activeProj));
+    float activeFarPlane = std::max(1.0f, frame.farPlane);
+    bool useRtCam = false;
+    if (std::fabs(pRend->m_CameraProjMatrix(0, 0)) > 1e-4f &&
+        std::fabs(pRend->m_CameraProjMatrix(1, 1)) > 1e-4f)
+    {
+        std::memcpy(activeView, pRend->m_CameraMatrix.GetData(), sizeof(activeView));
+        std::memcpy(activeProj, pRend->m_CameraProjMatrix.GetData(), sizeof(activeProj));
+        const float rtFar = pRend->GetCamera().GetFarPlane();
+        if (rtFar > 1.0f)
+            activeFarPlane = rtFar;
+        useRtCam = true;
+    }
+    m_useRtCam.store(useRtCam ? 1u : 0u, std::memory_order_relaxed);
+
+    // Optional on-demand 1x1 staging readback of $ZTarget when coop_remote_marker_probe requests it.
+    if (m_depthProbeRequested.exchange(false, std::memory_order_relaxed) && zSrv)
+    {
+        m_probeFarPlane.store(activeFarPlane, std::memory_order_relaxed);
+        m_probeZCenter.store(-1.0f, std::memory_order_relaxed);
+        m_probeZQuad.store(-1.0f, std::memory_order_relaxed);
+        m_probeQuadDepthMeters.store(-1.0f, std::memory_order_relaxed);
+        m_probeZFmt.store(0u, std::memory_order_relaxed);
+
+        ID3D11Resource* zRes = nullptr;
+        zSrv->GetResource(&zRes);
+        ID3D11Texture2D* zTex = nullptr;
+        if (zRes && SUCCEEDED(zRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&zTex))) && zTex)
+        {
+            D3D11_TEXTURE2D_DESC zDesc = {};
+            zTex->GetDesc(&zDesc);
+            m_probeZFmt.store(static_cast<uint32_t>(zDesc.Format), std::memory_order_relaxed);
+
+            D3D11_TEXTURE2D_DESC stageDesc = {};
+            stageDesc.Width = 1;
+            stageDesc.Height = 1;
+            stageDesc.MipLevels = 1;
+            stageDesc.ArraySize = 1;
+            stageDesc.Format = zDesc.Format;
+            stageDesc.SampleDesc.Count = 1;
+            stageDesc.Usage = D3D11_USAGE_STAGING;
+            stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+            ID3D11Texture2D* staging = nullptr;
+            if (SUCCEEDED(device->CreateTexture2D(&stageDesc, nullptr, &staging)) && staging)
+            {
+                auto samplePixel = [&](UINT px, UINT py) -> float
+                {
+                    if (zDesc.Width == 0 || zDesc.Height == 0)
+                        return -1.0f;
+                    px = std::min(px, zDesc.Width - 1);
+                    py = std::min(py, zDesc.Height - 1);
+                    D3D11_BOX box = { px, py, 0, px + 1, py + 1, 1 };
+                    ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, zTex, 0, &box);
+                    D3D11_MAPPED_SUBRESOURCE mapped = {};
+                    float val = -1.0f;
+                    if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))
+                    {
+                        val = DecodeSingleChannelTexel(mapped.pData, zDesc.Format);
+                        ctx->Unmap(staging, 0);
+                    }
+                    return val;
+                };
+
+                m_probeZCenter.store(samplePixel(zDesc.Width / 2, zDesc.Height / 2), std::memory_order_relaxed);
+
+                if (!frame.quads.empty())
+                {
+                    const BillboardQuadDraw& pq = frame.quads[0];
+                    const float worldCenter[4] = {
+                        (pq.v[0].x + pq.v[1].x + pq.v[2].x + pq.v[3].x) * 0.25f,
+                        (pq.v[0].y + pq.v[1].y + pq.v[2].y + pq.v[3].y) * 0.25f,
+                        (pq.v[0].z + pq.v[1].z + pq.v[2].z + pq.v[3].z) * 0.25f,
+                        1.0f
+                    };
+                    float viewPos[4]{};
+                    float clipPos[4]{};
+                    MulRowVecMat4(worldCenter, activeView, viewPos);
+                    MulRowVecMat4(viewPos, activeProj, clipPos);
+                    m_probeQuadDepthMeters.store(-viewPos[2], std::memory_order_relaxed);
+                    if (std::fabs(clipPos[3]) > 1e-4f)
+                    {
+                        const float ndcX = clipPos[0] / clipPos[3];
+                        const float ndcY = clipPos[1] / clipPos[3];
+                        const float uvX = ndcX * 0.5f + 0.5f;
+                        const float uvY = 0.5f - ndcY * 0.5f;
+                        if (uvX >= 0.0f && uvX <= 1.0f && uvY >= 0.0f && uvY <= 1.0f)
+                        {
+                            const UINT qx = static_cast<UINT>(uvX * static_cast<float>(zDesc.Width));
+                            const UINT qy = static_cast<UINT>(uvY * static_cast<float>(zDesc.Height));
+                            m_probeZQuad.store(samplePixel(qx, qy), std::memory_order_relaxed);
+                        }
+                    }
+                }
+                SafeRelease(staging);
+            }
+        }
+        SafeRelease(zTex);
+        SafeRelease(zRes);
+    }
+
     D3D11StateGuard stateGuard(ctx);
 
     // Unbind DSV when binding s_ptexZTarget as SRV to avoid D3D11 hazard.
@@ -519,7 +718,6 @@ void Coop3dNametagRenderer::RenderOnRenderThread()
     ctx->PSSetSamplers(0, 1, &m_sampler);
     ctx->PSSetShaderResources(1, 1, &zSrv);
 
-    const float invFarPlane = 1.0f / std::max(1.0f, frame.farPlane);
     uint32_t drawn = 0;
 
     for (const BillboardQuadDraw& q : frame.quads)
@@ -595,12 +793,12 @@ void Coop3dNametagRenderer::RenderOnRenderThread()
         if (SUCCEEDED(ctx->Map(m_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedCb)))
         {
             auto* cb = static_cast<NametagCB*>(mappedCb.pData);
-            std::memcpy(cb->viewMatrix, frame.viewMatrix, sizeof(cb->viewMatrix));
-            std::memcpy(cb->projMatrix, frame.projMatrix, sizeof(cb->projMatrix));
-            cb->params[0] = invFarPlane;
+            std::memcpy(cb->viewMatrix, activeView, sizeof(cb->viewMatrix));
+            std::memcpy(cb->projMatrix, activeProj, sizeof(cb->projMatrix));
+            cb->params[0] = activeFarPlane;
             cb->params[1] = std::clamp(q.alpha, 0.0f, 1.0f);
             cb->params[2] = zSrv ? 1.0f : 0.0f;
-            cb->params[3] = 0.0005f;
+            cb->params[3] = 0.03f; // 3 cm bias in meters
             cb->screenParams[0] = 1.0f / static_cast<float>(bbW);
             cb->screenParams[1] = 1.0f / static_cast<float>(bbH);
             cb->screenParams[2] = q.downed ? 1.0f : 0.0f;
@@ -644,13 +842,22 @@ std::string Coop3dNametagRenderer::GetStatsSummary() const
         std::lock_guard<std::mutex> lock(m_errMutex);
         err = m_lastError;
     }
-    return "rtCalls=" + std::to_string(m_rtCalls.load(std::memory_order_relaxed)) +
-        " rtDrawn=" + std::to_string(m_rtDrawnQuads.load(std::memory_order_relaxed)) +
-        " shaderOk=" + std::to_string(m_shaderOk ? 1 : 0) +
-        " hasZTarget=" + std::to_string(m_hasZTarget.load(std::memory_order_relaxed)) +
-        " zTarget=" + std::to_string(m_zW.load(std::memory_order_relaxed)) + "x" +
-            std::to_string(m_zH.load(std::memory_order_relaxed)) +
-        " bb=" + std::to_string(m_bbW.load(std::memory_order_relaxed)) + "x" +
-            std::to_string(m_bbH.load(std::memory_order_relaxed)) +
-        " lastError=" + err;
+    std::ostringstream oss;
+    oss << "rtCalls=" << m_rtCalls.load(std::memory_order_relaxed)
+        << " rtDrawn=" << m_rtDrawnQuads.load(std::memory_order_relaxed)
+        << " shaderOk=" << (m_shaderOk ? 1 : 0)
+        << " useRtCam=" << m_useRtCam.load(std::memory_order_relaxed)
+        << " hasZTarget=" << m_hasZTarget.load(std::memory_order_relaxed)
+        << " zTarget=" << m_zW.load(std::memory_order_relaxed) << "x" << m_zH.load(std::memory_order_relaxed)
+        << " bb=" << m_bbW.load(std::memory_order_relaxed) << "x" << m_bbH.load(std::memory_order_relaxed)
+        << " zFmt=" << m_probeZFmt.load(std::memory_order_relaxed)
+        << std::fixed << std::setprecision(5)
+        << " far=" << std::setprecision(1) << m_probeFarPlane.load(std::memory_order_relaxed)
+        << std::setprecision(5)
+        << " zCenter=" << m_probeZCenter.load(std::memory_order_relaxed)
+        << " zQuad=" << m_probeZQuad.load(std::memory_order_relaxed)
+        << std::setprecision(2)
+        << " quadDepthM=" << m_probeQuadDepthMeters.load(std::memory_order_relaxed)
+        << " lastError=" << err;
+    return oss.str();
 }

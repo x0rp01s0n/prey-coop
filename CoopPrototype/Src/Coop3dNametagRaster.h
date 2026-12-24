@@ -1,6 +1,9 @@
 #pragma once
 
+#include "CoopPreyUiIcons.h"
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +14,24 @@ namespace Coop3dNametagRaster
 {
 constexpr int kNametagTexWidth = 512;
 constexpr int kNametagTexHeight = 176;
+
+struct IconBitmap
+{
+    const uint8_t* rgba = nullptr;
+    int width = 0;
+    int height = 0;
+
+    bool valid() const
+    {
+        return rgba != nullptr && width > 0 && height > 0;
+    }
+};
+
+struct IconSet
+{
+    IconBitmap neuromodIcon;
+    std::array<IconBitmap, CoopPreyUiIcons::kStatusBadgeIconCount> statusIcons{};
+};
 
 struct NametagRasterInput
 {
@@ -25,8 +46,8 @@ struct NametagRasterInput
     float psiRatio = 0.0f;
     bool lowHealth = false;
     bool downed = false;
-    bool hasRadiation = false;
-    bool hasTrauma = false;
+    uint32_t statusBadgesMask = 0;
+    uint32_t iconSetRevision = 0;
     std::string reviveFooter;
     float reviveProgress = 0.0f;
 };
@@ -468,6 +489,127 @@ inline void DrawShadowText(
     DrawText(buf, x, y, targetPx, color, text, atlas);
 }
 
+inline void BlitIconRgba(
+    std::vector<uint8_t>& buf,
+    float dstX,
+    float dstY,
+    float dstW,
+    float dstH,
+    const IconBitmap& icon,
+    Rgba tint,
+    bool addShadow)
+{
+    if (!icon.valid() || dstW <= 0.5f || dstH <= 0.5f)
+        return;
+
+    auto sampleBilinear = [&](float u, float v, float& outR, float& outG, float& outB, float& outA)
+    {
+        const float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(icon.width) - 0.5f;
+        const float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(icon.height) - 0.5f;
+        const int x0 = static_cast<int>(std::floor(fx));
+        const int y0 = static_cast<int>(std::floor(fy));
+        const float wx = fx - static_cast<float>(x0);
+        const float wy = fy - static_cast<float>(y0);
+
+        auto fetch = [&](int sx, int sy, float& r, float& g, float& b, float& a)
+        {
+            sx = std::clamp(sx, 0, icon.width - 1);
+            sy = std::clamp(sy, 0, icon.height - 1);
+            const size_t idx = (static_cast<size_t>(sy) * static_cast<size_t>(icon.width) + static_cast<size_t>(sx)) * 4u;
+            r = static_cast<float>(icon.rgba[idx + 0]);
+            g = static_cast<float>(icon.rgba[idx + 1]);
+            b = static_cast<float>(icon.rgba[idx + 2]);
+            a = static_cast<float>(icon.rgba[idx + 3]) / 255.0f;
+        };
+
+        float r00, g00, b00, a00;
+        float r10, g10, b10, a10;
+        float r01, g01, b01, a01;
+        float r11, g11, b11, a11;
+        fetch(x0, y0, r00, g00, b00, a00);
+        fetch(x0 + 1, y0, r10, g10, b10, a10);
+        fetch(x0, y0 + 1, r01, g01, b01, a01);
+        fetch(x0 + 1, y0 + 1, r11, g11, b11, a11);
+
+        auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+        const float aTop = lerp(a00, a10, wx);
+        const float aBot = lerp(a01, a11, wx);
+        outA = lerp(aTop, aBot, wy);
+
+        // Premultiply RGB by alpha during bilinear filtering to avoid dark fringes on transparent icons.
+        const float rTop = lerp(r00 * a00, r10 * a10, wx);
+        const float rBot = lerp(r01 * a01, r11 * a11, wx);
+        const float gTop = lerp(g00 * a00, g10 * a10, wx);
+        const float gBot = lerp(g01 * a01, g11 * a11, wx);
+        const float bTop = lerp(b00 * a00, b10 * a10, wx);
+        const float bBot = lerp(b01 * a01, b11 * a11, wx);
+        const float pr = lerp(rTop, rBot, wy);
+        const float pg = lerp(gTop, gBot, wy);
+        const float pb = lerp(bTop, bBot, wy);
+        if (outA > 0.001f)
+        {
+            outR = pr / outA;
+            outG = pg / outA;
+            outB = pb / outA;
+        }
+        else
+        {
+            outR = outG = outB = 0.0f;
+        }
+    };
+
+    const int ix0 = std::max(0, static_cast<int>(std::floor(dstX)));
+    const int iy0 = std::max(0, static_cast<int>(std::floor(dstY)));
+    const int ix1 = std::min(kNametagTexWidth, static_cast<int>(std::ceil(dstX + dstW)));
+    const int iy1 = std::min(kNametagTexHeight, static_cast<int>(std::ceil(dstY + dstH)));
+
+    if (addShadow)
+    {
+        const int sx0 = std::max(0, ix0 + 2);
+        const int sy0 = std::max(0, iy0 + 2);
+        const int sx1 = std::min(kNametagTexWidth, ix1 + 2);
+        const int sy1 = std::min(kNametagTexHeight, iy1 + 2);
+        for (int py = sy0; py < sy1; ++py)
+        {
+            const float v = (static_cast<float>(py - 2) + 0.5f - dstY) / dstH;
+            for (int px = sx0; px < sx1; ++px)
+            {
+                const float u = (static_cast<float>(px - 2) + 0.5f - dstX) / dstW;
+                float r, g, b, a;
+                sampleBilinear(u, v, r, g, b, a);
+                if (a > 0.02f)
+                    BlendPixel(buf, px, py, Rgba{ 0, 0, 0, 175 }, a);
+            }
+        }
+    }
+
+    const float tr = static_cast<float>(tint.r) / 255.0f;
+    const float tg = static_cast<float>(tint.g) / 255.0f;
+    const float tb = static_cast<float>(tint.b) / 255.0f;
+    const float ta = static_cast<float>(tint.a) / 255.0f;
+
+    for (int py = iy0; py < iy1; ++py)
+    {
+        const float v = (static_cast<float>(py) + 0.5f - dstY) / dstH;
+        for (int px = ix0; px < ix1; ++px)
+        {
+            const float u = (static_cast<float>(px) + 0.5f - dstX) / dstW;
+            float r, g, b, a;
+            sampleBilinear(u, v, r, g, b, a);
+            if (a > 0.01f)
+            {
+                const Rgba pxCol{
+                    static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(r * tr)), 0, 255)),
+                    static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(g * tg)), 0, 255)),
+                    static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(b * tb)), 0, 255)),
+                    255
+                };
+                BlendPixel(buf, px, py, pxCol, a * ta);
+            }
+        }
+    }
+}
+
 inline void HashBytes(uint64_t& h, const void* data, size_t n)
 {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -498,8 +640,8 @@ inline uint64_t BuildNametagContentKey(const NametagRasterInput& in)
     detail::HashInt(h, static_cast<int32_t>(std::lround(std::clamp(in.psiRatio, 0.0f, 1.0f) * 200.0f)));
     detail::HashInt(h, in.lowHealth ? 1 : 0);
     detail::HashInt(h, in.downed ? 1 : 0);
-    detail::HashInt(h, in.hasRadiation ? 1 : 0);
-    detail::HashInt(h, in.hasTrauma ? 1 : 0);
+    detail::HashInt(h, static_cast<int32_t>(in.statusBadgesMask));
+    detail::HashInt(h, static_cast<int32_t>(in.iconSetRevision));
     detail::HashBytes(h, in.reviveFooter.data(), in.reviveFooter.size());
     detail::HashInt(h, static_cast<int32_t>(std::lround(std::clamp(in.reviveProgress, 0.0f, 1.0f) * 100.0f)));
     return h;
@@ -508,7 +650,8 @@ inline uint64_t BuildNametagContentKey(const NametagRasterInput& in)
 inline void RasterizeNametagRgba8(
     const NametagRasterInput& in,
     const GlyphAtlasView* atlas,
-    std::vector<uint8_t>& outRgba)
+    std::vector<uint8_t>& outRgba,
+    const IconSet* icons = nullptr)
 {
     using namespace detail;
     outRgba.assign(static_cast<size_t>(kNametagTexWidth) * static_cast<size_t>(kNametagTexHeight) * 4u, 0u);
@@ -532,15 +675,23 @@ inline void RasterizeNametagRgba8(
     const Rgba colPsiPurple{ 168, 108, 198, 248 };
     const Rgba colWhite{ 248, 250, 252, 252 };
 
-    // 1. Top row: nametag (left) | teal concentric hex neuromods icon + count | distance (right)
+    // 1. Top row: nametag (left) | real Prey neuromod icon (or hex fallback) + count | distance (right)
     const std::string distText = std::to_string(std::max(0, in.distanceMeters)) + "m";
     const float distW = MeasureText(distText, kDistPx, atlas);
     const bool drawNm = in.showNeuromods && in.neuromodsUsed > 0;
     const std::string nmText = drawNm ? std::to_string(in.neuromodsUsed) : std::string();
     const float nmTextW = drawNm ? MeasureText(nmText, kDistPx, atlas) : 0.0f;
     constexpr float kNmGap = 14.0f;
-    constexpr float kNmHexSize = 24.0f;
-    const float nmClusterW = drawNm ? (kNmGap + kNmHexSize + 8.0f + nmTextW) : 0.0f;
+    const bool hasNmBitmap = icons && icons->neuromodIcon.valid();
+    float nmIconDrawH = 26.0f;
+    float nmIconDrawW = 24.0f;
+    if (hasNmBitmap)
+    {
+        const float aspect = static_cast<float>(icons->neuromodIcon.width) /
+            std::max(1.0f, static_cast<float>(icons->neuromodIcon.height));
+        nmIconDrawW = std::clamp(nmIconDrawH * aspect, 18.0f, 34.0f);
+    }
+    const float nmClusterW = drawNm ? (kNmGap + nmIconDrawW + 8.0f + nmTextW) : 0.0f;
 
     std::string drawName = in.name.empty() ? std::string("Player") : in.name;
     const float maxNameW = std::max(80.0f, kContentW - distW - nmClusterW - 14.0f);
@@ -557,15 +708,31 @@ inline void RasterizeNametagRgba8(
 
     if (drawNm)
     {
-        const float nmIconX = kPadX + nameW + kNmGap + kNmHexSize * 0.5f;
-        const float nmIconY = kHeaderY + kHeaderPx * 0.50f;
-        StrokeRegularHex(outRgba, nmIconX + 1.5f, nmIconY + 1.5f, 11.0f, 2.8f, Rgba{ 0, 0, 0, 175 });
-        StrokeRegularHex(outRgba, nmIconX, nmIconY, 11.0f, 2.6f, colTeal);
-        StrokeRegularHex(outRgba, nmIconX, nmIconY, 5.5f, 2.0f, colTeal);
-        FillCircle(outRgba, nmIconX, nmIconY, 2.2f, colTeal);
+        const float nmIconLeft = kPadX + nameW + kNmGap;
+        const float nmIconCenterY = kHeaderY + kHeaderPx * 0.50f;
+        if (hasNmBitmap)
+        {
+            BlitIconRgba(
+                outRgba,
+                nmIconLeft,
+                nmIconCenterY - nmIconDrawH * 0.5f,
+                nmIconDrawW,
+                nmIconDrawH,
+                icons->neuromodIcon,
+                Rgba{ 130, 228, 236, 252 },
+                true);
+        }
+        else
+        {
+            const float nmIconX = nmIconLeft + nmIconDrawW * 0.5f;
+            StrokeRegularHex(outRgba, nmIconX + 1.5f, nmIconCenterY + 1.5f, 11.0f, 2.8f, Rgba{ 0, 0, 0, 175 });
+            StrokeRegularHex(outRgba, nmIconX, nmIconCenterY, 11.0f, 2.6f, colTeal);
+            StrokeRegularHex(outRgba, nmIconX, nmIconCenterY, 5.5f, 2.0f, colTeal);
+            FillCircle(outRgba, nmIconX, nmIconCenterY, 2.2f, colTeal);
+        }
         DrawShadowText(
             outRgba,
-            kPadX + nameW + kNmGap + kNmHexSize + 8.0f,
+            nmIconLeft + nmIconDrawW + 8.0f,
             kHeaderY + (kHeaderPx - kDistPx) * 0.5f,
             kDistPx,
             colTeal,
@@ -586,12 +753,23 @@ inline void RasterizeNametagRgba8(
     constexpr int kLineY = 50;
     FillRect(outRgba, static_cast<int>(kPadX), kLineY, static_cast<int>(kRightX), kLineY + 2, colHairline);
 
-    // 3. Status icons reserve on the right (radiation trefoil + trauma mark)
-    const int badgeCount = (in.hasRadiation ? 1 : 0) + (in.hasTrauma ? 1 : 0);
-    constexpr float kBadgeSize = 36.0f;
-    constexpr float kBadgeGap = 10.0f;
+    // 3. Collect up to 4 active real Prey HUD status badges in priority order
+    constexpr size_t kMaxDisplayedBadges = 4;
+    std::array<uint32_t, kMaxDisplayedBadges> activeBadgeBits{};
+    size_t badgeCount = 0;
+    for (const CoopPreyUiIcons::StatusBadgeIconEntry& entry : CoopPreyUiIcons::kStatusBadgeIconEntries)
+    {
+        if ((in.statusBadgesMask & entry.flag) != 0)
+        {
+            activeBadgeBits[badgeCount++] = entry.bitIndex;
+            if (badgeCount >= kMaxDisplayedBadges)
+                break;
+        }
+    }
+    const float badgeSize = badgeCount >= 4 ? 30.0f : 34.0f;
+    constexpr float kBadgeGap = 6.0f;
     const float badgeAreaW = badgeCount > 0
-        ? (static_cast<float>(badgeCount) * kBadgeSize + static_cast<float>(badgeCount - 1) * kBadgeGap + 18.0f)
+        ? (static_cast<float>(badgeCount) * badgeSize + static_cast<float>(badgeCount - 1) * kBadgeGap + 14.0f)
         : 0.0f;
 
     // 4. Three slanted Prey-HUD bars in exact user-labeled order:
@@ -634,40 +812,36 @@ inline void RasterizeNametagRgba8(
 
     const float barsTotalH = barY - barsTop;
 
-    // 5. Right-side compact status icon badges
+    // 5. Right-side real Prey status icon badges (from CryPak icon_status_*.dds)
     if (badgeCount > 0)
     {
-        float bx = barsLeft + barsW + kBarSlant + 18.0f;
-        const float by = barsTop + (barsTotalH - kBadgeSize) * 0.5f;
-        if (in.hasRadiation)
+        float bx = barsLeft + barsW + kBarSlant + 14.0f;
+        const float by = barsTop + (barsTotalH - badgeSize) * 0.5f;
+        for (size_t i = 0; i < badgeCount; ++i)
         {
-            FillRoundedRect(outRgba, bx, by, bx + kBadgeSize, by + kBadgeSize, 5.0f, Rgba{ 154, 30, 30, 242 });
-            const float cx = bx + kBadgeSize * 0.5f;
-            const float cy = by + kBadgeSize * 0.5f;
-            FillCircle(outRgba, cx, cy, 3.2f, colWhite);
-            for (int k = 0; k < 3; ++k)
+            const uint32_t bit = activeBadgeBits[i];
+            const IconBitmap* bmp = (icons && bit < icons->statusIcons.size() && icons->statusIcons[bit].valid())
+                ? &icons->statusIcons[bit]
+                : nullptr;
+            if (bmp)
             {
-                const float angle = static_cast<float>(k) * 2.0943951f - 1.5707963f;
-                const float a0 = angle - 0.38f;
-                const float a1 = angle + 0.38f;
-                FillTriangle(
-                    outRgba,
-                    cx, cy,
-                    cx + std::cos(a0) * 12.2f, cy + std::sin(a0) * 12.2f,
-                    cx + std::cos(a1) * 12.2f, cy + std::sin(a1) * 12.2f,
-                    colWhite);
+                BlitIconRgba(outRgba, bx, by, badgeSize, badgeSize, *bmp, colWhite, false);
             }
-            FillCircle(outRgba, cx, cy, 4.4f, Rgba{ 154, 30, 30, 242 });
-            FillCircle(outRgba, cx, cy, 2.5f, colWhite);
-            bx += kBadgeSize + kBadgeGap;
-        }
-        if (in.hasTrauma)
-        {
-            FillRoundedRect(outRgba, bx, by, bx + kBadgeSize, by + kBadgeSize, 5.0f, Rgba{ 200, 100, 32, 242 });
-            const float cx = bx + kBadgeSize * 0.5f;
-            const float cy = by + kBadgeSize * 0.5f;
-            StrokeSegment(outRgba, cx - 9.0f, cy, cx + 9.0f, cy, 4.5f, colWhite);
-            StrokeSegment(outRgba, cx, cy - 9.0f, cx, cy + 9.0f, 4.5f, colWhite);
+            else
+            {
+                // Fallback only when CryPak icons are unavailable (e.g. headless unit test)
+                Rgba fallbackBg{ 154, 30, 30, 242 };
+                if (bit == 1)
+                    fallbackBg = Rgba{ 196, 152, 34, 242 };
+                else if (bit == 2)
+                    fallbackBg = Rgba{ 200, 100, 32, 242 };
+                else if (bit == 14 || bit == 15)
+                    fallbackBg = Rgba{ 46, 156, 76, 242 };
+                else if (bit == 17 || bit == 18)
+                    fallbackBg = Rgba{ 120, 72, 164, 242 };
+                FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 5.0f, fallbackBg);
+            }
+            bx += badgeSize + kBadgeGap;
         }
     }
 

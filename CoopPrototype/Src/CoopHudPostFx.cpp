@@ -1,5 +1,6 @@
 #include "ModMain.h"
 #include "Coop3dNametagRaster.h"
+#include "CoopPreyUiIcons.h"
 #include "CoopRemoteMarkerPolicy.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopRuntimeLog.h"
@@ -21,6 +22,7 @@
 #include <Prey/CryPhysics/physinterface.h>
 #include <Prey/CryRenderer/IRenderAuxGeom.h>
 #include <Prey/CryRenderer/IRenderer.h>
+#include <Prey/CrySystem/File/ICryPak.h>
 #include <Prey/CrySystem/ISystem.h>
 #include <Prey/GameDll/ark/player/ArkPlayer.h>
 #include <Prey/GameDll/ark/player/ArkPlayerInput.h>
@@ -28,6 +30,90 @@
 
 namespace
 {
+struct PreyUiIconCache
+{
+    CoopPreyUiIcons::DecodedRgbaImage neuromod;
+    std::array<CoopPreyUiIcons::DecodedRgbaImage, CoopPreyUiIcons::kStatusBadgeIconCount> statuses{};
+    Coop3dNametagRaster::IconSet view{};
+    uint32_t loadedStatusCount = 0;
+    uint32_t revision = 0;
+    int attempts = 0;
+    bool complete = false;
+
+    static bool LoadDdsFromCryPak(const char* path, CoopPreyUiIcons::DecodedRgbaImage& out)
+    {
+        if (!path || !gEnv || !gEnv->pCryPak)
+            return false;
+        FILE* f = gEnv->pCryPak->FOpen(path, "rbx");
+        if (!f)
+            return false;
+        const size_t size = gEnv->pCryPak->FGetSize(f);
+        if (size < 128 || size > 4u * 1024u * 1024u)
+        {
+            gEnv->pCryPak->FClose(f);
+            return false;
+        }
+        std::vector<uint8_t> raw(size);
+        const size_t read = gEnv->pCryPak->FReadRaw(raw.data(), 1, size, f);
+        gEnv->pCryPak->FClose(f);
+        if (read != size)
+            return false;
+        return CoopPreyUiIcons::DecodeDdsToRgba8(raw.data(), raw.size(), out);
+    }
+
+    void EnsureLoaded()
+    {
+        if (complete || attempts >= 5 || !gEnv || !gEnv->pCryPak)
+            return;
+        ++attempts;
+
+        bool changed = false;
+        if (neuromod.rgba.empty())
+        {
+            CoopPreyUiIcons::DecodedRgbaImage decoded;
+            if (LoadDdsFromCryPak(CoopPreyUiIcons::kNeuromodIconPath, decoded))
+            {
+                neuromod = CoopPreyUiIcons::CropToOpaqueBounds(decoded, 8);
+                view.neuromodIcon = { neuromod.rgba.data(), neuromod.width, neuromod.height };
+                changed = true;
+            }
+        }
+
+        uint32_t count = 0;
+        for (const CoopPreyUiIcons::StatusBadgeIconEntry& entry : CoopPreyUiIcons::kStatusBadgeIconEntries)
+        {
+            const uint32_t bit = entry.bitIndex;
+            if (bit >= statuses.size())
+                continue;
+            if (statuses[bit].rgba.empty())
+            {
+                CoopPreyUiIcons::DecodedRgbaImage decoded;
+                if (LoadDdsFromCryPak(entry.cryPakPath, decoded))
+                {
+                    statuses[bit] = std::move(decoded);
+                    view.statusIcons[bit] = { statuses[bit].rgba.data(), statuses[bit].width, statuses[bit].height };
+                    changed = true;
+                }
+            }
+            if (!statuses[bit].rgba.empty())
+                ++count;
+        }
+        loadedStatusCount = count;
+
+        if (changed)
+            ++revision;
+        if (!neuromod.rgba.empty() && loadedStatusCount == CoopPreyUiIcons::kStatusBadgeIconCount)
+            complete = true;
+    }
+};
+
+PreyUiIconCache& GetPreyUiIconCache()
+{
+    static PreyUiIconCache s_cache;
+    s_cache.EnsureLoaded();
+    return s_cache;
+}
+
 constexpr float kRemoteReviveDistanceMeters = 2.8f;
 constexpr float kDownedFeedbackDurationSeconds = 3.8f;
 constexpr float kDownedFeedbackRefreshSeconds = 3.0f;
@@ -558,6 +644,7 @@ void ModMain::DrawRemoteNameplate()
         };
     }
     const Coop3dNametagRaster::GlyphAtlasView* atlasPtr = hasImguiAtlas ? &glyphAtlas : nullptr;
+    PreyUiIconCache& iconCache = GetPreyUiIconCache();
 
     uint32_t sameLevelPeerCount = 0;
     std::ostringstream probePeers;
@@ -640,7 +727,7 @@ void ModMain::DrawRemoteNameplate()
         const float maxPs = hasVitals ? peer->maxPsi : 0.0f;
         const bool psVis = hasVitals && peer->psiVisible;
         const uint16_t nmUsed = peer ? peer->neuromodsUsed : 0u;
-        const uint8_t badgesMask = peer ? peer->statusBadgesMask : 0u;
+        const uint32_t badgesMask = peer ? peer->statusBadgesMask : 0u;
 
         const bool willPublish = inFront && alpha > 0.01f;
         if (willPublish)
@@ -669,8 +756,8 @@ void ModMain::DrawRemoteNameplate()
             ri.psiRatio = ri.showPsi ? CoopRemoteMarkerPolicy::ComputeVitalRatio(ps, maxPs) : 0.0f;
             ri.lowHealth = CoopRemoteMarkerPolicy::IsLowHealthRatio(ri.healthRatio, peerDowned);
             ri.downed = peerDowned;
-            ri.hasRadiation = (badgesMask & CoopProtocol::kPlayerPoseStatusBadgeRadiation) != 0;
-            ri.hasTrauma = (badgesMask & CoopProtocol::kPlayerPoseStatusBadgeTrauma) != 0;
+            ri.statusBadgesMask = badgesMask;
+            ri.iconSetRevision = iconCache.revision;
             if (peerDowned && isPrimary)
             {
                 if (m_remoteRevivePromptActive)
@@ -691,13 +778,20 @@ void ModMain::DrawRemoteNameplate()
 
             const uint64_t contentKey = Coop3dNametagRaster::BuildNametagContentKey(ri);
             std::shared_ptr<std::vector<uint8_t>> pixels;
-            if (!peer || peer->nameplateContentKey != contentKey)
+            if (!peer || peer->nameplateContentKey != contentKey || !peer->nameplateCachedPixels)
             {
                 auto buf = std::make_shared<std::vector<uint8_t>>();
-                Coop3dNametagRaster::RasterizeNametagRgba8(ri, atlasPtr, *buf);
-                pixels = std::move(buf);
+                Coop3dNametagRaster::RasterizeNametagRgba8(ri, atlasPtr, *buf, &iconCache.view);
                 if (peer)
+                {
+                    peer->nameplateCachedPixels = buf;
                     peer->nameplateContentKey = contentKey;
+                }
+                pixels = std::move(buf);
+            }
+            else
+            {
+                pixels = peer->nameplateCachedPixels;
             }
 
             Coop3dNametagRenderer::BillboardQuadDraw q;
@@ -727,7 +821,7 @@ void ModMain::DrawRemoteNameplate()
             << " armor=" << static_cast<int>(arm + 0.5f)
             << " psi=" << static_cast<int>(ps + 0.5f)
             << " nm=" << nmUsed
-            << " badges=" << static_cast<int>(badgesMask)
+            << " badges=0x" << std::hex << badgesMask << std::dec
             << " downed=" << (peerDowned ? 1 : 0);
     };
 
@@ -762,6 +856,8 @@ void ModMain::DrawRemoteNameplate()
     summary << "marker_probe_peers=" << sameLevelPeerCount
             << "_published=" << m_lastRemoteMarkerDrawnCount
             << "_fontSrc=" << (hasImguiAtlas ? "imgui" : "builtin")
+            << "_loadedIcons=" << iconCache.loadedStatusCount << "/" << CoopPreyUiIcons::kStatusBadgeIconCount
+            << "_nmIcon=" << (iconCache.view.neuromodIcon.valid() ? 1 : 0)
             << " | " << m_nametagRenderer.GetStatsSummary()
             << probePeers.str();
     m_lastRemoteMarkerProbeSummary = summary.str();

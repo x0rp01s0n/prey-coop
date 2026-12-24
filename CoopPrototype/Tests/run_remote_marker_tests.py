@@ -35,7 +35,8 @@ def main() -> int:
         "kPlayerPoseFlagPsiVisible",
         "kPlayerPoseFlagArmorVisible",
         "kPlayerPoseStatusBadgeRadiation",
-        "kPlayerPoseStatusBadgeTrauma",
+        "kPlayerPoseStatusBadgeSuitYellow",
+        "kPlayerPoseStatusBadgeTyphonFull",
         "uint16_t healthTenths = 0;",
         "uint16_t maxHealthTenths = 0;",
         "uint16_t armorTenths = 0;",
@@ -43,7 +44,7 @@ def main() -> int:
         "uint16_t psiTenths = 0;",
         "uint16_t maxPsiTenths = 0;",
         "uint16_t neuromodsUsed = 0;",
-        "uint8_t statusBadgesMask = 0;",
+        "uint32_t statusBadgesMask = 0;",
     ):
         assert token in protocol, f"missing in CoopProtocol.h: {token}"
 
@@ -53,8 +54,9 @@ def main() -> int:
         "void RT_EndFrame() override;",
         "void RT_ShutdownRenderer() override;",
         "uint16_t neuromodsUsed = 0;",
-        "uint8_t statusBadgesMask = 0;",
+        "uint32_t statusBadgesMask = 0;",
         "uint64_t nameplateContentKey = 0;",
+        "nameplateCachedPixels",
         "m_lastRemoteMarkerProbeSummary",
     ):
         assert token in mod_h, f"missing in ModMain.h: {token}"
@@ -65,6 +67,9 @@ def main() -> int:
         "QuantizeVitalTenthsForEquivalence",
         'command == "coop_remote_marker_probe"',
         "kPlayerPoseFlagVitalsValid",
+        "GetTraumaForStatus(EArkPlayerStatus::SuitIntegrity)",
+        "GetTyphonStatus",
+        "RequestDepthProbe",
         "DequantizeVitalTenths",
         "ModMain::CoopRenderListener::RT_EndFrame()",
         "eCRF_RT_EndFrame",
@@ -74,7 +79,10 @@ def main() -> int:
     hud_cpp = read("CoopPrototype/Src/CoopHudPostFx.cpp")
     for token in (
         '#include "Coop3dNametagRaster.h"',
+        '#include "CoopPreyUiIcons.h"',
         '#include "CoopRemoteMarkerPolicy.h"',
+        "nameplateCachedPixels",
+        "PreyUiIconCache",
         "mathMatrixLookAt",
         "mathMatrixPerspectiveFov",
         "BuildNametagContentKey",
@@ -98,6 +106,10 @@ def main() -> int:
         "discard;",
         "D3D11StateGuard",
         "UpdateSubresource",
+        "0.03f",
+        "m_CameraMatrix",
+        "m_CameraProjMatrix",
+        "m_depthProbeRequested",
     ):
         assert token in ren_cpp, f"missing in Coop3dNametagRenderer.cpp: {token}"
 

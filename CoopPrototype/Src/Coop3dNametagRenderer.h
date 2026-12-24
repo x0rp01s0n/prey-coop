@@ -58,6 +58,7 @@ public:
 
     void PublishFrame(FrameSnapshot snapshot);
     void ClearFrame();
+    void RequestDepthProbe();
 
     void RenderOnRenderThread();
     void ShutdownOnRenderThread();
@@ -102,6 +103,13 @@ private:
     std::atomic<uint32_t> m_bbH{0};
     std::atomic<uint32_t> m_zW{0};
     std::atomic<uint32_t> m_zH{0};
+    std::atomic<uint32_t> m_useRtCam{0};
+    std::atomic<bool> m_depthProbeRequested{false};
+    std::atomic<float> m_probeFarPlane{0.0f};
+    std::atomic<float> m_probeZCenter{-1.0f};
+    std::atomic<float> m_probeZQuad{-1.0f};
+    std::atomic<float> m_probeQuadDepthMeters{-1.0f};
+    std::atomic<uint32_t> m_probeZFmt{0};
     mutable std::mutex m_errMutex;
     std::string m_lastError = "none";
 };

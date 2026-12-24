@@ -38,6 +38,7 @@ set(SOURCE_FILES
 	CoopPortraitAssets.generated.h
 	CoopHudPostFx.cpp
 	Coop3dNametagRaster.h
+	CoopPreyUiIcons.h
 	Coop3dNametagRenderer.cpp
 	Coop3dNametagRenderer.h
 	CoopHazardSync.cpp
