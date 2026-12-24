@@ -179,6 +179,7 @@ struct ModMain
     unsigned receiptRestores = 0;
     bool receiptRestoreResult = true;
     bool RestoreHostSharedDropDeliveryReceipts() { ++receiptRestores; return receiptRestoreResult; }
+    bool SyncArkCampaignSlotFromSavePath(const std::string&, const char*) { return false; }
     void StopNetwork();
     void QueueCoopHudFeedback(const char*, float) { actions.push_back("hud"); }
     void BroadcastHostSaveIdentity(const char*, bool = false) { actions.push_back("broadcast"); }

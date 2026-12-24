@@ -3136,6 +3136,7 @@ private:
     void ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t transferId, const char* reason);
     bool SeedClientCoopLevelStateFromSaveSlot(const char* reason);
     int GetArkSaveLoadCampaignSlotSafe(ArkSaveLoadSystem* saveLoadSystem, const char* reason);
+    bool SyncArkCampaignSlotFromSavePath(const std::string& savePath, const char* reason);
     bool PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSystem, const char* reason);
     bool SyncClientCoopLevelStateBridgeFromArkTemp(const char* reason);
     void CleanupClientCoopLevelStateBridge(const char* reason);
@@ -4619,6 +4620,7 @@ private:
     std::string m_activeClientCoopSaveSlotDirectory;
     std::string m_activeClientCoopLevelStateDirectory;
     std::string m_clientCoopArkTempBridgePath;
+    std::string m_clientTransitionSavedLevelStem;
     std::string m_lastLevelTransitionEvent = "-";
     std::string m_lastLevelTransitionPresentationEvent = "-";
     std::string m_lastLevelTransitionScreenLocationEvent = "-";

@@ -1,5 +1,6 @@
 #include "ModMain.h"
 #include "CoopPlayerOrientationPolicy.h"
+#include "CoopSaveLevelStatePolicy.h"
 #include "CoopNetConfig.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopChat.h"
@@ -6207,7 +6208,8 @@ bool CopyRegularFilesFlat(
     const std::filesystem::path& targetDirectory,
     bool skipSaveCsf,
     bool skipSaveMeta,
-    CoopDirectoryCopySummary& summary)
+    CoopDirectoryCopySummary& summary,
+    std::string_view preserveExistingLevelStem = {})
 {
     summary = {};
 
@@ -6257,9 +6259,18 @@ bool CopyRegularFilesFlat(
             continue;
         }
 
+        const std::filesystem::path targetPath = targetDirectory / CoopFilesystem::FromUtf8(name);
+        if (!preserveExistingLevelStem.empty() &&
+            CoopSaveLevelStatePolicy::ShouldPreserveDepartedLevelFile(name, preserveExistingLevelStem) &&
+            std::filesystem::is_regular_file(targetPath, fileError) && !fileError)
+        {
+            ++summary.skipped;
+            continue;
+        }
+
         std::filesystem::copy_file(
             entry.path(),
-            targetDirectory / CoopFilesystem::FromUtf8(name),
+            targetPath,
             std::filesystem::copy_options::overwrite_existing,
             fileError);
         if (fileError)
@@ -6312,7 +6323,47 @@ bool HasCoopClientLevelStateBridgeMarker(const std::filesystem::path& arkTempDir
     return std::filesystem::is_regular_file(BuildCoopClientLevelStateBridgeMarkerPath(arkTempDirectory), error) && !error;
 }
 
-bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t transferId, std::string& outPackagePath, std::string& outSummary)
+uint32_t PruneCoopLevelStateSideFiles(const std::filesystem::path& directory, std::string_view preserveLevelStem)
+{
+    std::error_code error;
+    if (!std::filesystem::is_directory(directory, error) || error)
+        return 0;
+
+    std::vector<std::filesystem::path> toRemove;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory, error))
+    {
+        if (error)
+            break;
+        std::error_code fileError;
+        if (!entry.is_regular_file(fileError) || fileError)
+            continue;
+
+        const std::string name = CoopFilesystem::ToUtf8(entry.path().filename());
+        if (!CoopSaveLevelStatePolicy::IsCoopLevelStateSideFileName(name))
+            continue;
+        if (CoopSaveLevelStatePolicy::ShouldPreserveDepartedLevelFile(name, preserveLevelStem))
+            continue;
+
+        toRemove.push_back(entry.path());
+    }
+
+    uint32_t removed = 0;
+    for (const std::filesystem::path& path : toRemove)
+    {
+        std::error_code removeError;
+        if (std::filesystem::remove(path, removeError) && !removeError)
+            ++removed;
+    }
+
+    return removed;
+}
+
+bool BuildCoopSavePackageFromSlot(
+    const std::string& saveCsfPath,
+    uint32_t transferId,
+    std::string& outPackagePath,
+    std::string& outSummary,
+    const std::vector<std::filesystem::path>& fallbackLevelDirs = {})
 {
     outPackagePath.clear();
     outSummary.clear();
@@ -6333,25 +6384,34 @@ bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t trans
     }
 
     std::vector<CoopSavePackageEntry> entries;
+    std::unordered_set<std::string> includedNames;
     uint64_t totalBytes = 0;
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(slotDir, error))
+    uint32_t levelFileCount = 0;
+    uint32_t fallbackLevelCount = 0;
+
+    auto tryAddEntry = [&](const std::filesystem::directory_entry& entry, bool requireLevelFile, bool isFallback) -> bool
     {
-        if (error)
-            break;
-        if (!entry.is_regular_file(error) || error)
-            continue;
+        std::error_code fileError;
+        if (!entry.is_regular_file(fileError) || fileError)
+            return true;
 
         const std::string name = CoopFilesystem::ToUtf8(entry.path().filename());
         if (!IsSafeCoopSavePackageFileName(name))
-            continue;
+            return true;
+        if (requireLevelFile && !CoopSaveLevelStatePolicy::IsCoopLevelStateFileName(name))
+            return true;
 
-        const auto fileSize = entry.file_size(error);
-        if (error || fileSize > std::numeric_limits<uint32_t>::max())
-            continue;
+        const std::string lowerName = CoopSaveLevelStatePolicy::NormalizeLowerSlash(name);
+        if (includedNames.find(lowerName) != includedNames.end())
+            return true;
+
+        const auto fileSize = entry.file_size(fileError);
+        if (fileError || fileSize > std::numeric_limits<uint32_t>::max())
+            return true;
 
         uint32_t checksum = 0;
         if (!ComputeFileChecksum(CoopFilesystem::ToUtf8(entry.path()), checksum))
-            continue;
+            return true;
 
         totalBytes += static_cast<uint64_t>(fileSize);
         if (totalBytes > kCoopSavePackageMaxBytes || entries.size() >= kCoopSavePackageMaxEntries)
@@ -6366,6 +6426,36 @@ bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t trans
         packageEntry.size = static_cast<uint32_t>(fileSize);
         packageEntry.checksum = checksum;
         entries.push_back(std::move(packageEntry));
+        includedNames.insert(lowerName);
+        if (CoopSaveLevelStatePolicy::IsCoopLevelStateFileName(name))
+        {
+            ++levelFileCount;
+            if (isFallback)
+                ++fallbackLevelCount;
+        }
+        return true;
+    };
+
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(slotDir, error))
+    {
+        if (error)
+            break;
+        if (!tryAddEntry(entry, false, false))
+            return false;
+    }
+
+    for (const std::filesystem::path& fallbackDir : fallbackLevelDirs)
+    {
+        std::error_code dirError;
+        if (fallbackDir.empty() || !std::filesystem::is_directory(fallbackDir, dirError) || dirError)
+            continue;
+        for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(fallbackDir, dirError))
+        {
+            if (dirError)
+                break;
+            if (!tryAddEntry(entry, true, true))
+                return false;
+        }
     }
 
     std::sort(entries.begin(), entries.end(), [](const CoopSavePackageEntry& lhs, const CoopSavePackageEntry& rhs)
@@ -6453,6 +6543,8 @@ bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t trans
     outPackagePath = packagePath;
     outSummary =
         "packaged native save slot entries=" + std::to_string(entries.size()) +
+        " levelFiles=" + std::to_string(levelFileCount) +
+        (fallbackLevelCount > 0 ? (" fallbackLevels=" + std::to_string(fallbackLevelCount)) : std::string()) +
         " bytes=" + std::to_string(totalBytes);
     return true;
 }
@@ -28945,6 +29037,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
         SetTransitionPhase("client_bridge_cleanup", arkLevelTransitionComplete ? "area transition complete" : "load failed");
         CleanupClientCoopLevelStateBridge(arkLevelTransitionComplete ? "post-load area transition complete" : "post-load failed");
     }
+    m_clientTransitionSavedLevelStem.clear();
 
     if (hostWorldLoadComplete)
     {
@@ -32633,6 +32726,13 @@ void ModMain::OnCryActionLoadGameRequested(const char* path, bool quick, bool ig
 
     ++m_loadGameHookCalls;
     m_lastSaveLoadPath = path && path[0] ? path : "-";
+    if (m_networkMode != CoopNetworkMode::Client &&
+        !m_arkLevelTransitionLoadActive &&
+        !m_lastSaveLoadPath.empty() &&
+        m_lastSaveLoadPath != "-")
+    {
+        SyncArkCampaignSlotFromSavePath(m_lastSaveLoadPath, "CCryAction::LoadGame");
+    }
     const bool isFullReloadContinuation =
         m_networkMode == CoopNetworkMode::Host &&
         m_hostLoadAwaitingFullReloadContinuation &&
@@ -32847,6 +32947,7 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
     m_activeClientCoopSaveSlotDirectory = CoopFilesystem::ToUtf8(slotDirectory);
     m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(tempDirectory);
     m_activeClientCoopSaveTransferId = transferId;
+    m_clientTransitionSavedLevelStem.clear();
     if (!m_clientCoopArkTempBridgeNeedsCleanup)
     {
         m_clientCoopArkTempBridgeActive = false;
@@ -32871,10 +32972,12 @@ bool ModMain::SeedClientCoopLevelStateFromSaveSlot(const char* reason)
         return false;
     }
 
+    const std::filesystem::path coopTempDirectory = CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory);
+
     CoopDirectoryCopySummary summary;
     if (!CopyRegularFilesFlat(
             CoopFilesystem::FromUtf8(m_activeClientCoopSaveSlotDirectory),
-            CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory),
+            coopTempDirectory,
             true,
             false,
             summary))
@@ -32913,6 +33016,68 @@ int ModMain::GetArkSaveLoadCampaignSlotSafe(ArkSaveLoadSystem* saveLoadSystem, c
     return 0;
 }
 
+bool ModMain::SyncArkCampaignSlotFromSavePath(const std::string& savePath, const char* reason)
+{
+    int parsedSlot = -1;
+    if (!CoopSaveLevelStatePolicy::TryParseCampaignSlotFromSavePath(savePath, parsedSlot))
+        return false;
+
+    IGameFramework* framework = nullptr;
+    std::string guardReason;
+    if (!gEnv || !gEnv->pGame ||
+        !TryGuardedCall(
+            "campaign slot sync IGame::GetIGameFramework",
+            []() { return gEnv->pGame->GetIGameFramework(); },
+            framework,
+            &guardReason) ||
+        !IsLikelyRuntimeCppObject(framework))
+    {
+        return false;
+    }
+
+    IArkSaveLoadSystem* saveLoadSystem = nullptr;
+    if (!TryGuardedCall(
+            "campaign slot sync IGameFramework::GetArkSaveLoadSystem",
+            [framework]() { return &framework->GetArkSaveLoadSystem(); },
+            saveLoadSystem,
+            &guardReason) ||
+        !IsLikelyRuntimeCppObject(saveLoadSystem))
+    {
+        return false;
+    }
+
+    int currentSlot = -1;
+    if (!TryGuardedCall(
+            "campaign slot sync IArkSaveLoadSystem::GetCampaignSlot",
+            [saveLoadSystem]() { return saveLoadSystem->GetCampaignSlot(); },
+            currentSlot,
+            &guardReason))
+    {
+        return false;
+    }
+
+    if (currentSlot == parsedSlot)
+        return true;
+
+    if (!TryGuardedVoidCall(
+            "campaign slot sync IArkSaveLoadSystem::SetCampaignSlot",
+            [saveLoadSystem, parsedSlot]() { saveLoadSystem->SetCampaignSlot(parsedSlot); },
+            &guardReason))
+    {
+        LogCoop("failed to sync ArkSaveLoadSystem campaign slot " +
+            std::to_string(currentSlot) + "->" + std::to_string(parsedSlot) +
+            " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+            " guard=" + guardReason);
+        return false;
+    }
+
+    LogCoop("synced ArkSaveLoadSystem campaign slot " +
+        std::to_string(currentSlot) + "->" + std::to_string(parsedSlot) +
+        " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+        " path=" + savePath);
+    return true;
+}
+
 bool ModMain::PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSystem, const char* reason)
 {
     if (m_networkMode != CoopNetworkMode::Client || m_activeClientCoopLevelStateDirectory.empty())
@@ -32944,12 +33109,22 @@ bool ModMain::PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSyste
         return true;
     }
 
+    const uint32_t pruned = PruneCoopLevelStateSideFiles(arkTempDirectory, m_clientTransitionSavedLevelStem);
+
     CoopDirectoryCopySummary summary;
-    if (!CopyRegularFilesFlat(coopTempDirectory, arkTempDirectory, true, true, summary))
+    if (!CopyRegularFilesFlat(
+            coopTempDirectory,
+            arkTempDirectory,
+            true,
+            true,
+            summary,
+            m_clientTransitionSavedLevelStem))
     {
         ++m_clientLevelStateBridgeFailures;
         m_lastClientLevelStateBridgeEvent =
             "prepare failed reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+            " pruned=" + std::to_string(pruned) +
+            " preserved=" + (m_clientTransitionSavedLevelStem.empty() ? std::string("-") : m_clientTransitionSavedLevelStem) +
             " " + summary.detail;
         LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
         return false;
@@ -32971,6 +33146,8 @@ bool ModMain::PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSyste
     m_lastClientLevelStateBridgeEvent =
         "prepared ark temp slot=" + std::to_string(campaignSlot) +
         " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+        " pruned=" + std::to_string(pruned) +
+        " preserved=" + (m_clientTransitionSavedLevelStem.empty() ? std::string("-") : m_clientTransitionSavedLevelStem) +
         " " + summary.detail;
     LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
     return true;
@@ -33063,6 +33240,7 @@ void ModMain::CleanupClientCoopLevelStateBridge(const char* reason)
     m_clientCoopArkTempBridgeActive = false;
     m_clientCoopArkTempBridgeNeedsCleanup = false;
     m_clientCoopArkTempBridgePath.clear();
+    m_clientTransitionSavedLevelStem.clear();
     LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
 }
 
@@ -37052,6 +37230,13 @@ void ModMain::OnArkSaveLoadSaveCurrentLevelState(ArkSaveLoadSystem* saveLoadSyst
         {
             PrepareClientCoopLevelStateBridge(saveLoadSystem, "before SaveCurrentLevelState");
         }
+    }
+
+    if (!beforeOriginal && m_networkMode == CoopNetworkMode::Client && transitionActive)
+    {
+        const std::string savedStem = CoopSaveLevelStatePolicy::ExtractLevelStateStemFromLevelName(levelName);
+        if (!savedStem.empty())
+            m_clientTransitionSavedLevelStem = savedStem;
     }
 
     if (!beforeOriginal && m_networkMode != CoopNetworkMode::Off && transitionActive)
@@ -81177,6 +81362,13 @@ bool ModMain::RequestHostSaveTransferSnapshot()
     m_lastSaveTransferEvent = "host snapshot requested";
     LogCoop(m_lastSaveTransferEvent);
 
+    if (!m_lastSaveLoadPath.empty() &&
+        m_lastSaveLoadPath != "-" &&
+        m_lastSaveLoadPath != "CoopHostSnapshot")
+    {
+        SyncArkCampaignSlotFromSavePath(m_lastSaveLoadPath, "host snapshot save");
+    }
+
     const bool previousInternalSnapshotSaveActive = m_hostInternalSnapshotSaveActive;
     m_hostInternalSnapshotSaveActive = true;
     const bool saved = gEnv->pGame->GetIGameFramework()->SaveGame(
@@ -81229,16 +81421,52 @@ bool ModMain::RequestHostSaveTransferSnapshot()
 
 bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint32_t transferId)
 {
+    const std::filesystem::path sourceSlotDir = CoopFilesystem::FromUtf8(sourcePath).parent_path();
+    std::vector<std::filesystem::path> fallbackLevelDirs;
+    if (!sourceSlotDir.empty() && sourceSlotDir.filename() == "CoopHostSnapshot")
+    {
+        int fallbackCampaignSlot = -1;
+        if (!m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-" &&
+            m_lastSaveLoadPath != "CoopHostSnapshot")
+        {
+            CoopSaveLevelStatePolicy::TryParseCampaignSlotFromSavePath(m_lastSaveLoadPath, fallbackCampaignSlot);
+        }
+        if (fallbackCampaignSlot < 0)
+        {
+            int identitySlot = -1;
+            uint64_t identityGuid = 0;
+            if (TryGetCurrentCampaignIdentity(identitySlot, identityGuid))
+                fallbackCampaignSlot = identitySlot;
+        }
+        if (fallbackCampaignSlot >= 0 && fallbackCampaignSlot <= 2)
+        {
+            const std::filesystem::path campaignTempDir = BuildPreyCampaignTempDirectory(fallbackCampaignSlot);
+            if (!campaignTempDir.empty())
+                fallbackLevelDirs.push_back(campaignTempDir);
+        }
+
+        std::string resolvedLoadedSlot;
+        if (!m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-" &&
+            m_lastSaveLoadPath != "CoopHostSnapshot" &&
+            ResolveReadableSaveFile(m_lastSaveLoadPath, resolvedLoadedSlot))
+        {
+            const std::filesystem::path loadedSlotDir = CoopFilesystem::FromUtf8(resolvedLoadedSlot).parent_path();
+            if (!loadedSlotDir.empty())
+                fallbackLevelDirs.push_back(loadedSlotDir);
+        }
+    }
+
     std::string transferSourcePath;
     std::string packageSummary;
-    if (!BuildCoopSavePackageFromSlot(sourcePath, transferId, transferSourcePath, packageSummary))
+    if (!BuildCoopSavePackageFromSlot(sourcePath, transferId, transferSourcePath, packageSummary, fallbackLevelDirs))
     {
         m_lastSaveTransferEvent = "host save package failed: " + packageSummary;
         LogCoop(m_lastSaveTransferEvent);
         return false;
     }
 
-    const std::filesystem::path sourceSlotDir = CoopFilesystem::FromUtf8(sourcePath).parent_path();
     if (!sourceSlotDir.empty() && sourceSlotDir.filename() == "CoopHostSnapshot")
     {
         std::error_code cleanupError;
