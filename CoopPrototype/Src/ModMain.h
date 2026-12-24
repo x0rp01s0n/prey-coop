@@ -1609,10 +1609,6 @@ private:
         float remoteBallisticUntilTime = -1000.0f;
         float remoteBlendStartTime = -1000.0f;
         float remoteBlendDuration = 0.35f;
-        float remoteSnapshotRecvTime = -1000.0f;
-        Vec3 remoteLastPacketVelocity = Vec3(ZERO);
-        Vec3 remoteEstimatedAccel = Vec3(ZERO);
-        bool remoteHasPrevPacketVelocity = false;
         LivePropLeasePhase leasePhase = LivePropLeasePhase::Settled;
         bool dirty = false;
         bool hasSnapshot = false;
@@ -2407,7 +2403,7 @@ private:
     void TickScriptedCorpseRoots(float now);
     void ReceiveScriptedCorpseRoot(const CoopProtocol::LivePropTransformPacket& packet);
     bool ApplyLivePropRemoteState(IEntity& entity, LivePropState& state, bool finalStep, std::string& reason);
-    bool ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& state, std::string& reason, float frameTime = 0.016f);
+    bool ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& state, std::string& reason);
     void ResetLivePropDebugTrace(uint64_t focusGuid, const char* reason);
     void AppendLivePropDebugTrace(const char* stage, uint64_t guid, EntityId entityId, const LivePropState* state, const char* detail);
     void HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet);

@@ -17,6 +17,11 @@ def assert_contains(text: str, needle: str, label: str) -> None:
         raise AssertionError(f"Missing expected source anchor ({label}): {needle!r}")
 
 
+def assert_not_contains(text: str, needle: str, label: str) -> None:
+    if needle in text:
+        raise AssertionError(f"Unexpected forbidden source anchor ({label}): {needle!r}")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory(prefix="coop-prop-ballistic-") as tmp:
         exe = Path(tmp) / "coop_prop_ballistic_tests"
@@ -28,11 +33,12 @@ def main() -> None:
 
     live_prop = read_text("CoopLivePropSync.cpp")
     assert_contains(live_prop, '#include "CoopLivePropBallisticPolicy.h"', "CoopLivePropSync includes ballistic policy")
-    assert_contains(live_prop, "CoopLivePropBallisticPolicy::EstimateFlightAcceleration(", "HandleLivePropTransform estimates accel")
-    assert_contains(live_prop, "CoopLivePropBallisticPolicy::ComputeDampedBallisticStep(", "ApplyLivePropRemoteBallisticState uses damped step")
-    assert_contains(live_prop, "kMaxLivePropRemoteAppliesPerTick = 16;", "remote apply cap raised")
+    assert_contains(live_prop, "CoopLivePropBallisticPolicy::ComputeLatencyAwareBallisticCorrection(", "ApplyLivePropRemoteBallisticState uses latency-aware policy")
+    assert_contains(live_prop, "CoopLivePropBallisticPolicy::ShouldTriggerBallisticLaunchSnap(", "HandleLivePropTransform gates launch snap")
+    assert_contains(live_prop, "CaptureLivePropState(entity, removed, snapshot, guardReason, wasTracked)", "QueueLivePropTransform preserves tracked carryable props (ArkLight)")
+    assert_not_contains(live_prop, "kMaxLivePropRemoteAppliesPerTick", "No per-frame ballistic override loop")
 
-    print("PASS source regression anchors for #7b (damped live prop flight)")
+    print("PASS source regression anchors for #7b (packet-driven latency-aware live prop flight + ArkLight tracking)")
 
 
 if __name__ == "__main__":

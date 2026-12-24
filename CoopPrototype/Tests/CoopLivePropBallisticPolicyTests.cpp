@@ -4,183 +4,92 @@
 #include <cmath>
 #include <iostream>
 
-namespace
-{
-using namespace CoopLivePropBallisticPolicy;
-
-struct Snapshot
-{
-    Vec3Like pos;
-    Vec3Like vel;
-    float recvTime = 0.0f;
-};
-
-void TestParabolicFlight(float sendInterval, const char* label)
-{
-    constexpr float g = -9.81f;
-    constexpr float dt = 1.0f / 60.0f;
-    constexpr float latency = 0.020f;
-    constexpr float totalTime = 1.2f;
-
-    const Vec3Like p0{ 0.0f, 0.0f, 1.5f };
-    const Vec3Like v0{ 8.0f, 0.0f, 5.0f };
-
-    auto truePos = [&](float t) -> Vec3Like {
-        return { p0.x + v0.x * t, p0.y + v0.y * t, p0.z + v0.z * t + 0.5f * g * t * t };
-    };
-    auto trueVel = [&](float t) -> Vec3Like {
-        return { v0.x, v0.y, v0.z + g * t };
-    };
-
-    Vec3Like clientPos = truePos(latency);
-    Vec3Like clientVel = trueVel(latency);
-    Vec3Like lastSnapVel = v0;
-    Vec3Like estAccel{ 0.0f, 0.0f, 0.0f };
-    bool hasPrevSnap = true;
-    float lastSnapRecv = latency;
-    Snapshot snap{ p0, v0, latency };
-
-    float nextSendTime = sendInterval;
-    float prevX = clientPos.x;
-    float maxErr = 0.0f;
-    int backwardJumps = 0;
-
-    for (float t = latency + dt; t <= totalTime + 1e-5f; t += dt)
-    {
-        // Local physics integration for one frame.
-        clientVel.z += g * dt;
-        clientPos = Add(clientPos, Scale(clientVel, dt));
-
-        // Host snapshot arrives after latency.
-        if (t >= nextSendTime + latency)
-        {
-            const float sampleT = nextSendTime;
-            const Vec3Like pv = trueVel(sampleT);
-            const Vec3Like pp = truePos(sampleT);
-            if (hasPrevSnap)
-                estAccel = EstimateFlightAcceleration(lastSnapVel, pv, t - lastSnapRecv);
-            lastSnapVel = pv;
-            lastSnapRecv = t;
-            snap = { pp, pv, t };
-            nextSendTime += sendInterval;
-        }
-
-        const BallisticStepInput input{
-            snap.pos,
-            snap.vel,
-            estAccel,
-            t - snap.recvTime,
-            latency,
-            dt,
-            clientPos,
-            clientVel
-        };
-        const BallisticStepOutput out = ComputeDampedBallisticStep(input);
-        if (out.applyPositionBlend)
-            clientPos = out.nextPos;
-        clientVel = out.nextVel;
-
-        if (clientPos.x < prevX - 1e-4f)
-            ++backwardJumps;
-        prevX = clientPos.x;
-
-        const float err = Length(Sub(clientPos, truePos(t)));
-        if (err > maxErr)
-            maxErr = err;
-    }
-
-    std::cout << label << " maxErr=" << maxErr << " backwardJumps=" << backwardJumps << "\n";
-    assert(backwardJumps == 0);
-    assert(maxErr < 0.14f);
-}
-
-void TestZeroGFlight()
-{
-    constexpr float dt = 1.0f / 60.0f;
-    constexpr float latency = 0.020f;
-    constexpr float sendInterval = 0.050f;
-    const Vec3Like p0{ 1.0f, 2.0f, 3.0f };
-    const Vec3Like v0{ 6.0f, -2.0f, 1.0f };
-
-    Vec3Like clientPos = Add(p0, Scale(v0, latency));
-    Vec3Like clientVel = v0;
-    Vec3Like estAccel{ 0.0f, 0.0f, 0.0f };
-    Snapshot snap{ p0, v0, latency };
-    float nextSendTime = sendInterval;
-    float maxErr = 0.0f;
-
-    for (float t = latency + dt; t <= 1.0f + 1e-5f; t += dt)
-    {
-        clientPos = Add(clientPos, Scale(clientVel, dt));
-        if (t >= nextSendTime + latency)
-        {
-            estAccel = EstimateFlightAcceleration(snap.vel, v0, t - snap.recvTime);
-            snap = { Add(p0, Scale(v0, nextSendTime)), v0, t };
-            nextSendTime += sendInterval;
-        }
-        const auto out = ComputeDampedBallisticStep({
-            snap.pos, snap.vel, estAccel, t - snap.recvTime, latency, dt, clientPos, clientVel
-        });
-        if (out.applyPositionBlend)
-            clientPos = out.nextPos;
-        clientVel = out.nextVel;
-        const float err = Length(Sub(clientPos, Add(p0, Scale(v0, t))));
-        if (err > maxErr)
-            maxErr = err;
-    }
-
-    std::cout << "ZeroG maxErr=" << maxErr << "\n";
-    assert(std::fabs(estAccel.z) < 1e-4f);
-    assert(maxErr < 0.10f);
-}
-
-void TestBounceGuard()
-{
-    const Vec3Like prev{ 4.0f, 0.0f, -6.0f };
-    const Vec3Like bounced{ 3.5f, 0.0f, 4.0f };
-    const Vec3Like accel = EstimateFlightAcceleration(prev, bounced, 0.033f);
-    assert(accel.x == 0.0f && accel.y == 0.0f && accel.z == 0.0f);
-
-    const Vec3Like impulseJump{ 4.0f, 0.0f, -1.0f };
-    const Vec3Like accel2 = EstimateFlightAcceleration(prev, impulseJump, 0.033f);
-    assert(accel2.x == 0.0f && accel2.y == 0.0f && accel2.z == 0.0f);
-}
-
-void TestLargeDivergenceConvergence()
-{
-    constexpr float dt = 1.0f / 60.0f;
-    const Vec3Like targetVel{ 2.0f, 0.0f, 0.0f };
-    Vec3Like targetPos{ 2.5f, 0.0f, 0.0f };
-    Vec3Like clientPos{ 0.0f, 0.0f, 0.0f };
-    Vec3Like clientVel{ 2.0f, 0.0f, 0.0f };
-
-    float prevErr = 2.5f;
-    for (int i = 0; i < 60; ++i)
-    {
-        targetPos = Add(targetPos, Scale(targetVel, dt));
-        clientPos = Add(clientPos, Scale(clientVel, dt));
-        const auto out = ComputeDampedBallisticStep({
-            targetPos, targetVel, { 0.0f, 0.0f, 0.0f }, 0.0f, 0.0f, dt, clientPos, clientVel
-        });
-        if (out.applyPositionBlend)
-            clientPos = out.nextPos;
-        clientVel = out.nextVel;
-        const float err = Length(Sub(targetPos, clientPos));
-        assert(err <= prevErr + 0.02f);
-        prevErr = err;
-    }
-    std::cout << "Divergence finalErr=" << prevErr << "\n";
-    assert(prevErr < 0.25f);
-}
-} // namespace
-
 int main()
 {
-    TestParabolicFlight(0.033f, "Parabolic30Hz");
-    TestParabolicFlight(0.075f, "Parabolic13Hz");
-    TestZeroGFlight();
-    TestBounceGuard();
-    TestLargeDivergenceConvergence();
+    using namespace CoopLivePropBallisticPolicy;
+
+    // 1. Clean flight 20ms ahead of the lagged Host snapshot: trim wire latency,
+    // do NOT yank backward, use gentle velocity alpha.
+    {
+        const Vec3Like targetVel{ 10.0f, 0.0f, 0.0f };
+        const Vec3Like currentVel{ 10.0f, 0.0f, -0.2f };
+        const Vec3Like targetPos{ 1.00f, 2.0f, 3.0f };
+        const Vec3Like currentPos{ 1.20f, 2.0f, 3.0f }; // 20ms ahead at 10 m/s
+        const auto res = ComputeLatencyAwareBallisticCorrection(
+            currentPos, targetPos, currentVel, targetVel);
+        assert(std::fabs(res.trimmedAheadMeters - 0.20f) < 1e-4f);
+        assert(res.effectiveDeltaSq < 0.001f);
+        assert(!res.applyPositionMirror);
+        assert(std::fabs(res.mirrorAlpha) < 1e-6f);
+        assert(std::fabs(res.velocityAlpha - 0.12f) < 1e-6f);
+    }
+
+    // 2. Lateral / off-arc drift (0.35m perpendicular): gently mirror back onto arc
+    // without pulling backward along the throw axis.
+    {
+        const Vec3Like targetVel{ 10.0f, 0.0f, 0.0f };
+        const Vec3Like currentVel{ 10.0f, 0.0f, 0.0f };
+        const Vec3Like targetPos{ 1.00f, 2.00f, 3.0f };
+        const Vec3Like currentPos{ 1.20f, 2.35f, 3.0f };
+        const auto res = ComputeLatencyAwareBallisticCorrection(
+            currentPos, targetPos, currentVel, targetVel);
+        assert(std::fabs(res.trimmedAheadMeters - 0.20f) < 1e-4f);
+        assert(std::fabs(res.effectiveDelta.x) < 1e-4f);
+        assert(std::fabs(res.effectiveDelta.y - (-0.35f)) < 1e-4f);
+        assert(res.applyPositionMirror);
+        assert(std::fabs(res.mirrorAlpha - 0.22f) < 1e-6f);
+        assert(std::fabs(res.velocityAlpha - 0.25f) < 1e-6f);
+    }
+
+    // 3. Wall bounce (velocity reversed): disable lead immediately so we converge
+    // straight to the authoritative rebounding position instead of into the wall.
+    {
+        const Vec3Like targetVel{ -4.0f, 0.0f, 0.0f };
+        const Vec3Like currentVel{ 4.0f, 0.0f, 0.0f };
+        const Vec3Like targetPos{ 5.0f, 0.0f, 1.0f };
+        const Vec3Like currentPos{ 5.3f, 0.0f, 1.0f };
+        const auto res = ComputeLatencyAwareBallisticCorrection(
+            currentPos, targetPos, currentVel, targetVel);
+        assert(res.trimmedAheadMeters == 0.0f);
+        assert(std::fabs(res.effectiveTargetPos.x - 5.0f) < 1e-6f);
+        assert(res.applyPositionMirror);
+        assert(std::fabs(res.mirrorAlpha - 0.22f) < 1e-6f);
+    }
+
+    // 4. Slow / settling prop (< 0.5 m/s): no forward lead.
+    {
+        const auto res = ComputeLatencyAwareBallisticCorrection(
+            { 1.15f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f },
+            { 0.3f, 0.0f, 0.0f }, { 0.3f, 0.0f, 0.0f });
+        assert(res.trimmedAheadMeters == 0.0f);
+        assert(!res.applyPositionMirror);
+    }
+
+    // 5. Large divergence (>= 2.0m): strong convergence mirror + velocity alpha.
+    {
+        const auto res = ComputeLatencyAwareBallisticCorrection(
+            { 3.5f, 0.0f, 0.0f }, { 1.0f, 0.0f, 0.0f },
+            { 2.0f, 0.0f, 0.0f }, { 2.0f, 0.0f, 0.0f });
+        assert(res.applyPositionMirror);
+        assert(std::fabs(res.mirrorAlpha - 0.68f) < 1e-6f);
+        assert(std::fabs(res.velocityAlpha - 0.70f) < 1e-6f);
+    }
+
+    // 6. Launch snap policy.
+    // Client handoff within 1.5m (deltaSq <= 2.25) -> never snap backward.
+    assert(!ShouldTriggerBallisticLaunchSnap(true, false, false, true, true, true, 0.2f, 0.30f));
+    // Client handoff with huge divergence -> allow snap.
+    assert(ShouldTriggerBallisticLaunchSnap(true, false, false, true, true, true, 0.2f, 4.0f));
+    // Continuation packet carrying latched Impulse flag (small vel jump) -> no mid-flight snap.
+    assert(!ShouldTriggerBallisticLaunchSnap(true, true, true, true, true, false, 1.0f, 0.25f));
+    // Fresh kick/explosion mid-flight (>= 3 m/s jump -> velJumpSq >= 9.0) -> snap.
+    assert(ShouldTriggerBallisticLaunchSnap(true, true, true, true, true, false, 16.0f, 0.25f));
+    // First packet ever / starting ballistic -> snap.
+    assert(ShouldTriggerBallisticLaunchSnap(false, false, false, true, true, false, 0.0f, 0.1f));
+    assert(ShouldTriggerBallisticLaunchSnap(true, false, false, false, true, false, 0.0f, 0.1f));
+    // Launch velocity not yet applied -> snap.
+    assert(ShouldTriggerBallisticLaunchSnap(true, true, false, false, true, false, 0.0f, 0.1f));
+
     std::cout << "PASS CoopLivePropBallisticPolicyTests\n";
     return 0;
 }

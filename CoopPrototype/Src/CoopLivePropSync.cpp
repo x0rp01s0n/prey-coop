@@ -137,8 +137,6 @@ constexpr float kPeerTimeoutResumeFreshAgeSeconds = 0.50f;
 constexpr float kPeerTimeoutResumeStableSeconds = 2.0f;
 constexpr float kPeerTimeoutNoticeDurationSeconds = 1.25f;
 constexpr size_t kMaxLivePropSendsPerTick = 6;
-constexpr size_t kMaxLivePropRemoteAppliesPerTick = 16;
-constexpr float kLivePropBallisticLeadSeconds = 0.020f;
 
 EntityId g_livePropLastCarriedEntityId = INVALID_ENTITYID;
 uint64_t g_livePropLastCarriedGuid = 0;
@@ -1221,10 +1219,6 @@ void ModMain::PromoteAreaOverlayLiveProp(LivePropState&& snapshot, float authori
     state.remoteBallisticActive = false;
     state.remoteBallisticJustStarted = false;
     state.remoteLaunchVelocityApplied = false;
-    state.remoteSnapshotRecvTime = -1000.0f;
-    state.remoteLastPacketVelocity = Vec3(ZERO);
-    state.remoteEstimatedAccel = Vec3(ZERO);
-    state.remoteHasPrevPacketVelocity = false;
     state.pendingRemoteApply = false;
     state.remoteApplyStepsRemaining = 0;
     state.leasePhase = LivePropLeasePhase::FlightLocal;
@@ -1843,9 +1837,12 @@ void ModMain::QueueLivePropTransform(IEntity& entity, bool removed, const char* 
         return;
     }
 
+    uint64_t rawGuid = 0;
+    TryGuardedCall("live prop queue GetGuid", [&entity]() { return entity.GetGuid(); }, rawGuid, nullptr);
+    const bool wasTracked = rawGuid != 0 && m_liveProps.find(rawGuid) != m_liveProps.end();
     LivePropState snapshot;
     std::string guardReason;
-    if (!CaptureLivePropState(entity, removed, snapshot, guardReason))
+    if (!CaptureLivePropState(entity, removed, snapshot, guardReason, wasTracked))
         return;
     AppendLivePropDebugTrace("queue.capture", snapshot.guid, snapshot.entityId, &snapshot, reason ? reason : "entity event");
 
@@ -1899,10 +1896,6 @@ void ModMain::QueueLivePropTransform(IEntity& entity, bool removed, const char* 
         state.remoteBallisticUntilTime = -1000.0f;
         state.remoteBallisticJustStarted = false;
         state.remoteLaunchVelocityApplied = false;
-        state.remoteSnapshotRecvTime = -1000.0f;
-        state.remoteLastPacketVelocity = Vec3(ZERO);
-        state.remoteEstimatedAccel = Vec3(ZERO);
-        state.remoteHasPrevPacketVelocity = false;
         state.remoteBlendStartTime = -1000.0f;
         state.remoteBlendDuration = 0.35f;
         state.flags &= ~(CoopProtocol::kLivePropTransformFlagImpulse | CoopProtocol::kLivePropTransformFlagRemoved);
@@ -1982,10 +1975,6 @@ void ModMain::QueueLivePropTransform(IEntity& entity, bool removed, const char* 
             state.forceSendUntilTime = now + kLivePropClientMotionProposalSeconds;
             state.remoteBallisticActive = false;
             state.remoteBallisticUntilTime = -1000.0f;
-            state.remoteSnapshotRecvTime = -1000.0f;
-            state.remoteLastPacketVelocity = Vec3(ZERO);
-            state.remoteEstimatedAccel = Vec3(ZERO);
-            state.remoteHasPrevPacketVelocity = false;
             state.dirty = true;
             m_lastLivePropEvent =
                 "queued client motion proposal guid=" + std::to_string(state.guid) +
@@ -2064,10 +2053,6 @@ void ModMain::QueueLivePropTransform(IEntity& entity, bool removed, const char* 
     state.remoteApplyStepsRemaining = remoteApplyStepsRemaining;
     state.remoteBallisticActive = false;
     state.remoteBallisticUntilTime = -1000.0f;
-    state.remoteSnapshotRecvTime = -1000.0f;
-    state.remoteLastPacketVelocity = Vec3(ZERO);
-    state.remoteEstimatedAccel = Vec3(ZERO);
-    state.remoteHasPrevPacketVelocity = false;
     state.leasePhase =
         carried ? LivePropLeasePhase::CarriedLocal :
         moving ? LivePropLeasePhase::FlightLocal :
@@ -2445,10 +2430,6 @@ bool ModMain::QueueLivePropCollisionAuthority(
     state.activeUntilTime = now + kLivePropSettleActiveSeconds;
     state.remoteBallisticActive = false;
     state.remoteBallisticUntilTime = -1000.0f;
-    state.remoteSnapshotRecvTime = -1000.0f;
-    state.remoteLastPacketVelocity = Vec3(ZERO);
-    state.remoteEstimatedAccel = Vec3(ZERO);
-    state.remoteHasPrevPacketVelocity = false;
     state.leasePhase = LivePropLeasePhase::FlightLocal;
     state.lastQueuedTime = now;
     state.dirty = true;
@@ -3143,10 +3124,6 @@ void ModMain::OnArkPlayerCarryStopHook(EntityId entityId, float impulse, bool ap
     state.remoteBallisticUntilTime = -1000.0f;
     state.remoteBallisticJustStarted = false;
     state.remoteLaunchVelocityApplied = false;
-    state.remoteSnapshotRecvTime = -1000.0f;
-    state.remoteLastPacketVelocity = Vec3(ZERO);
-    state.remoteEstimatedAccel = Vec3(ZERO);
-    state.remoteHasPrevPacketVelocity = false;
     state.leasePhase = LivePropLeasePhase::FlightLocal;
 
     bool synthesizedThrowVelocity = false;
@@ -3389,10 +3366,6 @@ void ModMain::TickLivePropSync(float frameTime)
         state.remoteBallisticUntilTime = -1000.0f;
         state.remoteBallisticJustStarted = false;
         state.remoteLaunchVelocityApplied = false;
-        state.remoteSnapshotRecvTime = -1000.0f;
-        state.remoteLastPacketVelocity = Vec3(ZERO);
-        state.remoteEstimatedAccel = Vec3(ZERO);
-        state.remoteHasPrevPacketVelocity = false;
         state.leasePhase = LivePropLeasePhase::FlightLocal;
         const bool clientOrigin = m_networkMode == CoopNetworkMode::Client;
         const float authoritySeconds =
@@ -3453,10 +3426,6 @@ void ModMain::TickLivePropSync(float frameTime)
                     carriedIt->second.remoteBallisticUntilTime = -1000.0f;
                     carriedIt->second.remoteBallisticJustStarted = false;
                     carriedIt->second.remoteLaunchVelocityApplied = false;
-                    carriedIt->second.remoteSnapshotRecvTime = -1000.0f;
-                    carriedIt->second.remoteLastPacketVelocity = Vec3(ZERO);
-                    carriedIt->second.remoteEstimatedAccel = Vec3(ZERO);
-                    carriedIt->second.remoteHasPrevPacketVelocity = false;
                     carriedIt->second.leasePhase = LivePropLeasePhase::CarriedLocal;
                     carriedIt->second.localAuthorityUntilTime =
                         now + kLivePropLocalCarryAuthorityGraceSeconds;
@@ -3491,10 +3460,6 @@ void ModMain::TickLivePropSync(float frameTime)
                     carriedIt->second.remoteBallisticUntilTime = -1000.0f;
                     carriedIt->second.remoteBallisticJustStarted = false;
                     carriedIt->second.remoteLaunchVelocityApplied = false;
-                    carriedIt->second.remoteSnapshotRecvTime = -1000.0f;
-                    carriedIt->second.remoteLastPacketVelocity = Vec3(ZERO);
-                    carriedIt->second.remoteEstimatedAccel = Vec3(ZERO);
-                    carriedIt->second.remoteHasPrevPacketVelocity = false;
                     carriedIt->second.remoteBlendStartTime = -1000.0f;
                     carriedIt->second.flags &= ~CoopProtocol::kLivePropTransformFlagImpulse;
                     carriedIt->second.flags |= CoopProtocol::kLivePropTransformFlagCarried | CoopProtocol::kLivePropTransformFlagActive;
@@ -3598,10 +3563,6 @@ void ModMain::TickLivePropSync(float frameTime)
         state.activeUntilTime = std::max(state.activeUntilTime, forceSendUntilTime);
         state.remoteBallisticActive = false;
         state.remoteBallisticUntilTime = -1000.0f;
-        state.remoteSnapshotRecvTime = -1000.0f;
-        state.remoteLastPacketVelocity = Vec3(ZERO);
-        state.remoteEstimatedAccel = Vec3(ZERO);
-        state.remoteHasPrevPacketVelocity = false;
         state.leasePhase = LivePropLeasePhase::FlightLocal;
         state.pendingRemoteApply = false;
         state.remoteApplyStepsRemaining = 0;
@@ -3641,14 +3602,9 @@ void ModMain::TickLivePropSync(float frameTime)
 
         const bool carried = (state.flags & CoopProtocol::kLivePropTransformFlagCarried) != 0;
         const bool activeMotion = !carried && state.activelyMoving;
-        if (activeMotion && (!state.remoteBallisticActive || now > state.remoteBallisticUntilTime))
-        {
-            state.pendingRemoteApply = false;
-            continue;
-        }
         const bool finalStep = state.remoteApplyStepsRemaining <= 1;
         const bool applyOk = activeMotion ?
-            ApplyLivePropRemoteBallisticState(*entity, state, reason, frameTime) :
+            ApplyLivePropRemoteBallisticState(*entity, state, reason) :
             ApplyLivePropRemoteState(*entity, state, finalStep, reason);
         if (!applyOk)
         {
@@ -3662,7 +3618,7 @@ void ModMain::TickLivePropSync(float frameTime)
             ++m_livePropMovingApplies;
 
         ++appliedRemoteSteps;
-        if (appliedRemoteSteps >= kMaxLivePropRemoteAppliesPerTick)
+        if (appliedRemoteSteps >= kMaxLivePropSendsPerTick)
             break;
     }
 
@@ -4127,7 +4083,7 @@ bool ModMain::ApplyLivePropRemoteState(IEntity& entity, LivePropState& state, bo
     return true;
 }
 
-bool ModMain::ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& state, std::string& reason, float frameTime)
+bool ModMain::ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& state, std::string& reason)
 {
     const float now = NowSeconds();
     Vec3 currentPosition = Vec3(ZERO);
@@ -4258,30 +4214,25 @@ bool ModMain::ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& 
         currentVelocity = SanitizeLivePropVelocity(currentVelocity);
         currentAngularVelocity = SanitizeLivePropAngularVelocity(currentAngularVelocity);
 
-        const float elapsedSeconds = state.remoteSnapshotRecvTime > -999.0f
-            ? std::max(0.0f, now - state.remoteSnapshotRecvTime)
-            : 0.0f;
-        const CoopLivePropBallisticPolicy::BallisticStepInput stepInput{
-            { state.targetPosition.x, state.targetPosition.y, state.targetPosition.z },
-            { state.velocity.x, state.velocity.y, state.velocity.z },
-            { state.remoteEstimatedAccel.x, state.remoteEstimatedAccel.y, state.remoteEstimatedAccel.z },
-            elapsedSeconds,
-            kLivePropBallisticLeadSeconds,
-            frameTime,
-            { currentPosition.x, currentPosition.y, currentPosition.z },
-            { currentVelocity.x, currentVelocity.y, currentVelocity.z }
-        };
-        const CoopLivePropBallisticPolicy::BallisticStepOutput step =
-            CoopLivePropBallisticPolicy::ComputeDampedBallisticStep(stepInput);
+        const CoopLivePropBallisticPolicy::BallisticCorrectionResult corr =
+            CoopLivePropBallisticPolicy::ComputeLatencyAwareBallisticCorrection(
+                { currentPosition.x, currentPosition.y, currentPosition.z },
+                { state.targetPosition.x, state.targetPosition.y, state.targetPosition.z },
+                { currentVelocity.x, currentVelocity.y, currentVelocity.z },
+                { state.velocity.x, state.velocity.y, state.velocity.z });
 
-        if (ok && step.applyPositionBlend)
+        if (ok && corr.applyPositionMirror)
         {
-            nextPosition = Vec3(step.nextPos.x, step.nextPos.y, step.nextPos.z);
-            nextRotation = Quat::CreateNlerp(currentRotation, state.targetRotation, step.rotAlpha);
+            const Vec3 effTarget(
+                corr.effectiveTargetPos.x,
+                corr.effectiveTargetPos.y,
+                corr.effectiveTargetPos.z);
+            nextPosition = currentPosition + (effTarget - currentPosition) * corr.mirrorAlpha;
+            nextRotation = Quat::CreateNlerp(currentRotation, state.targetRotation, corr.mirrorAlpha);
             nextRotation.Normalize();
-            nextScale = currentScale + (state.targetScale - currentScale) * step.posAlpha;
+            nextScale = currentScale + (state.targetScale - currentScale) * corr.mirrorAlpha;
             ok = TryGuardedVoidCall(
-                "live prop damped ballistic SetPosRotScale",
+                "live prop mirror authoritative SetPosRotScale",
                 [&entity, &nextPosition, &nextRotation, &nextScale]()
                 {
                     entity.SetPosRotScale(nextPosition, nextRotation, nextScale, ENTITY_XFORM_USER);
@@ -4292,23 +4243,47 @@ bool ModMain::ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& 
             if (ok)
             {
                 const std::string detail =
-                    "err=" + std::to_string(step.errDist) +
-                    " posAlpha=" + std::to_string(step.posAlpha) +
-                    " elapsed=" + std::to_string(elapsedSeconds) +
-                    " accelZ=" + std::to_string(state.remoteEstimatedAccel.z);
-                AppendLivePropDebugTrace("apply.ballistic.damped_pose", state.guid, state.entityId, &state, detail.c_str());
+                    "effDeltaSq=" + std::to_string(corr.effectiveDeltaSq) +
+                    " trimmedAhead=" + std::to_string(corr.trimmedAheadMeters) +
+                    " alpha=" + std::to_string(corr.mirrorAlpha) +
+                    " target=" + FormatVec3Compact(effTarget);
+                AppendLivePropDebugTrace("apply.ballistic.mirror_pose", state.guid, state.entityId, &state, detail.c_str());
             }
         }
 
         if (ok && EnvFlagDefaultEnabled("COOP_LIVE_PROP_APPLY_VELOCITY"))
         {
-            const Vec3 nextVelocity(step.nextVel.x, step.nextVel.y, step.nextVel.z);
+            Vec3 correctionVelocity(ZERO);
+            if (corr.effectiveDeltaSq >= kLivePropBallisticHardCorrectDeltaSq)
+            {
+                const float blendDuration = std::max(kLivePropBallisticMinRemainingBlendSeconds, state.remoteBlendDuration);
+                const float blendAge = state.remoteBlendStartTime > -999.0f ?
+                    std::max(0.0f, now - state.remoteBlendStartTime) :
+                    blendDuration;
+                const float remainingBlendSeconds =
+                    std::max(kLivePropBallisticMinRemainingBlendSeconds, blendDuration - std::min(blendAge, blendDuration * 0.95f));
+                const Vec3 effDelta(corr.effectiveDelta.x, corr.effectiveDelta.y, corr.effectiveDelta.z);
+                correctionVelocity = ClampLivePropVectorLength(
+                    effDelta * (0.25f / remainingBlendSeconds),
+                    kLivePropBallisticMaxCorrectionSpeed * 0.25f);
+            }
+            Vec3 desiredVelocity = hasLaunchVelocity ? state.velocity : Vec3(ZERO);
+            desiredVelocity = ClampLivePropVectorLength(desiredVelocity + correctionVelocity, kLivePropBallisticMaxDesiredSpeed);
+            const Vec3 nextVelocity = currentVelocity + (desiredVelocity - currentVelocity) * corr.velocityAlpha;
             const Vec3 nextAngularVelocity =
-                currentAngularVelocity +
-                (state.angularVelocity - currentAngularVelocity) * std::min(1.0f, step.velAlpha * 0.85f);
+                currentAngularVelocity + (state.angularVelocity - currentAngularVelocity) * std::min(1.0f, corr.velocityAlpha * 0.85f);
             ok = ApplyPhysicsVelocityAndWake(entity, nextVelocity, nextAngularVelocity, 0.55f, reason);
             if (ok)
+            {
+                const std::string detail =
+                    "effDeltaSq=" + std::to_string(corr.effectiveDeltaSq) +
+                    " trimmedAhead=" + std::to_string(corr.trimmedAheadMeters) +
+                    " alpha=" + std::to_string(corr.velocityAlpha) +
+                    " desiredVel=" + FormatVec3Compact(desiredVelocity) +
+                    " nextVel=" + FormatVec3Compact(nextVelocity);
+                AppendLivePropDebugTrace("apply.ballistic.velocity", state.guid, state.entityId, &state, detail.c_str());
                 state.remoteLaunchVelocityApplied = true;
+            }
         }
 
         m_livePropApplyActive = false;
@@ -4320,9 +4295,10 @@ bool ModMain::ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& 
         state.scale = nextScale;
         state.lastAppliedTime = now;
         state.remoteBallisticJustStarted = false;
-        state.pendingRemoteApply = state.remoteBallisticActive && now <= state.remoteBallisticUntilTime;
+        state.pendingRemoteApply = false;
         state.remoteApplyStepsRemaining = 0;
         ++m_livePropBallisticApplies;
+        AppendLivePropDebugTrace("apply.ballistic.done", state.guid, state.entityId, &state, "pending=0");
         return true;
     }
 
@@ -4562,7 +4538,10 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     const bool hadSnapshot = state.hasSnapshot;
     const bool wasRemoteBallistic = state.remoteBallisticActive && now <= state.remoteBallisticUntilTime;
     const bool previousRemoteLaunchVelocityApplied = state.remoteLaunchVelocityApplied;
+    const Vec3 previousPacketVelocity = state.velocity;
     const LivePropLeasePhase previousLeasePhase = state.leasePhase;
+    const float targetDeltaSq = (packetPosition - currentPosition).GetLengthSquared();
+    const float velocityJumpSq = (packetVelocity - previousPacketVelocity).GetLengthSquared();
 
     state.entityId = entityId;
     state.guid = packet.guid;
@@ -4599,12 +4578,6 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         state.velocity.GetLengthSquared() >= kLivePropBallisticVelocitySq ||
         state.angularVelocity.GetLengthSquared() >= kLivePropBallisticAngularVelocitySq;
     const bool ballisticPacket = !state.carried && state.activelyMoving && (packetImpulse || ballisticVelocity);
-    const bool startBallistic =
-        ballisticPacket &&
-        (!hadSnapshot ||
-            !wasRemoteBallistic ||
-            packetImpulse ||
-            (!previousRemoteLaunchVelocityApplied && ballisticVelocity));
     const bool remoteFlightPacket = !packetCarried && (packetActive || packetImpulse || ballisticVelocity || wasRemoteBallistic);
     const bool acceptHostHandoffPacket =
         m_networkMode == CoopNetworkMode::Client &&
@@ -4612,6 +4585,17 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         localAuthorityActive &&
         previousLeasePhase == LivePropLeasePhase::FlightLocal &&
         remoteFlightPacket;
+    const bool startBallistic =
+        ballisticPacket &&
+        CoopLivePropBallisticPolicy::ShouldTriggerBallisticLaunchSnap(
+            hadSnapshot,
+            wasRemoteBallistic,
+            previousRemoteLaunchVelocityApplied,
+            packetImpulse,
+            ballisticVelocity,
+            acceptHostHandoffPacket,
+            velocityJumpSq,
+            targetDeltaSq);
     const float remoteSuppressSeconds =
         packetCarried ? kLivePropLocalCarryAuthorityGraceSeconds :
         remoteFlightPacket ?
@@ -4647,27 +4631,12 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     }
     if (ballisticPacket)
     {
-        if (startBallistic)
-        {
-            state.remoteEstimatedAccel = Vec3(ZERO);
-        }
-        else if (state.remoteHasPrevPacketVelocity && state.remoteSnapshotRecvTime > -999.0f)
-        {
-            const float packetDt = now - state.remoteSnapshotRecvTime;
-            const CoopLivePropBallisticPolicy::Vec3Like estAccel =
-                CoopLivePropBallisticPolicy::EstimateFlightAcceleration(
-                    { state.remoteLastPacketVelocity.x, state.remoteLastPacketVelocity.y, state.remoteLastPacketVelocity.z },
-                    { packetVelocity.x, packetVelocity.y, packetVelocity.z },
-                    packetDt);
-            state.remoteEstimatedAccel = Vec3(estAccel.x, estAccel.y, estAccel.z);
-        }
-        state.remoteLastPacketVelocity = packetVelocity;
-        state.remoteHasPrevPacketVelocity = true;
-        state.remoteSnapshotRecvTime = now;
         state.remoteBallisticActive = true;
         state.remoteBallisticUntilTime = now + kLivePropRemoteBallisticSeconds;
         state.remoteBallisticJustStarted = startBallistic;
-        state.remoteLaunchVelocityApplied = startBallistic ? false : previousRemoteLaunchVelocityApplied;
+        state.remoteLaunchVelocityApplied = startBallistic
+            ? false
+            : (acceptHostHandoffPacket ? true : previousRemoteLaunchVelocityApplied);
         if (startBallistic)
             ++m_livePropBallisticStarts;
     }
@@ -4677,10 +4646,6 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         state.remoteBallisticJustStarted = false;
         state.remoteLaunchVelocityApplied = false;
         state.remoteBallisticUntilTime = -1000.0f;
-        state.remoteSnapshotRecvTime = -1000.0f;
-        state.remoteLastPacketVelocity = Vec3(ZERO);
-        state.remoteEstimatedAccel = Vec3(ZERO);
-        state.remoteHasPrevPacketVelocity = false;
     }
     {
         const std::string detail =
@@ -4722,10 +4687,6 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         state.leasePhase = LivePropLeasePhase::FlightLocal;
         state.remoteBallisticActive = false;
         state.remoteBallisticUntilTime = -1000.0f;
-        state.remoteSnapshotRecvTime = -1000.0f;
-        state.remoteLastPacketVelocity = Vec3(ZERO);
-        state.remoteEstimatedAccel = Vec3(ZERO);
-        state.remoteHasPrevPacketVelocity = false;
         state.flags &= ~CoopProtocol::kLivePropTransformFlagClientAuthority;
         state.flags |= CoopProtocol::kLivePropTransformFlagActive;
         if (packetImpulse || ballisticVelocity)
@@ -4783,15 +4744,11 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         }
         else if (state.activelyMoving)
         {
-            if (!state.remoteBallisticActive ||
-                (state.remoteBallisticJustStarted && !state.remoteLaunchVelocityApplied))
-            {
-                ok = ApplyLivePropRemoteBallisticState(*entity, state, reason, 0.016f);
-                if (ok)
-                    ++m_livePropMovingApplies;
-            }
-            state.pendingRemoteApply = state.remoteBallisticActive && now <= state.remoteBallisticUntilTime;
+            state.pendingRemoteApply = false;
             state.remoteApplyStepsRemaining = 0;
+            ok = ApplyLivePropRemoteBallisticState(*entity, state, reason);
+            if (ok)
+                ++m_livePropMovingApplies;
         }
         else
         {
