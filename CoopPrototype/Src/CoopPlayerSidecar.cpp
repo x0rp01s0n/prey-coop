@@ -4706,18 +4706,7 @@ bool ModMain::ApplyLocalPlayerSidecar(const PlayerSidecarState& state, const cha
         }
 
         abilityComponent.UpdatePlayerMetrics();
-        std::string turretRefreshReason;
-        if (!TryGuardedVoidCall(
-                "refresh turret typhon hostility after sidecar abilities",
-                []()
-                {
-                    ArkTurret::OnNeuromodUsed();
-                },
-                &turretRefreshReason) &&
-            !turretRefreshReason.empty())
-        {
-            LogCoop("player sidecar turret hostility refresh warning: " + turretRefreshReason);
-        }
+        SyncLocalPlayerTurretTyphonHostility("sidecar abilities applied", true);
 
         if (appliedAbilities == 0)
         {

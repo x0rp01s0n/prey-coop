@@ -17,6 +17,7 @@
 #include "CoopPtrHygiene.h"
 #include "CoopDamagePolicy.h"
 #include "CoopDoorRangePolicy.h"
+#include "CoopTurretTyphonPolicy.h"
 #include "CoopCampaignAreaFacts.generated.h"
 #include "CoopCampaignStoryFacts.generated.h"
 #include "CoopEnemyStateWire.h"
@@ -56945,6 +56946,8 @@ void ModMain::StartHost()
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();
@@ -57428,6 +57431,8 @@ void ModMain::StartClient()
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();
@@ -58058,6 +58063,8 @@ void ModMain::StopNetwork()
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();
@@ -58261,6 +58268,7 @@ void ModMain::TickNetwork(float frameTime)
     else if (m_networkMode == CoopNetworkMode::Host)
         TickHostSend(frameTime);
 
+    SyncLocalPlayerTurretTyphonHostility("gameplay tick sync", false);
     TickLivePropSync(frameTime);
     TickSharedStorage(frameTime);
     TickDialogueLease(frameTime);
@@ -61304,6 +61312,111 @@ void ModMain::OnNativeTurretInitializedForHook(ArkTurret* turret, const char* re
         ApplyTurretNativeAiAuthorityPolicy(*entity, reason);
 }
 
+void ModMain::SyncLocalPlayerTurretTyphonHostility(const char* reason, bool force)
+{
+    ArkPlayer* player = ArkPlayer::GetInstancePtr();
+    if (!player || !gEnv || !gEnv->pGame)
+        return;
+
+    IEntity* playerEntity = nullptr;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "turret typhon sync local player entity",
+            [player]() { return player->GetEntity(); },
+            playerEntity,
+            &guardReason) ||
+        !playerEntity)
+    {
+        return;
+    }
+
+    const EntityId playerEntityId = playerEntity->GetId();
+    if (playerEntityId == INVALID_ENTITYID || playerEntityId == 0)
+        return;
+
+    int typhonStatus = CoopTurretTyphonPolicy::kArkTyphonStatusNone;
+    if (!TryGuardedCall(
+            "turret typhon sync GetTyphonStatus",
+            [player]() -> int
+            {
+                return static_cast<int>(player->m_playerComponent.GetAbilityComponent().GetTyphonStatus());
+            },
+            typhonStatus,
+            &guardReason))
+    {
+        return;
+    }
+
+    if (!force &&
+        typhonStatus == m_lastSyncedLocalTurretTyphonStatus &&
+        m_localLevelId == m_lastSyncedLocalTurretLevelId)
+    {
+        return;
+    }
+
+    IArkFactionManager* factionInterface = gEnv->pGame->GetIArkFactionManager();
+    if (!factionInterface)
+        return;
+
+    ArkFactionManager* factionManager = static_cast<ArkFactionManager*>(factionInterface);
+    const uint64_t turretGuid = CoopTurretTyphonPolicy::kArkTurretDefaultFactionGuid;
+    const unsigned turretDefaultFaction = factionInterface->GetFactionIndex(turretGuid);
+    const unsigned playerFaction = factionInterface->GetEntityFaction(playerEntityId);
+    if (!factionManager->IsValidFaction(turretDefaultFaction) ||
+        !factionManager->IsValidFaction(playerFaction))
+    {
+        return;
+    }
+
+    const bool shouldBeHostile =
+        CoopTurretTyphonPolicy::ShouldDefaultTurretsBeHostileToLocalPlayer(typhonStatus);
+    bool applied = false;
+    if (TryGuardedVoidCall(
+            "turret typhon sync faction disposition",
+            [factionInterface, factionManager, turretDefaultFaction, playerFaction, playerEntityId, shouldBeHostile]()
+            {
+                if (shouldBeHostile)
+                {
+                    ArkTurret::OnNeuromodUsed();
+                    factionInterface->SetFactionDispositionToFaction(
+                        turretDefaultFaction,
+                        playerFaction,
+                        EArkDisposition::hostile,
+                        true);
+                }
+                else
+                {
+                    factionInterface->SetFactionDispositionToFaction(
+                        turretDefaultFaction,
+                        playerFaction,
+                        EArkDisposition::friendly,
+                        true);
+                    factionManager->RemoveFactionDispositionToEntity(
+                        turretDefaultFaction,
+                        playerEntityId,
+                        true,
+                        true);
+                    factionManager->EndFactionHostilityWithEntity(
+                        turretDefaultFaction,
+                        playerEntityId,
+                        true);
+                }
+            },
+            &guardReason))
+    {
+        applied = true;
+        m_lastSyncedLocalTurretTyphonStatus = typhonStatus;
+        m_lastSyncedLocalTurretLevelId = m_localLevelId;
+    }
+
+    LogCoop(
+        "synced local player turret typhon hostility typhonStatus=" + std::to_string(typhonStatus) +
+        " hostile=" + std::to_string(shouldBeHostile ? 1 : 0) +
+        " applied=" + std::to_string(applied ? 1 : 0) +
+        " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-")) +
+        (guardReason.empty() ? std::string() : (" guard=" + StatusToken(guardReason))));
+}
+
 bool ModMain::SuppressClientTurretProjectileForHook(EntityId turretEntityId, const char* reason)
 {
     if (m_networkMode == CoopNetworkMode::Off || !IsSessionGameplayReady() ||
@@ -61321,15 +61434,60 @@ bool ModMain::SuppressClientTurretProjectileForHook(EntityId turretEntityId, con
         authorityIt->second.confirmed &&
         authorityIt->second.ownerAccountToken == GetLocalAccountToken() &&
         !authorityIt->second.fallbackHostAuthority;
-    if (localOwns || (m_networkMode == CoopNetworkMode::Host && fallbackHost))
-        return false;
 
-    if (m_networkMode == CoopNetworkMode::Client && fallbackHost)
+    EntityId currentTargetId = 0;
+    ArkTurret* turret = nullptr;
+    if (TryGuardedCall(
+            "turret suppress GetArkTurret",
+            [entity]() { return EntityUtils::GetArkTurret(entity); },
+            turret,
+            nullptr) &&
+        turret)
+    {
+        TryGuardedCall(
+            "turret suppress m_targetEntityId",
+            [turret]() { return turret->m_fsm.m_targetEntityId; },
+            currentTargetId,
+            nullptr);
+    }
+
+    EntityId localPlayerEntityId = INVALID_ENTITYID;
+    if (ArkPlayer* localPlayer = ArkPlayer::GetInstancePtr())
+    {
+        IEntity* localPlayerEntity = nullptr;
+        if (TryGuardedCall(
+                "turret suppress local player entity",
+                [localPlayer]() { return localPlayer->GetEntity(); },
+                localPlayerEntity,
+                nullptr) &&
+            localPlayerEntity)
+        {
+            localPlayerEntityId = localPlayerEntity->GetId();
+        }
+    }
+
+    const bool targetIsLocalPlayer =
+        localPlayerEntityId != INVALID_ENTITYID &&
+        currentTargetId != 0 &&
+        currentTargetId == localPlayerEntityId;
+    const CoopTurretTyphonPolicy::TurretProjectileSuppressionDecision decision =
+        CoopTurretTyphonPolicy::EvaluateTurretProjectileSuppression(
+            m_networkMode == CoopNetworkMode::Host,
+            localOwns,
+            fallbackHost,
+            targetIsLocalPlayer);
+
+    if (decision.requestAuthorityClaim)
         QueueLocalTurretAuthorityClaimRequest(*entity, "native turret target acquired");
+
+    if (!decision.suppressProjectile)
+        return false;
 
     ++m_suppressedClientTurretProjectiles;
     m_lastEnemyAbilityFxEvent =
         "suppressed_client_turret_projectile entity=" + std::to_string(turretEntityId) +
+        " target=" + std::to_string(currentTargetId) +
+        " localPlayer=" + std::to_string(localPlayerEntityId) +
         " count=" + std::to_string(m_suppressedClientTurretProjectiles) +
         " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
     AppendEnemySyncTrace("enemy_ability_fx", m_lastEnemyAbilityFxEvent);
@@ -88486,6 +88644,8 @@ void ModMain::ResetReplicationSequenceGuardsForWorldChange(const char* reason)
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();

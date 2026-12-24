@@ -919,6 +919,7 @@ bool ModMain::PreparePendingPlayerAbilitiesForVanillaPostSerialize(
     }
 
     m_receivedPlayerStateAbilitiesPreparedForNativeLoad = true;
+    SyncLocalPlayerTurretTyphonHostility("native read boundary abilities applied", true);
     m_lastNativePlayerEvent =
         "applied client abilities before Vanilla PostSerialize abilities=" +
         std::to_string(state.abilities.size()) +
