@@ -287,6 +287,45 @@ int main()
                 padded.rgba[(y * 6 + x) * 4 + 3] = 255;
         CoopPreyUiIcons::DecodedRgbaImage cropped = CoopPreyUiIcons::CropToOpaqueBounds(padded, 8);
         assert(cropped.width == 3 && cropped.height == 3);
+
+        // PreprocessLineArtIconWithOutline thickens thin strokes and bakes a dark outer outline
+        CoopPreyUiIcons::DecodedRgbaImage cross;
+        cross.width = 7;
+        cross.height = 7;
+        cross.rgba.assign(7 * 7 * 4, 0);
+        for (int i = 0; i < 7; ++i)
+        {
+            cross.rgba[(3 * 7 + i) * 4 + 0] = 255;
+            cross.rgba[(3 * 7 + i) * 4 + 1] = 255;
+            cross.rgba[(3 * 7 + i) * 4 + 2] = 255;
+            cross.rgba[(3 * 7 + i) * 4 + 3] = 255;
+            cross.rgba[(i * 7 + 3) * 4 + 0] = 255;
+            cross.rgba[(i * 7 + 3) * 4 + 1] = 255;
+            cross.rgba[(i * 7 + 3) * 4 + 2] = 255;
+            cross.rgba[(i * 7 + 3) * 4 + 3] = 255;
+        }
+        CoopPreyUiIcons::DecodedRgbaImage outlined = CoopPreyUiIcons::PreprocessLineArtIconWithOutline(cross);
+        assert(outlined.width > cross.width && outlined.height > cross.height);
+        // Outer corners stay transparent
+        assert(outlined.rgba[3] == 0);
+        // Center pixel is bright cyan-white core
+        const size_t centerIdx = (static_cast<size_t>(outlined.height / 2) * static_cast<size_t>(outlined.width) +
+            static_cast<size_t>(outlined.width / 2)) * 4u;
+        assert(outlined.rgba[centerIdx + 3] > 240);
+        assert(outlined.rgba[centerIdx + 1] > 200 && outlined.rgba[centerIdx + 2] > 200);
+        // Ring outside thickened core has dark opaque outline pixels
+        int darkOutlinePx = 0;
+        for (size_t i = 0; i < static_cast<size_t>(outlined.width) * static_cast<size_t>(outlined.height); ++i)
+        {
+            if (outlined.rgba[i * 4 + 3] > 180 &&
+                outlined.rgba[i * 4 + 0] < 30 &&
+                outlined.rgba[i * 4 + 1] < 30 &&
+                outlined.rgba[i * 4 + 2] < 35)
+            {
+                ++darkOutlinePx;
+            }
+        }
+        assert(darkOutlinePx > 20);
     }
 
     std::cout << "CoopRemoteMarkerPolicyTests: ALL PASS\n";

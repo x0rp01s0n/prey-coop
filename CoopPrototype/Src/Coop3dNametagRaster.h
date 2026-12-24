@@ -683,7 +683,7 @@ inline void RasterizeNametagRgba8(
     const float nmTextW = drawNm ? MeasureText(nmText, kDistPx, atlas) : 0.0f;
     constexpr float kNmGap = 14.0f;
     const bool hasNmBitmap = icons && icons->neuromodIcon.valid();
-    float nmIconDrawH = 26.0f;
+    float nmIconDrawH = 28.0f;
     float nmIconDrawW = 24.0f;
     if (hasNmBitmap)
     {
@@ -719,8 +719,8 @@ inline void RasterizeNametagRgba8(
                 nmIconDrawW,
                 nmIconDrawH,
                 icons->neuromodIcon,
-                Rgba{ 130, 228, 236, 252 },
-                true);
+                colWhite,
+                false);
         }
         else
         {

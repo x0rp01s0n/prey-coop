@@ -81,6 +81,7 @@ def main() -> int:
         '#include "Coop3dNametagRaster.h"',
         '#include "CoopPreyUiIcons.h"',
         '#include "CoopRemoteMarkerPolicy.h"',
+        "PreprocessLineArtIconWithOutline",
         "nameplateCachedPixels",
         "PreyUiIconCache",
         "mathMatrixLookAt",

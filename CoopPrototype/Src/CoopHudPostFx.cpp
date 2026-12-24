@@ -73,7 +73,8 @@ struct PreyUiIconCache
             CoopPreyUiIcons::DecodedRgbaImage decoded;
             if (LoadDdsFromCryPak(CoopPreyUiIcons::kNeuromodIconPath, decoded))
             {
-                neuromod = CoopPreyUiIcons::CropToOpaqueBounds(decoded, 8);
+                neuromod = CoopPreyUiIcons::PreprocessLineArtIconWithOutline(
+                    CoopPreyUiIcons::CropToOpaqueBounds(decoded, 8));
                 view.neuromodIcon = { neuromod.rgba.data(), neuromod.width, neuromod.height };
                 changed = true;
             }

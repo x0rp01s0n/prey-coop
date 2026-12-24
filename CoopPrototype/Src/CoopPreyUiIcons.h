@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -343,6 +344,110 @@ inline DecodedRgbaImage CropToOpaqueBounds(const DecodedRgbaImage& src, uint8_t 
         const size_t srcOff = (static_cast<size_t>(minY + y) * static_cast<size_t>(src.width) + static_cast<size_t>(minX)) * 4u;
         const size_t dstOff = static_cast<size_t>(y) * static_cast<size_t>(out.width) * 4u;
         std::memcpy(out.rgba.data() + dstOff, src.rgba.data() + srcOff, static_cast<size_t>(out.width) * 4u);
+    }
+    return out;
+}
+
+inline DecodedRgbaImage PreprocessLineArtIconWithOutline(
+    const DecodedRgbaImage& src,
+    float strokeRadiusPx = 2.0f,
+    float outlineRadiusPx = 5.0f,
+    uint8_t strokeR = 146,
+    uint8_t strokeG = 238,
+    uint8_t strokeB = 246,
+    uint8_t outlineR = 6,
+    uint8_t outlineG = 10,
+    uint8_t outlineB = 14,
+    uint8_t outlineA = 245)
+{
+    if (src.width <= 0 || src.height <= 0 ||
+        src.rgba.size() != static_cast<size_t>(src.width) * static_cast<size_t>(src.height) * 4u)
+    {
+        return {};
+    }
+
+    const int pad = static_cast<int>(std::ceil(std::max(0.0f, strokeRadiusPx) + std::max(0.0f, outlineRadiusPx))) + 2;
+    const int pw = src.width + pad * 2;
+    const int ph = src.height + pad * 2;
+    const size_t total = static_cast<size_t>(pw) * static_cast<size_t>(ph);
+
+    std::vector<float> padAlpha(total, 0.0f);
+    for (int y = 0; y < src.height; ++y)
+    {
+        for (int x = 0; x < src.width; ++x)
+        {
+            const size_t srcIdx = (static_cast<size_t>(y) * static_cast<size_t>(src.width) + static_cast<size_t>(x)) * 4u;
+            const size_t dstIdx = static_cast<size_t>(y + pad) * static_cast<size_t>(pw) + static_cast<size_t>(x + pad);
+            padAlpha[dstIdx] = static_cast<float>(src.rgba[srcIdx + 3]) / 255.0f;
+        }
+    }
+
+    auto dilateAlpha = [](const std::vector<float>& in, int w, int h, float radius) -> std::vector<float>
+    {
+        if (radius <= 0.01f)
+            return in;
+        const int rCeil = static_cast<int>(std::ceil(radius));
+        struct Tap { int dx; int dy; float w; };
+        std::vector<Tap> taps;
+        taps.reserve(static_cast<size_t>((rCeil * 2 + 1) * (rCeil * 2 + 1)));
+        for (int dy = -rCeil; dy <= rCeil; ++dy)
+        {
+            for (int dx = -rCeil; dx <= rCeil; ++dx)
+            {
+                const float d = std::hypot(static_cast<float>(dx), static_cast<float>(dy));
+                const float wgt = std::clamp(radius - d + 0.5f, 0.0f, 1.0f);
+                if (wgt > 0.01f)
+                    taps.push_back({ dx, dy, wgt });
+            }
+        }
+        std::vector<float> out(in.size(), 0.0f);
+        for (int y = 0; y < h; ++y)
+        {
+            for (int x = 0; x < w; ++x)
+            {
+                float best = 0.0f;
+                for (const Tap& t : taps)
+                {
+                    const int sx = x + t.dx;
+                    const int sy = y + t.dy;
+                    if (sx < 0 || sx >= w || sy < 0 || sy >= h)
+                        continue;
+                    const float a = in[static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx)] * t.w;
+                    if (a > best)
+                    {
+                        best = a;
+                        if (best >= 0.999f)
+                            break;
+                    }
+                }
+                out[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = best;
+            }
+        }
+        return out;
+    };
+
+    const std::vector<float> strokeAlpha = dilateAlpha(padAlpha, pw, ph, strokeRadiusPx);
+    const std::vector<float> outlineAlpha = dilateAlpha(strokeAlpha, pw, ph, outlineRadiusPx);
+
+    DecodedRgbaImage out;
+    out.width = pw;
+    out.height = ph;
+    out.rgba.assign(total * 4u, 0u);
+
+    const float bgMaxA = static_cast<float>(outlineA) / 255.0f;
+    for (size_t i = 0; i < total; ++i)
+    {
+        const float sa = std::clamp(strokeAlpha[i], 0.0f, 1.0f);
+        const float ba = std::clamp(outlineAlpha[i], 0.0f, 1.0f) * bgMaxA;
+        const float oa = sa + ba * (1.0f - sa);
+        if (oa <= 0.001f)
+            continue;
+        const float fgW = sa;
+        const float bgW = ba * (1.0f - sa);
+        out.rgba[i * 4u + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((static_cast<float>(strokeR) * fgW + static_cast<float>(outlineR) * bgW) / oa)), 0, 255));
+        out.rgba[i * 4u + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((static_cast<float>(strokeG) * fgW + static_cast<float>(outlineG) * bgW) / oa)), 0, 255));
+        out.rgba[i * 4u + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround((static_cast<float>(strokeB) * fgW + static_cast<float>(outlineB) * bgW) / oa)), 0, 255));
+        out.rgba[i * 4u + 3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(oa * 255.0f)), 0, 255));
     }
     return out;
 }
