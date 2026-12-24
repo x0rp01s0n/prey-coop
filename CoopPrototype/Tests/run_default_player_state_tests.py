@@ -147,11 +147,17 @@ int main(int argc, char** argv)
         subprocess.run([str(binary), str(state_file)], check=True)
 
     sidecar_cpp = (src / "CoopPlayerSidecar.cpp").read_text()
+    inventory_bridge_cpp = (src / "CoopNativeInventoryBridge.cpp").read_text()
     assert "item->SetFavorite(favorite);" in sidecar_cpp
-    assert "EnsureLocalPlayerWeaponRegistered(equippedId, \"sidecar equipment restore\");" in sidecar_cpp
+    assert "EnsureLocalPlayerWeaponRegistered(itemId, \"sidecar equipment restore\");" in sidecar_cpp
+    assert "CArkItem::GetItemFromEntityId(itemId)" in sidecar_cpp
+    assert "item->GetArchetype();" in sidecar_cpp
+    assert "player->m_weaponComponent.GetEquippedOrToEquipWeaponId()" in sidecar_cpp
     assert "sidecar inventory already applied during native PostSerialize items=" in sidecar_cpp
+    assert "ReconcileMissingLocalPlayerWeaponsIfNeeded(\"PostSerializeForLevelChange\");" in inventory_bridge_cpp
+    assert "ReconcileMissingLocalPlayerWeaponsIfNeeded(\"post-load interactive\");" in mod_cpp
 
-    print("Default player state tests passed (health=1000.000000 1000.000000)")
+    print("Default player state tests passed (health=1000.000000 1000.000000 + wrench wheel registration)")
 
 
 if __name__ == "__main__":

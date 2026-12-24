@@ -923,7 +923,23 @@ void TryApplySidecarFlagsToRestoredItem(
             &reason) ||
         !rawItem)
     {
-        return;
+        CArkItem* fallbackItem = nullptr;
+        if (TryGuardedCall(
+                "coop restore flag item fallback lookup",
+                [itemId]() -> CArkItem*
+                {
+                    return CArkItem::GetItemFromEntityId(itemId);
+                },
+                fallbackItem,
+                &reason) &&
+            fallbackItem)
+        {
+            rawItem = fallbackItem;
+        }
+        else
+        {
+            return;
+        }
     }
 
     CArkItem* item = IsLikelyRuntimeCppObject(rawItem) ? static_cast<CArkItem*>(rawItem) : nullptr;
@@ -4965,18 +4981,84 @@ bool ModMain::RestorePlayerSidecarEquipment(const PlayerSidecarState& state, con
     if (!TryGetInventoryItemIds(*inventory, itemIds, guardReason))
         return false;
 
+    auto resolveInventoryItem = [&](unsigned itemId) -> CArkItem*
+    {
+        IArkItem* rawItem = FindArkItemDirect(itemSystem, itemId);
+        CArkItem* item = rawItem && IsLikelyRuntimeCppObject(rawItem)
+            ? static_cast<CArkItem*>(rawItem)
+            : nullptr;
+        if (!item)
+        {
+            TryGuardedCall(
+                "sidecar equipment GetItemFromEntityId",
+                [itemId]() -> CArkItem*
+                {
+                    return CArkItem::GetItemFromEntityId(itemId);
+                },
+                item,
+                &guardReason);
+        }
+        if (!item || !IsLikelyRuntimeCppObject(item, sizeof(CArkItem)))
+            return nullptr;
+        return item;
+    };
+
+    auto resolveItemArchetype = [&](CArkItem* item) -> uint64_t
+    {
+        if (!item)
+            return 0;
+        uint64_t itemArch = item->m_selectedArchetype;
+        if (itemArch == 0)
+        {
+            TryGuardedCall(
+                "sidecar equipment GetArchetype",
+                [item]() -> uint64_t
+                {
+                    return item->GetArchetype();
+                },
+                itemArch,
+                &guardReason);
+        }
+        return itemArch;
+    };
+
+    // Ensure every real weapon in inventory is registered with ArkPlayerWeaponComponent
+    // so the weapon wheel (GetFavoritedWeapons) can see it even after quiet placement.
+    for (const unsigned itemId : itemIds)
+    {
+        CArkItem* item = resolveInventoryItem(itemId);
+        if (!item || !CoopItemClassification::IsRealWeaponInventoryItem(item, guardReason))
+            continue;
+        const auto& weaponIds = player->m_weaponComponent.m_weaponEntityIds;
+        if (std::find(weaponIds.begin(), weaponIds.end(), itemId) == weaponIds.end())
+            EnsureLocalPlayerWeaponRegistered(itemId, "sidecar equipment restore");
+        if (state.hasInventory)
+        {
+            const uint64_t itemArch = resolveItemArchetype(item);
+            for (const PlayerInventoryItemState& invRow : state.inventory)
+            {
+                if (invRow.archetypeId == itemArch &&
+                    (invRow.flags & kPlayerInventoryItemFlagFavorite) != 0)
+                {
+                    TryGuardedVoidCall(
+                        "sidecar equipment restore favorite",
+                        [item]() { item->SetFavorite(true); },
+                        &guardReason);
+                    break;
+                }
+            }
+        }
+    }
+
     auto findWeaponId = [&](uint64_t archetypeId) -> unsigned
     {
         if (archetypeId == 0)
             return 0;
         for (const unsigned itemId : itemIds)
         {
-            IArkItem* rawItem = FindArkItemDirect(itemSystem, itemId);
-            CArkItem* item = rawItem && IsLikelyRuntimeCppObject(rawItem)
-                ? static_cast<CArkItem*>(rawItem)
-                : nullptr;
-            if (item && IsLikelyRuntimeCppObject(item, sizeof(CArkItem)) &&
-                item->m_selectedArchetype == archetypeId &&
+            CArkItem* item = resolveInventoryItem(itemId);
+            if (item &&
+                resolveItemArchetype(item) == archetypeId &&
                 CoopItemClassification::IsRealWeaponInventoryItem(item, guardReason))
             {
                 return itemId;
@@ -4989,53 +5071,95 @@ bool ModMain::RestorePlayerSidecarEquipment(const PlayerSidecarState& state, con
     const unsigned equippedId = findWeaponId(state.equippedWeaponArchetypeId);
     if (equippedId != 0)
     {
-        const auto& weaponIds = player->m_weaponComponent.m_weaponEntityIds;
-        if (std::find(weaponIds.begin(), weaponIds.end(), equippedId) == weaponIds.end())
-            EnsureLocalPlayerWeaponRegistered(equippedId, "sidecar equipment restore");
-        equipped = TryGuardedCall(
-            "player sidecar EquipWeapon",
-            [&]() { return player->m_weaponComponent.EquipWeapon(equippedId); },
-            equipped,
-            &guardReason) && equipped;
+        unsigned curEquipped = 0;
+        TryGuardedCall(
+            "player sidecar GetEquippedOrToEquipWeaponId",
+            [&]() -> unsigned { return player->m_weaponComponent.GetEquippedOrToEquipWeaponId(); },
+            curEquipped,
+            &guardReason);
+        if (curEquipped == equippedId)
+        {
+            equipped = true;
+        }
+        else
+        {
+            equipped = TryGuardedCall(
+                "player sidecar EquipWeapon",
+                [&]() { return player->m_weaponComponent.EquipWeapon(equippedId); },
+                equipped,
+                &guardReason) && equipped;
+        }
     }
 
     bool quickSelectApplied = !state.hasQuickSelect;
+    size_t appliedRows = 0;
     if (state.hasQuickSelect)
     {
-        ArkQuickSelectComponent& quickSelect = player->m_playerComponent.GetQuickSelectComponent();
-        quickSelectApplied = TryGuardedVoidCall(
-            "player sidecar quickselect restore",
-            [&]()
+        struct ResolvedQuickSelect
+        {
+            int bank = 0;
+            int index = 0;
+            int type = 0;
+            unsigned weaponItemId = 0;
+            uint64_t powerId = 0;
+        };
+        std::vector<ResolvedQuickSelect> resolvedRows;
+        resolvedRows.reserve(state.quickSelect.size());
+        for (const PlayerQuickSelectState& row : state.quickSelect)
+        {
+            if (row.type == static_cast<int>(ArkQuickSelectComponent::QuickSelectType::weapon))
             {
-                quickSelect.CloseQuickSelect();
-                quickSelect.Reset();
-                for (const PlayerQuickSelectState& row : state.quickSelect)
-                {
-                    ArkQuickSelectComponent::QuickSelectId* selection = nullptr;
-                    if (row.bank == 0 && row.index >= 0 && row.index < static_cast<int>(quickSelect.m_controllerQuickSelects.size()))
-                        selection = &quickSelect.m_controllerQuickSelects[static_cast<size_t>(row.index)];
-                    else if (row.bank == 1 && row.index >= 0 && row.index < static_cast<int>(quickSelect.m_keyboardQuickSelects.size()))
-                        selection = &quickSelect.m_keyboardQuickSelects[static_cast<size_t>(row.index)];
-                    if (!selection)
-                        continue;
+                const unsigned itemId = findWeaponId(row.stableId);
+                if (itemId == 0)
+                    continue;
+                resolvedRows.push_back(ResolvedQuickSelect{row.bank, row.index, row.type, itemId, 0});
+            }
+            else if (row.type == static_cast<int>(ArkQuickSelectComponent::QuickSelectType::power))
+            {
+                resolvedRows.push_back(ResolvedQuickSelect{row.bank, row.index, row.type, 0, row.stableId});
+            }
+        }
 
-                    if (row.type == static_cast<int>(ArkQuickSelectComponent::QuickSelectType::weapon))
+        if (state.quickSelect.empty() || !resolvedRows.empty())
+        {
+            ArkQuickSelectComponent& quickSelect = player->m_playerComponent.GetQuickSelectComponent();
+            quickSelectApplied = TryGuardedVoidCall(
+                "player sidecar quickselect restore",
+                [&]()
+                {
+                    quickSelect.CloseQuickSelect();
+                    quickSelect.Reset();
+                    for (const ResolvedQuickSelect& row : resolvedRows)
                     {
-                        const unsigned itemId = findWeaponId(row.stableId);
-                        if (itemId == 0)
+                        ArkQuickSelectComponent::QuickSelectId* selection = nullptr;
+                        if (row.bank == 0 && row.index >= 0 && row.index < static_cast<int>(quickSelect.m_controllerQuickSelects.size()))
+                            selection = &quickSelect.m_controllerQuickSelects[static_cast<size_t>(row.index)];
+                        else if (row.bank == 1 && row.index >= 0 && row.index < static_cast<int>(quickSelect.m_keyboardQuickSelects.size()))
+                            selection = &quickSelect.m_keyboardQuickSelects[static_cast<size_t>(row.index)];
+                        if (!selection)
                             continue;
-                        selection->m_type = ArkQuickSelectComponent::QuickSelectType::weapon;
-                        selection->m_id = itemId;
+
+                        if (row.type == static_cast<int>(ArkQuickSelectComponent::QuickSelectType::weapon))
+                        {
+                            selection->m_type = ArkQuickSelectComponent::QuickSelectType::weapon;
+                            selection->m_id = row.weaponItemId;
+                            ++appliedRows;
+                        }
+                        else if (row.type == static_cast<int>(ArkQuickSelectComponent::QuickSelectType::power))
+                        {
+                            selection->m_type = ArkQuickSelectComponent::QuickSelectType::power;
+                            selection->m_id = static_cast<EArkPsiPowers>(row.powerId);
+                            ++appliedRows;
+                        }
                     }
-                    else if (row.type == static_cast<int>(ArkQuickSelectComponent::QuickSelectType::power))
-                    {
-                        selection->m_type = ArkQuickSelectComponent::QuickSelectType::power;
-                        selection->m_id = static_cast<EArkPsiPowers>(row.stableId);
-                    }
-                }
-                quickSelect.RefreshFilterFeedback();
-            },
-            &guardReason);
+                    quickSelect.RefreshFilterFeedback();
+                },
+                &guardReason);
+        }
+        else
+        {
+            quickSelectApplied = false;
+        }
     }
 
     m_pendingPlayerSidecarEquippedWeaponArchetypeId = 0;
@@ -5045,6 +5169,7 @@ bool ModMain::RestorePlayerSidecarEquipment(const PlayerSidecarState& state, con
         "player sidecar equipment restored equipped=" + std::to_string(equipped ? 1 : 0) +
         " quickSelect=" + std::to_string(quickSelectApplied ? 1 : 0) +
         " rows=" + std::to_string(state.quickSelect.size()) +
+        " appliedRows=" + std::to_string(appliedRows) +
         (reason && reason[0] ? " reason=" + std::string(reason) : std::string()) +
         (guardReason.empty() ? std::string() : " guard=" + guardReason));
     return equipped && quickSelectApplied;

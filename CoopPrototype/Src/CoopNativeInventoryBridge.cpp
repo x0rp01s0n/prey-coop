@@ -1382,6 +1382,65 @@ void ModMain::OnArkInventorySnapshotHook(
     CaptureNativeInventorySideBlobSnapshot(inventory, functionName, reading, target, true);
 }
 
+uint32_t ModMain::ReconcileMissingLocalPlayerWeaponsIfNeeded(const char* reason)
+{
+    ArkPlayer* player = ArkPlayer::GetInstancePtr();
+    if (!player || !IsLikelyRuntimeCppObject(player, sizeof(ArkPlayer)) || !player->GetEntity())
+        return 0;
+
+    ArkInventory* inventory = player->m_pInventory;
+    if (!inventory || !IsLikelyRuntimeCppObject(inventory, sizeof(ArkInventory)))
+        return 0;
+
+    ArkGame* arkGame = ArkGame::GetArkGame();
+    ArkItemSystem* itemSystem = arkGame ? &arkGame->GetArkItemSystem() : nullptr;
+
+    std::string guardReason;
+    std::vector<unsigned int> inventoryItemIds;
+    bool readCells = false;
+    if (!TryGuardedCall(
+            "coop missing weapon check read cells",
+            [&]() -> bool
+            {
+                inventoryItemIds.reserve(inventory->m_storedItems.size());
+                for (const ArkInventory::StorageCell& cell : inventory->m_storedItems)
+                {
+                    if (cell.m_entityId == 0)
+                        continue;
+                    if (std::find(inventoryItemIds.begin(), inventoryItemIds.end(), cell.m_entityId) == inventoryItemIds.end())
+                        inventoryItemIds.push_back(cell.m_entityId);
+                }
+                return true;
+            },
+            readCells,
+            &guardReason) ||
+        !readCells)
+    {
+        return 0;
+    }
+
+    const auto& registeredWeapons = player->m_weaponComponent.m_weaponEntityIds;
+    bool missingWeapon = false;
+    for (const unsigned itemId : inventoryItemIds)
+    {
+        if (std::find(registeredWeapons.begin(), registeredWeapons.end(), itemId) != registeredWeapons.end())
+            continue;
+        CArkItem* item = FindCArkItemForWeaponRepair(itemSystem, itemId, guardReason);
+        if (item && CoopItemClassification::IsRealWeaponInventoryItem(item, guardReason))
+        {
+            missingWeapon = true;
+            break;
+        }
+    }
+
+    if (!missingWeapon)
+        return 0;
+
+    return ReconcileLocalPlayerWeaponsFromInventory(
+        reason && reason[0] ? reason : "missing weapon reconcile",
+        false);
+}
+
 void ModMain::OnArkInventoryPostSerializeHook(ArkInventory* inventory, const char* functionName)
 {
     ++m_nativeInventoryPostSerializeCalls;
@@ -1422,6 +1481,10 @@ void ModMain::OnArkInventoryPostSerializeHook(ArkInventory* inventory, const cha
             m_skipNextHostAuthoritativeInventoryApply = true;
         m_playerSidecarInventoryRestoreAccumulator = 0.0f;
         LogCoop("native player inventory restore deferred until post-load interactive");
+    }
+    else if (functionName && std::strcmp(functionName, "PostSerializeForLevelChange") == 0)
+    {
+        ReconcileMissingLocalPlayerWeaponsIfNeeded("PostSerializeForLevelChange");
     }
 }
 

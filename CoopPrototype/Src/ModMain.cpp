@@ -28825,6 +28825,9 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     if (!loadFailed)
         RespawnMissingAuthoredWorldPickupsForClient("post-load");
 
+    if (!loadFailed && IsGameReady())
+        ReconcileMissingLocalPlayerWeaponsIfNeeded("post-load interactive");
+
     SetTransitionPhase("load_guard_end_exit", reason);
     LogCoop("load guard end returned");
 }

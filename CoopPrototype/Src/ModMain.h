@@ -746,6 +746,7 @@ public:
     bool EnsureLocalPlayerWeaponRegistered(unsigned itemId, const char* reason);
     bool ResetLocalPlayerWeaponsForInventoryReplacement(const char* reason);
     uint32_t ReconcileLocalPlayerWeaponsFromInventory(const char* reason, bool resetWeaponState);
+    uint32_t ReconcileMissingLocalPlayerWeaponsIfNeeded(const char* reason);
     bool IsLivePropHeldByPeer(const IEntity& entity) const;
     void OnArkPlayerCarryStarted(EntityId entityId);
     void OnArkPlayerCarryThrowHook(ArkPlayerCarry* carry, const char* phase, bool result);
