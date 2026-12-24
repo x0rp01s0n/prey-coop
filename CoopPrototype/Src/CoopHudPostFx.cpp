@@ -597,7 +597,7 @@ void ModMain::DrawRemoteNameplate()
             (isPrimary && m_remotePlayerDowned);
         const bool peerCrawl = (poseFlags & CoopProtocol::kPlayerPoseFlagCrawl) != 0;
         const bool peerCrouch =
-            (poseFlags & CoopProtocol::kPlayerPoseStanceMask) == static_cast<uint32_t>(EStance::STANCE_CROUCH);
+            (poseFlags & CoopProtocol::kPlayerPoseStanceMask) == static_cast<uint32_t>(EStance::STANCE_SNEAK);
         const bool peerZeroG = (poseFlags & CoopProtocol::kPlayerPoseFlagZeroG) != 0;
 
         const Vec3 proxyPos = proxyEntity->GetWorldPos();
