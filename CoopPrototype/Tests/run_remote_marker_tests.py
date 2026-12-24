@@ -107,8 +107,10 @@ def main() -> int:
         "D3D11StateGuard",
         "UpdateSubresource",
         "0.03f",
-        "m_CameraMatrix",
-        "m_CameraProjMatrix",
+        "mathMatrixLookAt",
+        "mathMatrixPerspectiveFov",
+        "GetCamera()",
+        "quadUv=",
         "m_depthProbeRequested",
     ):
         assert token in ren_cpp, f"missing in Coop3dNametagRenderer.cpp: {token}"

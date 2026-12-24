@@ -8,6 +8,8 @@
 #include <sstream>
 
 #include <Prey/CryCore/Platform/CryWindows.h>
+#include <Prey/CryMath/Cry_Camera.h>
+#include <Prey/CryMath/Cry_XOptimise.h>
 #include <Prey/CryRenderer/IRenderer.h>
 #include <Prey/CrySystem/ISystem.h>
 #include <Prey/RenderDll/Common/Textures/Texture.h>
@@ -584,22 +586,34 @@ void Coop3dNametagRenderer::RenderOnRenderThread()
         m_zH.store(0, std::memory_order_relaxed);
     }
 
-    // Prefer render-thread camera matrices so projection and $ZTarget frame match exactly.
+    // Build view & projection cleanly from render-thread CCamera (m_CameraProjMatrix is View*Proj combined!).
     float activeView[16];
     float activeProj[16];
     std::memcpy(activeView, frame.viewMatrix, sizeof(activeView));
     std::memcpy(activeProj, frame.projMatrix, sizeof(activeProj));
     float activeFarPlane = std::max(1.0f, frame.farPlane);
     bool useRtCam = false;
-    if (std::fabs(pRend->m_CameraProjMatrix(0, 0)) > 1e-4f &&
-        std::fabs(pRend->m_CameraProjMatrix(1, 1)) > 1e-4f)
     {
-        std::memcpy(activeView, pRend->m_CameraMatrix.GetData(), sizeof(activeView));
-        std::memcpy(activeProj, pRend->m_CameraProjMatrix.GetData(), sizeof(activeProj));
-        const float rtFar = pRend->GetCamera().GetFarPlane();
-        if (rtFar > 1.0f)
+        const CCamera& rtCam = pRend->GetCamera();
+        const float rtNear = rtCam.GetNearPlane();
+        const float rtFar = rtCam.GetFarPlane();
+        const float rtFov = rtCam.GetFov();
+        const float rtAspect = rtCam.GetProjRatio();
+        if (rtFar > 1.0f && rtNear > 0.0f && rtFov > 0.05f && rtFov < 3.0f && rtAspect > 0.2f)
+        {
+            const Vec3 rtPos = rtCam.GetPosition();
+            const Matrix34& rtM = rtCam.GetMatrix();
+            const Vec3 rtForward = rtM.GetColumn1().GetNormalizedSafe(Vec3(0.0f, 1.0f, 0.0f));
+            const Vec3 rtUp = rtM.GetColumn2().GetNormalizedSafe(Vec3(0.0f, 0.0f, 1.0f));
+            Matrix44A viewMat;
+            Matrix44A projMat;
+            mathMatrixLookAt(&viewMat, rtPos, rtPos + rtForward, rtUp);
+            mathMatrixPerspectiveFov(&projMat, rtFov, rtAspect, rtNear, rtFar);
+            std::memcpy(activeView, viewMat.GetData(), sizeof(activeView));
+            std::memcpy(activeProj, projMat.GetData(), sizeof(activeProj));
             activeFarPlane = rtFar;
-        useRtCam = true;
+            useRtCam = true;
+        }
     }
     m_useRtCam.store(useRtCam ? 1u : 0u, std::memory_order_relaxed);
 
@@ -610,6 +624,8 @@ void Coop3dNametagRenderer::RenderOnRenderThread()
         m_probeZCenter.store(-1.0f, std::memory_order_relaxed);
         m_probeZQuad.store(-1.0f, std::memory_order_relaxed);
         m_probeQuadDepthMeters.store(-1.0f, std::memory_order_relaxed);
+        m_probeQuadUvX.store(-1.0f, std::memory_order_relaxed);
+        m_probeQuadUvY.store(-1.0f, std::memory_order_relaxed);
         m_probeZFmt.store(0u, std::memory_order_relaxed);
 
         ID3D11Resource* zRes = nullptr;
@@ -674,6 +690,8 @@ void Coop3dNametagRenderer::RenderOnRenderThread()
                         const float ndcY = clipPos[1] / clipPos[3];
                         const float uvX = ndcX * 0.5f + 0.5f;
                         const float uvY = 0.5f - ndcY * 0.5f;
+                        m_probeQuadUvX.store(uvX, std::memory_order_relaxed);
+                        m_probeQuadUvY.store(uvY, std::memory_order_relaxed);
                         if (uvX >= 0.0f && uvX <= 1.0f && uvY >= 0.0f && uvY <= 1.0f)
                         {
                             const UINT qx = static_cast<UINT>(uvX * static_cast<float>(zDesc.Width));
@@ -858,6 +876,7 @@ std::string Coop3dNametagRenderer::GetStatsSummary() const
         << " zQuad=" << m_probeZQuad.load(std::memory_order_relaxed)
         << std::setprecision(2)
         << " quadDepthM=" << m_probeQuadDepthMeters.load(std::memory_order_relaxed)
+        << " quadUv=" << m_probeQuadUvX.load(std::memory_order_relaxed) << "," << m_probeQuadUvY.load(std::memory_order_relaxed)
         << " lastError=" << err;
     return oss.str();
 }

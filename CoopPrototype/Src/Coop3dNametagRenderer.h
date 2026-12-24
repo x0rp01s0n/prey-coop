@@ -109,6 +109,8 @@ private:
     std::atomic<float> m_probeZCenter{-1.0f};
     std::atomic<float> m_probeZQuad{-1.0f};
     std::atomic<float> m_probeQuadDepthMeters{-1.0f};
+    std::atomic<float> m_probeQuadUvX{-1.0f};
+    std::atomic<float> m_probeQuadUvY{-1.0f};
     std::atomic<uint32_t> m_probeZFmt{0};
     mutable std::mutex m_errMutex;
     std::string m_lastError = "none";
