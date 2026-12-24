@@ -325,6 +325,7 @@ inline const uint8_t* GetFallbackGlyph5x7(char c)
     static constexpr uint8_t kRBracket[7] = { 0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E };
     static constexpr uint8_t kPercent[7] = { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 };
     static constexpr uint8_t kColon[7] = { 0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0 };
+    static constexpr uint8_t kPlus[7] = { 0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00 };
 
     if (c >= 'A' && c <= 'Z')
         return kUpper[c - 'A'];
@@ -346,6 +347,8 @@ inline const uint8_t* GetFallbackGlyph5x7(char c)
         return kPercent;
     if (c == ':')
         return kColon;
+    if (c == '+')
+        return kPlus;
     return kBlank;
 }
 
@@ -753,24 +756,26 @@ inline void RasterizeNametagRgba8(
     constexpr int kLineY = 50;
     FillRect(outRgba, static_cast<int>(kPadX), kLineY, static_cast<int>(kRightX), kLineY + 2, colHairline);
 
-    // 3. Collect up to 4 active real Prey HUD status badges in priority order
-    constexpr size_t kMaxDisplayedBadges = 4;
-    std::array<uint32_t, kMaxDisplayedBadges> activeBadgeBits{};
-    size_t badgeCount = 0;
+    // 3. Collect all active real Prey HUD status badges in priority order
+    std::array<uint32_t, CoopPreyUiIcons::kStatusBadgeIconCount> activeBadgeBits{};
+    size_t totalActiveCount = 0;
     for (const CoopPreyUiIcons::StatusBadgeIconEntry& entry : CoopPreyUiIcons::kStatusBadgeIconEntries)
     {
-        if ((in.statusBadgesMask & entry.flag) != 0)
-        {
-            activeBadgeBits[badgeCount++] = entry.bitIndex;
-            if (badgeCount >= kMaxDisplayedBadges)
-                break;
-        }
+        if ((in.statusBadgesMask & entry.flag) != 0 && totalActiveCount < activeBadgeBits.size())
+            activeBadgeBits[totalActiveCount++] = entry.bitIndex;
     }
-    const float badgeSize = badgeCount >= 4 ? 30.0f : 34.0f;
-    constexpr float kBadgeGap = 6.0f;
-    const float badgeAreaW = badgeCount > 0
-        ? (static_cast<float>(badgeCount) * badgeSize + static_cast<float>(badgeCount - 1) * kBadgeGap + 14.0f)
+    const bool useTwoRows = totalActiveCount >= 4;
+    const size_t badgeCols = useTwoRows ? 3u : totalActiveCount;
+    const size_t badgeRows = totalActiveCount == 0 ? 0u : (useTwoRows ? 2u : 1u);
+    const float badgeSize = useTwoRows ? 26.0f : 34.0f;
+    const float badgeGap = useTwoRows ? 4.0f : 6.0f;
+    const float badgeGridW = badgeCols > 0
+        ? (static_cast<float>(badgeCols) * badgeSize + static_cast<float>(badgeCols - 1) * badgeGap)
         : 0.0f;
+    const float badgeGridH = badgeRows > 0
+        ? (static_cast<float>(badgeRows) * badgeSize + static_cast<float>(badgeRows - 1) * badgeGap)
+        : 0.0f;
+    const float badgeAreaW = totalActiveCount > 0 ? (badgeGridW + 14.0f) : 0.0f;
 
     // 4. Three slanted Prey-HUD bars in exact user-labeled order:
     //    Top = Health (steel-blue, coral-red when low, amber when downed)
@@ -812,14 +817,21 @@ inline void RasterizeNametagRgba8(
 
     const float barsTotalH = barY - barsTop;
 
-    // 5. Right-side real Prey status icon badges (from CryPak icon_status_*.dds)
-    if (badgeCount > 0)
+    // 5. Right-side real Prey status icon badges (1x1..3, 2x3 for 4..6, 5 icons + "+N" for 7+)
+    if (totalActiveCount > 0)
     {
-        float bx = barsLeft + barsW + kBarSlant + 14.0f;
-        const float by = barsTop + (barsTotalH - badgeSize) * 0.5f;
-        for (size_t i = 0; i < badgeCount; ++i)
+        const float gridLeft = barsLeft + barsW + kBarSlant + 14.0f;
+        const float gridTop = barsTop + (barsTotalH - badgeGridH) * 0.5f;
+        const bool hasOverflow = totalActiveCount > 6;
+        const size_t drawIconCount = hasOverflow ? 5u : totalActiveCount;
+
+        for (size_t slot = 0; slot < drawIconCount; ++slot)
         {
-            const uint32_t bit = activeBadgeBits[i];
+            const size_t row = useTwoRows ? (slot / 3u) : 0u;
+            const size_t col = useTwoRows ? (slot % 3u) : slot;
+            const float bx = gridLeft + static_cast<float>(col) * (badgeSize + badgeGap);
+            const float by = gridTop + static_cast<float>(row) * (badgeSize + badgeGap);
+            const uint32_t bit = activeBadgeBits[slot];
             const IconBitmap* bmp = (icons && bit < icons->statusIcons.size() && icons->statusIcons[bit].valid())
                 ? &icons->statusIcons[bit]
                 : nullptr;
@@ -839,9 +851,22 @@ inline void RasterizeNametagRgba8(
                     fallbackBg = Rgba{ 46, 156, 76, 242 };
                 else if (bit == 17 || bit == 18)
                     fallbackBg = Rgba{ 120, 72, 164, 242 };
-                FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 5.0f, fallbackBg);
+                FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 4.0f, fallbackBg);
             }
-            bx += badgeSize + kBadgeGap;
+        }
+
+        if (hasOverflow)
+        {
+            const float bx = gridLeft + 2.0f * (badgeSize + badgeGap);
+            const float by = gridTop + 1.0f * (badgeSize + badgeGap);
+            FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 4.0f, Rgba{ 168, 198, 212, 180 });
+            FillRoundedRect(outRgba, bx + 1.2f, by + 1.2f, bx + badgeSize - 1.2f, by + badgeSize - 1.2f, 3.2f, Rgba{ 28, 36, 46, 238 });
+            const std::string ovText = "+" + std::to_string(totalActiveCount - 5u);
+            const float ovPx = ovText.size() >= 3 ? 11.0f : 14.0f;
+            const float ovW = MeasureText(ovText, ovPx, atlas);
+            const float ovX = bx + (badgeSize - ovW) * 0.5f;
+            const float ovY = by + (badgeSize - ovPx) * 0.5f;
+            DrawText(outRgba, ovX, ovY, ovPx, colWhite, ovText, atlas);
         }
     }
 

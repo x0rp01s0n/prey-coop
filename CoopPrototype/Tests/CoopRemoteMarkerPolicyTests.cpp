@@ -246,6 +246,27 @@ int main()
                 if (sample(x, y)[3] > 200 && sample(x, y)[1] > 200 && sample(x, y)[0] < 80)
                     ++greenStatusPixels;
         assert(greenStatusPixels > 400);
+
+        // Verify 2-row 2x3 wrapping + "+N" overflow pill for 8 active badges (0xFFu)
+        ri.statusBadgesMask = 0xFFu;
+        Coop3dNametagRaster::RasterizeNametagRgba8(ri, nullptr, rgba, &icons);
+        int topRowPx = 0;
+        int botRowPx = 0;
+        int overflowPillPx = 0;
+        for (int y = 61; y < 87; ++y)
+            for (int x = 408; x < 496; ++x)
+                if (sample(x, y)[3] > 200) ++topRowPx;
+        for (int y = 91; y < 117; ++y)
+            for (int x = 408; x < 496; ++x)
+                if (sample(x, y)[3] > 200) ++botRowPx;
+        // Slot 5 (row 1, col 2) contains dark slate overflow pill + white "+3"
+        for (int y = 91; y < 117; ++y)
+            for (int x = 468; x < 496; ++x)
+                if (sample(x, y)[3] > 200 && sample(x, y)[0] > 200 && sample(x, y)[1] > 200 && sample(x, y)[2] > 200)
+                    ++overflowPillPx;
+        assert(topRowPx > 1200);
+        assert(botRowPx > 1200);
+        assert(overflowPillPx > 15);
     }
 
     // 13. DXT5 DDS decoder & CropToOpaqueBounds unit tests
