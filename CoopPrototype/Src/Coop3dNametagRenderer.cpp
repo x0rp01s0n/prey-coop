@@ -4,13 +4,14 @@
 #include <algorithm>
 #include <cstring>
 
-#include <d3d11.h>
-#include <d3dcompiler.h>
-
+#include <Prey/CryCore/Platform/CryWindows.h>
 #include <Prey/CryRenderer/IRenderer.h>
 #include <Prey/CrySystem/ISystem.h>
 #include <Prey/RenderDll/Common/Textures/Texture.h>
 #include <Prey/RenderDll/XRenderD3D9/DriverD3D.h>
+
+#include <d3d11.h>
+#include <d3dcompiler.h>
 
 namespace
 {
