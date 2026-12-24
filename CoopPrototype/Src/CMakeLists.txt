@@ -37,6 +37,9 @@ set(SOURCE_FILES
 	CoopPortraits.cpp
 	CoopPortraitAssets.generated.h
 	CoopHudPostFx.cpp
+	Coop3dNametagRaster.h
+	Coop3dNametagRenderer.cpp
+	Coop3dNametagRenderer.h
 	CoopHazardSync.cpp
 	CoopDialogueSync.cpp
 	CoopDialogueWire.h
@@ -132,6 +135,8 @@ endif()
 target_link_libraries(${MOD_NAME}
 	CommonMod
 	coopnet
+	d3d11
+	d3dcompiler
 	ole32
 	shell32
 	winhttp

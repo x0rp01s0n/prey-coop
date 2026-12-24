@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "CoopProtocol.h"
+#include "Coop3dNametagRenderer.h"
 #include "CoopDialogueWire.h"
 #include "CoopPlayerStateStore.h"
 #include "CoopSharedDropDelivery.h"
@@ -924,6 +925,8 @@ private:
     private:
         int GetChairRenderListenerFlags() override;
         void EndFrame() override;
+        void RT_EndFrame() override;
+        void RT_ShutdownRenderer() override;
 
         ModMain* m_owner = nullptr;
     };
@@ -1515,6 +1518,8 @@ private:
         bool vitalsValid = false;
         bool armorVisible = false;
         bool psiVisible = false;
+        uint16_t neuromodsUsed = 0;
+        uint8_t statusBadgesMask = 0;
         float nameplateAlpha = 0.0f;
         bool nameplateLastOccluded = false;
         bool nameplateLastInFront = false;
@@ -1524,6 +1529,7 @@ private:
         float nameplateLastRectTop = 0.0f;
         float nameplateLastRectRight = 0.0f;
         float nameplateLastRectBottom = 0.0f;
+        uint64_t nameplateContentKey = 0;
         EntityEffects::CEffectsController muzzleEffects;
         EntityId muzzleEffectEntityId = INVALID_ENTITYID;
         std::vector<unsigned> muzzleEffectIds;
@@ -5339,6 +5345,7 @@ private:
     std::unique_ptr<SystemEventListener> m_systemEventListener;
     std::unique_ptr<CoopEntitySystemSink> m_entitySystemSink;
     CoopRenderListener m_coopRenderListener;
+    Coop3dNametagRenderer m_nametagRenderer;
     CoopAreaStateJournal m_areaStateJournal;
     CoopAreaObjectJournal m_areaObjectJournal;
     CoopAreaObjectJournal m_hostLiveShadowAreaObjectJournal;

@@ -1,9 +1,11 @@
 #include "CoopRemoteMarkerPolicy.h"
+#include "Coop3dNametagRaster.h"
 
 #include <cassert>
 #include <cmath>
 #include <iostream>
 #include <limits>
+#include <vector>
 
 using namespace CoopRemoteMarkerPolicy;
 
@@ -148,6 +150,76 @@ int main()
     assert(IsLowHealthRatio(0.24f, false));
     assert(!IsLowHealthRatio(0.26f, false));
     assert(IsLowHealthRatio(1.0f, true));
+
+    // 11. True 3D world-space billboard constants & alpha
+    assert(Approx(ResolveWorldBillboardHeightMeters(true, false, false), kWorldDownedHeightMeters));
+    assert(Approx(ResolveWorldBillboardHeightMeters(false, true, false), kWorldCrawlHeightMeters));
+    assert(Approx(ResolveWorldBillboardHeightMeters(false, false, true), kWorldCrouchHeightMeters));
+    assert(Approx(ResolveWorldBillboardHeightMeters(false, false, false), kWorldStandingHeightMeters));
+    assert(Approx(ComputeWorldBillboardAlpha(0.2f, false), 0.0f));
+    assert(ComputeWorldBillboardAlpha(0.7f, false) > 0.4f && ComputeWorldBillboardAlpha(0.7f, false) < 0.7f);
+    assert(Approx(ComputeWorldBillboardAlpha(5.0f, false), 1.0f));
+    assert(ComputeWorldBillboardAlpha(27.0f, false) > 0.4f && ComputeWorldBillboardAlpha(27.0f, false) < 0.6f);
+    assert(Approx(ComputeWorldBillboardAlpha(35.0f, false), 0.0f));
+    assert(ComputeWorldBillboardAlpha(50.0f, true) >= kDownedMinAlpha);
+    assert(Approx(ComputeWorldBillboardAlpha(85.0f, true), 0.0f));
+
+    // 12. CPU 3D nametag texture rasterizer (exact mockup layout & transparent background)
+    {
+        Coop3dNametagRaster::NametagRasterInput ri;
+        ri.name = "0234_00_L234";
+        ri.distanceMeters = 8;
+        ri.neuromodsUsed = 34;
+        ri.showNeuromods = true;
+        ri.healthRatio = 0.65f;
+        ri.showShield = true;
+        ri.shieldRatio = 0.78f;
+        ri.showPsi = true;
+        ri.psiRatio = 0.42f;
+        ri.hasRadiation = true;
+        ri.hasTrauma = true;
+
+        const uint64_t k1 = Coop3dNametagRaster::BuildNametagContentKey(ri);
+        const uint64_t k2 = Coop3dNametagRaster::BuildNametagContentKey(ri);
+        assert(k1 == k2);
+        ri.distanceMeters = 9;
+        assert(Coop3dNametagRaster::BuildNametagContentKey(ri) != k1);
+        ri.distanceMeters = 8;
+
+        std::vector<uint8_t> rgba;
+        Coop3dNametagRaster::RasterizeNametagRgba8(ri, nullptr, rgba);
+        assert(rgba.size() == static_cast<size_t>(Coop3dNametagRaster::kNametagTexWidth) *
+            static_cast<size_t>(Coop3dNametagRaster::kNametagTexHeight) * 4u);
+
+        // Corner pixels must stay fully transparent (borderless floating quad)
+        assert(rgba[3] == 0);
+        assert(rgba[(Coop3dNametagRaster::kNametagTexWidth - 1) * 4 + 3] == 0);
+
+        // Sample exact bar order: top=health(blue), middle=shield(silver), bottom=psikraft(purple)
+        auto sample = [&](int x, int y) -> const uint8_t*
+        {
+            return &rgba[(static_cast<size_t>(y) * Coop3dNametagRaster::kNametagTexWidth + static_cast<size_t>(x)) * 4u];
+        };
+        const uint8_t* hpPx = sample(80, 69);     // top bar (blue: b > r)
+        const uint8_t* shPx = sample(80, 90);     // middle bar (silver/white: high r,g,b)
+        const uint8_t* psPx = sample(80, 110);    // bottom bar (purple: r,b > g)
+        assert(hpPx[3] > 200 && hpPx[2] > hpPx[0] + 40);
+        assert(shPx[3] > 200 && shPx[0] > 180 && shPx[1] > 180 && shPx[2] > 180);
+        assert(psPx[3] > 200 && psPx[0] > psPx[1] + 20 && psPx[2] > psPx[1] + 40);
+
+        // Verify non-empty header text, status badges, and hollow cyan bottom triangle
+        int opaqueHeader = 0;
+        for (int y = 8; y < 40; ++y)
+            for (int x = 16; x < 490; ++x)
+                if (sample(x, y)[3] > 150) ++opaqueHeader;
+        assert(opaqueHeader > 400);
+
+        int cyanTriPixels = 0;
+        for (int y = 126; y < 152; ++y)
+            for (int x = 235; x < 277; ++x)
+                if (sample(x, y)[3] > 180 && sample(x, y)[2] > 180) ++cyanTriPixels;
+        assert(cyanTriPixels > 60);
+    }
 
     std::cout << "CoopRemoteMarkerPolicyTests: ALL PASS\n";
     return 0;

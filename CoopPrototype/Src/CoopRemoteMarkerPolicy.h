@@ -20,6 +20,54 @@ constexpr float kDownedMinAlpha = 0.85f;
 constexpr float kAlphaFadeRatePerSecond = 14.0f;
 constexpr float kViewportClipMarginPixels = 80.0f;
 
+// True 3D physical world-space billboard dimensions (exact 512:176 aspect ratio).
+constexpr float kWorldBillboardWidthMeters = 0.86f;
+constexpr float kWorldBillboardHeightMeters = 0.295f;
+constexpr float kWorldStandingHeightMeters = 2.12f;
+constexpr float kWorldCrouchHeightMeters = 1.48f;
+constexpr float kWorldCrawlHeightMeters = 1.12f;
+constexpr float kWorldDownedHeightMeters = 0.98f;
+constexpr float kWorldFadeStartMeters = 22.0f;
+constexpr float kWorldFadeEndMeters = 32.0f;
+constexpr float kWorldNearFadeStartMeters = 0.45f;
+constexpr float kWorldNearFadeEndMeters = 0.90f;
+
+inline float ResolveWorldBillboardHeightMeters(bool downed, bool crawl, bool crouch)
+{
+    if (downed)
+        return kWorldDownedHeightMeters;
+    if (crawl)
+        return kWorldCrawlHeightMeters;
+    if (crouch)
+        return kWorldCrouchHeightMeters;
+    return kWorldStandingHeightMeters;
+}
+
+inline float ComputeWorldBillboardAlpha(float distanceMeters, bool downed)
+{
+    if (!std::isfinite(distanceMeters) || distanceMeters <= 0.0f)
+        return 0.0f;
+    if (distanceMeters <= kWorldNearFadeStartMeters)
+        return 0.0f;
+    float nearFade = 1.0f;
+    if (distanceMeters < kWorldNearFadeEndMeters)
+        nearFade = (distanceMeters - kWorldNearFadeStartMeters) / (kWorldNearFadeEndMeters - kWorldNearFadeStartMeters);
+
+    if (downed)
+    {
+        if (distanceMeters > kDownedMaxMeters)
+            return 0.0f;
+        const float t = std::clamp(distanceMeters / kDownedMaxMeters, 0.0f, 1.0f);
+        return nearFade * std::max(kDownedMinAlpha, 1.0f - t * (1.0f - kDownedMinAlpha));
+    }
+
+    if (distanceMeters <= kWorldFadeStartMeters)
+        return nearFade;
+    if (distanceMeters < kWorldFadeEndMeters)
+        return nearFade * (1.0f - (distanceMeters - kWorldFadeStartMeters) / (kWorldFadeEndMeters - kWorldFadeStartMeters));
+    return 0.0f;
+}
+
 struct RemoteBillboardScreenRect
 {
     float left = 0.0f;

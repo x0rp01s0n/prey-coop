@@ -8042,13 +8042,28 @@ private:
 
 int ModMain::CoopRenderListener::GetChairRenderListenerFlags()
 {
-    return eCRF_EndFrame;
+    int flags = eCRF_RT_EndFrame | eCRF_RT_Shutdown;
+    if (EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME"))
+        flags |= eCRF_EndFrame;
+    return flags;
 }
 
 void ModMain::CoopRenderListener::EndFrame()
 {
     if (m_owner)
         m_owner->OnCoopRenderEndFrame();
+}
+
+void ModMain::CoopRenderListener::RT_EndFrame()
+{
+    if (m_owner)
+        m_owner->m_nametagRenderer.RenderOnRenderThread();
+}
+
+void ModMain::CoopRenderListener::RT_ShutdownRenderer()
+{
+    if (m_owner)
+        m_owner->m_nametagRenderer.ShutdownOnRenderThread();
 }
 
 ModMain::~ModMain()
@@ -34371,12 +34386,6 @@ void ModMain::RegisterCoopRenderListener()
     if (m_coopRenderListenerRegistered)
         return;
 
-    if (!EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME"))
-    {
-        m_uiDebugStatus = "coop render listener disabled: using main update hud draw";
-        return;
-    }
-
     m_coopRenderListener.SetOwner(this);
     if (!gCL || !gCL->pRender)
     {
@@ -34386,7 +34395,9 @@ void ModMain::RegisterCoopRenderListener()
 
     gCL->pRender->AddListener(&m_coopRenderListener);
     m_coopRenderListenerRegistered = true;
-    m_uiDebugStatus = "coop render listener registered";
+    m_uiDebugStatus = EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME")
+        ? "coop render listener registered (3d nametags + nullui)"
+        : "coop render listener registered (3d nametags)";
 }
 
 void ModMain::UnregisterCoopRenderListener()
@@ -34403,6 +34414,9 @@ void ModMain::UnregisterCoopRenderListener()
 
 void ModMain::OnCoopRenderEndFrame()
 {
+    if (!EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME"))
+        return;
+
     CoopPtrHygiene::Tick();
     ++m_coopRenderEndFrameCalls;
 
@@ -59115,6 +59129,41 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
                     packet.flags |= CoopProtocol::kPlayerPoseFlagPsiVisible;
             }
         }
+
+        int localNeuromodsUsed = 0;
+        ArkAbilityComponent& abilityComponent = vitalsPlayer->m_playerComponent.GetAbilityComponent();
+        if (TryGuardedCall(
+                "build local pose GetNumNeuromodsUsed",
+                [&abilityComponent]() { return abilityComponent.GetNumNeuromodsUsed(); },
+                localNeuromodsUsed,
+                nullptr))
+        {
+            packet.neuromodsUsed = static_cast<uint16_t>(std::clamp(localNeuromodsUsed, 0, 65535));
+        }
+
+        uint8_t badgesMask = 0;
+        float radPercent = 0.0f;
+        ArkPlayerRadiationComponent& radiation = vitalsPlayer->m_playerComponent.GetRadiationComponent();
+        const bool radOk = TryGuardedCall(
+            "build local pose GetRadiationPercent",
+            [&radiation]() { return radiation.GetRadiationPercent(); },
+            radPercent,
+            nullptr);
+        if ((radOk && radPercent > 0.01f) || static_cast<int>(radiation.m_currentLevel) > 0)
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeRadiation;
+
+        std::vector<uint64_t> harmfulTraumas;
+        ArkPlayerStatusComponent& statusComponent = vitalsPlayer->m_playerComponent.GetStatusComponent();
+        if (TryGuardedCall(
+                "build local pose GetActiveHarmfulMedicalTraumas",
+                [&statusComponent]() { return statusComponent.GetActiveHarmfulMedicalTraumas(); },
+                harmfulTraumas,
+                nullptr) &&
+            !harmfulTraumas.empty())
+        {
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeTrauma;
+        }
+        packet.statusBadgesMask = badgesMask;
     }
 
     return true;
@@ -77840,6 +77889,8 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
                     targetPeer.armorVisible = (posePacket.flags & CoopProtocol::kPlayerPoseFlagArmorVisible) != 0;
                     targetPeer.psiVisible = (posePacket.flags & CoopProtocol::kPlayerPoseFlagPsiVisible) != 0;
                 }
+                targetPeer.neuromodsUsed = posePacket.neuromodsUsed;
+                targetPeer.statusBadgesMask = posePacket.statusBadgesMask;
             };
             if (packet.sourceAccountToken != m_primaryRemotePeerToken)
             {

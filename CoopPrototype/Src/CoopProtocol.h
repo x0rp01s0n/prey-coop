@@ -50,6 +50,8 @@ constexpr uint32_t kPlayerPoseFlagZeroG = 1u << 27;
 constexpr uint32_t kPlayerPoseFlagVitalsValid = 1u << 28;
 constexpr uint32_t kPlayerPoseFlagPsiVisible = 1u << 29;
 constexpr uint32_t kPlayerPoseFlagArmorVisible = 1u << 30;
+constexpr uint8_t kPlayerPoseStatusBadgeRadiation = 1u << 0;
+constexpr uint8_t kPlayerPoseStatusBadgeTrauma = 1u << 1;
 constexpr uint32_t kPlayerPoseWeaponClassPistol = 1u;
 constexpr uint32_t kPlayerPoseWeaponClassShotgun = 2u;
 constexpr uint32_t kPlayerPoseWeaponClassWrench = 3u;
@@ -628,6 +630,8 @@ struct PlayerPosePacket
     uint16_t maxArmorTenths = 0;
     uint16_t psiTenths = 0;
     uint16_t maxPsiTenths = 0;
+    uint16_t neuromodsUsed = 0;
+    uint8_t statusBadgesMask = 0;
     char mimicModelPath[kMimicModelPathSize] = {};
 };
 

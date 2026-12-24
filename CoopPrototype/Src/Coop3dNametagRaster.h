@@ -1,0 +1,699 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace Coop3dNametagRaster
+{
+constexpr int kNametagTexWidth = 512;
+constexpr int kNametagTexHeight = 176;
+
+struct NametagRasterInput
+{
+    std::string name;
+    int distanceMeters = 0;
+    uint16_t neuromodsUsed = 0;
+    bool showNeuromods = false;
+    float healthRatio = 1.0f;
+    bool showShield = false;
+    float shieldRatio = 0.0f;
+    bool showPsi = false;
+    float psiRatio = 0.0f;
+    bool lowHealth = false;
+    bool downed = false;
+    bool hasRadiation = false;
+    bool hasTrauma = false;
+    std::string reviveFooter;
+    float reviveProgress = 0.0f;
+};
+
+struct GlyphInfo
+{
+    bool valid = false;
+    float u0 = 0.0f;
+    float v0 = 0.0f;
+    float u1 = 0.0f;
+    float v1 = 0.0f;
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float advanceX = 0.0f;
+};
+
+struct GlyphAtlasView
+{
+    const uint8_t* alphaPixels = nullptr; // optional single-channel alpha atlas
+    const uint8_t* rgbaPixels = nullptr;  // optional RGBA8 atlas (uses alpha channel)
+    int width = 0;
+    int height = 0;
+    float fontPixelSize = 18.0f;
+    float ascent = 14.0f;
+    void* userData = nullptr;
+    GlyphInfo (*findGlyph)(void* userData, uint32_t codepoint) = nullptr;
+};
+
+namespace detail
+{
+struct Rgba
+{
+    uint8_t r = 0;
+    uint8_t g = 0;
+    uint8_t b = 0;
+    uint8_t a = 0;
+};
+
+inline void BlendPixel(std::vector<uint8_t>& buf, int x, int y, Rgba src, float coverage)
+{
+    if (x < 0 || x >= kNametagTexWidth || y < 0 || y >= kNametagTexHeight || coverage <= 0.001f)
+        return;
+    const float sa = (static_cast<float>(src.a) / 255.0f) * std::clamp(coverage, 0.0f, 1.0f);
+    if (sa <= 0.001f)
+        return;
+
+    const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(kNametagTexWidth) + static_cast<size_t>(x)) * 4u;
+    const float dr = static_cast<float>(buf[idx + 0]) / 255.0f;
+    const float dg = static_cast<float>(buf[idx + 1]) / 255.0f;
+    const float db = static_cast<float>(buf[idx + 2]) / 255.0f;
+    const float da = static_cast<float>(buf[idx + 3]) / 255.0f;
+
+    const float sr = static_cast<float>(src.r) / 255.0f;
+    const float sg = static_cast<float>(src.g) / 255.0f;
+    const float sb = static_cast<float>(src.b) / 255.0f;
+
+    const float oa = sa + da * (1.0f - sa);
+    if (oa <= 0.0001f)
+        return;
+    const float or_ = (sr * sa + dr * da * (1.0f - sa)) / oa;
+    const float og_ = (sg * sa + dg * da * (1.0f - sa)) / oa;
+    const float ob_ = (sb * sa + db * da * (1.0f - sa)) / oa;
+
+    buf[idx + 0] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(or_ * 255.0f)), 0, 255));
+    buf[idx + 1] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(og_ * 255.0f)), 0, 255));
+    buf[idx + 2] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(ob_ * 255.0f)), 0, 255));
+    buf[idx + 3] = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(oa * 255.0f)), 0, 255));
+}
+
+inline void FillRect(std::vector<uint8_t>& buf, int x0, int y0, int x1, int y1, Rgba col)
+{
+    const int lx = std::max(0, x0);
+    const int rx = std::min(kNametagTexWidth, x1);
+    const int ty = std::max(0, y0);
+    const int by = std::min(kNametagTexHeight, y1);
+    for (int y = ty; y < by; ++y)
+        for (int x = lx; x < rx; ++x)
+            BlendPixel(buf, x, y, col, 1.0f);
+}
+
+inline void FillRoundedRect(std::vector<uint8_t>& buf, float x0, float y0, float x1, float y1, float radius, Rgba col)
+{
+    const int lx = std::max(0, static_cast<int>(std::floor(x0 - 1.0f)));
+    const int rx = std::min(kNametagTexWidth, static_cast<int>(std::ceil(x1 + 1.0f)));
+    const int ty = std::max(0, static_cast<int>(std::floor(y0 - 1.0f)));
+    const int by = std::min(kNametagTexHeight, static_cast<int>(std::ceil(y1 + 1.0f)));
+    const float cx = (x0 + x1) * 0.5f;
+    const float cy = (y0 + y1) * 0.5f;
+    const float hx = std::max(0.0f, (x1 - x0) * 0.5f - radius);
+    const float hy = std::max(0.0f, (y1 - y0) * 0.5f - radius);
+
+    for (int y = ty; y < by; ++y)
+    {
+        for (int x = lx; x < rx; ++x)
+        {
+            const float dx = std::fabs(static_cast<float>(x) + 0.5f - cx) - hx;
+            const float dy = std::fabs(static_cast<float>(y) + 0.5f - cy) - hy;
+            const float ox = std::max(dx, 0.0f);
+            const float oy = std::max(dy, 0.0f);
+            const float sd = std::sqrt(ox * ox + oy * oy) + std::min(std::max(dx, dy), 0.0f) - radius;
+            const float cov = std::clamp(0.5f - sd, 0.0f, 1.0f);
+            if (cov > 0.0f)
+                BlendPixel(buf, x, y, col, cov);
+        }
+    }
+}
+
+inline void FillSlantedBar(std::vector<uint8_t>& buf, float leftX, float topY, float width, float height, float slant, Rgba col)
+{
+    if (width <= 0.1f || height <= 0.1f)
+        return;
+    const int ty = std::max(0, static_cast<int>(std::floor(topY)));
+    const int by = std::min(kNametagTexHeight, static_cast<int>(std::ceil(topY + height)));
+    for (int y = ty; y < by; ++y)
+    {
+        const float py = static_cast<float>(y) + 0.5f;
+        const float t = std::clamp((py - topY) / height, 0.0f, 1.0f);
+        const float rowYCov = std::clamp(std::min(py - topY, (topY + height) - py) + 0.5f, 0.0f, 1.0f);
+        const float rowL = leftX + slant * (1.0f - t);
+        const float rowR = rowL + width;
+        const int lx = std::max(0, static_cast<int>(std::floor(rowL - 1.0f)));
+        const int rx = std::min(kNametagTexWidth, static_cast<int>(std::ceil(rowR + 1.0f)));
+        for (int x = lx; x < rx; ++x)
+        {
+            const float px = static_cast<float>(x) + 0.5f;
+            const float covX = std::clamp(std::min(px - rowL, rowR - px) + 0.5f, 0.0f, 1.0f);
+            const float cov = covX * rowYCov;
+            if (cov > 0.0f)
+                BlendPixel(buf, x, y, col, cov);
+        }
+    }
+}
+
+inline void FillCircle(std::vector<uint8_t>& buf, float cx, float cy, float r, Rgba col)
+{
+    const int lx = std::max(0, static_cast<int>(std::floor(cx - r - 1.5f)));
+    const int rx = std::min(kNametagTexWidth, static_cast<int>(std::ceil(cx + r + 1.5f)));
+    const int ty = std::max(0, static_cast<int>(std::floor(cy - r - 1.5f)));
+    const int by = std::min(kNametagTexHeight, static_cast<int>(std::ceil(cy + r + 1.5f)));
+    for (int y = ty; y < by; ++y)
+    {
+        for (int x = lx; x < rx; ++x)
+        {
+            const float d = std::hypot(static_cast<float>(x) + 0.5f - cx, static_cast<float>(y) + 0.5f - cy);
+            const float cov = std::clamp(r - d + 0.5f, 0.0f, 1.0f);
+            if (cov > 0.0f)
+                BlendPixel(buf, x, y, col, cov);
+        }
+    }
+}
+
+inline float DistToSegment(float px, float py, float ax, float ay, float bx, float by)
+{
+    const float vx = bx - ax;
+    const float vy = by - ay;
+    const float wx = px - ax;
+    const float wy = py - ay;
+    const float lenSq = vx * vx + vy * vy;
+    const float t = lenSq > 1e-6f ? std::clamp((wx * vx + wy * vy) / lenSq, 0.0f, 1.0f) : 0.0f;
+    return std::hypot(px - (ax + vx * t), py - (ay + vy * t));
+}
+
+inline void StrokeSegment(std::vector<uint8_t>& buf, float ax, float ay, float bx, float by, float thickness, Rgba col)
+{
+    const float pad = thickness * 0.5f + 1.5f;
+    const int lx = std::max(0, static_cast<int>(std::floor(std::min(ax, bx) - pad)));
+    const int rx = std::min(kNametagTexWidth, static_cast<int>(std::ceil(std::max(ax, bx) + pad)));
+    const int ty = std::max(0, static_cast<int>(std::floor(std::min(ay, by) - pad)));
+    const int by_ = std::min(kNametagTexHeight, static_cast<int>(std::ceil(std::max(ay, by) + pad)));
+    const float halfT = thickness * 0.5f;
+    for (int y = ty; y < by_; ++y)
+    {
+        for (int x = lx; x < rx; ++x)
+        {
+            const float d = DistToSegment(static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, ax, ay, bx, by);
+            const float cov = std::clamp(halfT - d + 0.6f, 0.0f, 1.0f);
+            if (cov > 0.0f)
+                BlendPixel(buf, x, y, col, cov);
+        }
+    }
+}
+
+inline void StrokeRegularHex(std::vector<uint8_t>& buf, float cx, float cy, float radius, float thickness, Rgba col)
+{
+    float vx[6], vy[6];
+    for (int i = 0; i < 6; ++i)
+    {
+        const float angle = static_cast<float>(i) * 1.04719755f - 1.57079633f;
+        vx[i] = cx + std::cos(angle) * radius;
+        vy[i] = cy + std::sin(angle) * radius;
+    }
+    for (int i = 0; i < 6; ++i)
+        StrokeSegment(buf, vx[i], vy[i], vx[(i + 1) % 6], vy[(i + 1) % 6], thickness, col);
+}
+
+inline void FillTriangle(std::vector<uint8_t>& buf, float ax, float ay, float bx, float by, float cx, float cy, Rgba col)
+{
+    const int lx = std::max(0, static_cast<int>(std::floor(std::min({ ax, bx, cx }) - 1.0f)));
+    const int rx = std::min(kNametagTexWidth, static_cast<int>(std::ceil(std::max({ ax, bx, cx }) + 1.0f)));
+    const int ty = std::max(0, static_cast<int>(std::floor(std::min({ ay, by, cy }) - 1.0f)));
+    const int by_ = std::min(kNametagTexHeight, static_cast<int>(std::ceil(std::max({ ay, by, cy }) + 1.0f)));
+    auto edge = [](float px, float py, float x0, float y0, float x1, float y1) -> float
+    {
+        return (px - x0) * (y1 - y0) - (py - y0) * (x1 - x0);
+    };
+    const float area = edge(cx, cy, ax, ay, bx, by);
+    if (std::fabs(area) < 1e-4f)
+        return;
+    const float sign = area > 0.0f ? 1.0f : -1.0f;
+    for (int y = ty; y < by_; ++y)
+    {
+        for (int x = lx; x < rx; ++x)
+        {
+            const float px = static_cast<float>(x) + 0.5f;
+            const float py = static_cast<float>(y) + 0.5f;
+            const float e0 = edge(px, py, ax, ay, bx, by) * sign;
+            const float e1 = edge(px, py, bx, by, cx, cy) * sign;
+            const float e2 = edge(px, py, cx, cy, ax, ay) * sign;
+            if (e0 >= 0.0f && e1 >= 0.0f && e2 >= 0.0f)
+                BlendPixel(buf, x, y, col, 1.0f);
+        }
+    }
+}
+
+// Compact crisp 5x7 ASCII bitmap fallback font (used when ImGui cleared its CPU atlas).
+inline const uint8_t* GetFallbackGlyph5x7(char c)
+{
+    static constexpr uint8_t kBlank[7] = { 0, 0, 0, 0, 0, 0, 0 };
+    static constexpr uint8_t kUpper[26][7] = {
+        { 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, // A
+        { 0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E }, // B
+        { 0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E }, // C
+        { 0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C }, // D
+        { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F }, // E
+        { 0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10 }, // F
+        { 0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F }, // G
+        { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 }, // H
+        { 0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E }, // I
+        { 0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C }, // J
+        { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 }, // K
+        { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F }, // L
+        { 0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11 }, // M
+        { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 }, // N
+        { 0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, // O
+        { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 }, // P
+        { 0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D }, // Q
+        { 0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11 }, // R
+        { 0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E }, // S
+        { 0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 }, // T
+        { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E }, // U
+        { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04 }, // V
+        { 0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11 }, // W
+        { 0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11 }, // X
+        { 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04 }, // Y
+        { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F }, // Z
+    };
+    static constexpr uint8_t kDigits[10][7] = {
+        { 0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E }, // 0
+        { 0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E }, // 1
+        { 0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F }, // 2
+        { 0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E }, // 3
+        { 0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02 }, // 4
+        { 0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E }, // 5
+        { 0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E }, // 6
+        { 0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 }, // 7
+        { 0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E }, // 8
+        { 0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C }, // 9
+    };
+    static constexpr uint8_t kUnderscore[7] = { 0, 0, 0, 0, 0, 0, 0x1F };
+    static constexpr uint8_t kDash[7] = { 0, 0, 0, 0x1F, 0, 0, 0 };
+    static constexpr uint8_t kDot[7] = { 0, 0, 0, 0, 0, 0x0C, 0x0C };
+    static constexpr uint8_t kLBracket[7] = { 0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E };
+    static constexpr uint8_t kRBracket[7] = { 0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E };
+    static constexpr uint8_t kPercent[7] = { 0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03 };
+    static constexpr uint8_t kColon[7] = { 0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0 };
+
+    if (c >= 'A' && c <= 'Z')
+        return kUpper[c - 'A'];
+    if (c >= 'a' && c <= 'z')
+        return kUpper[c - 'a'];
+    if (c >= '0' && c <= '9')
+        return kDigits[c - '0'];
+    if (c == '_')
+        return kUnderscore;
+    if (c == '-')
+        return kDash;
+    if (c == '.')
+        return kDot;
+    if (c == '[')
+        return kLBracket;
+    if (c == ']')
+        return kRBracket;
+    if (c == '%')
+        return kPercent;
+    if (c == ':')
+        return kColon;
+    return kBlank;
+}
+
+inline bool HasAtlasPixels(const GlyphAtlasView* atlas)
+{
+    return atlas && atlas->findGlyph && atlas->width > 0 && atlas->height > 0 &&
+        (atlas->alphaPixels != nullptr || atlas->rgbaPixels != nullptr) &&
+        atlas->fontPixelSize > 1.0f;
+}
+
+inline float SampleAtlasAlpha(const GlyphAtlasView& atlas, int sx, int sy)
+{
+    sx = std::clamp(sx, 0, atlas.width - 1);
+    sy = std::clamp(sy, 0, atlas.height - 1);
+    if (atlas.alphaPixels)
+        return static_cast<float>(atlas.alphaPixels[sy * atlas.width + sx]) / 255.0f;
+    if (atlas.rgbaPixels)
+        return static_cast<float>(atlas.rgbaPixels[(sy * atlas.width + sx) * 4 + 3]) / 255.0f;
+    return 0.0f;
+}
+
+inline float MeasureText(const std::string& text, float targetPx, const GlyphAtlasView* atlas)
+{
+    if (HasAtlasPixels(atlas))
+    {
+        const float scale = targetPx / atlas->fontPixelSize;
+        float w = 0.0f;
+        for (unsigned char ch : text)
+        {
+            const GlyphInfo g = atlas->findGlyph(atlas->userData, static_cast<uint32_t>(ch));
+            w += (g.valid ? g.advanceX : atlas->fontPixelSize * 0.45f) * scale;
+        }
+        return w;
+    }
+    const float cell = std::max(1.0f, targetPx / 7.0f);
+    return static_cast<float>(text.size()) * (6.0f * cell);
+}
+
+inline void DrawText(
+    std::vector<uint8_t>& buf,
+    float x,
+    float y,
+    float targetPx,
+    Rgba color,
+    const std::string& text,
+    const GlyphAtlasView* atlas)
+{
+    if (HasAtlasPixels(atlas))
+    {
+        const float scale = targetPx / atlas->fontPixelSize;
+        float cursorX = x;
+        for (unsigned char ch : text)
+        {
+            const GlyphInfo g = atlas->findGlyph(atlas->userData, static_cast<uint32_t>(ch));
+            if (!g.valid)
+            {
+                cursorX += atlas->fontPixelSize * 0.45f * scale;
+                continue;
+            }
+            const float dx0 = cursorX + g.x0 * scale;
+            const float dy0 = y + g.y0 * scale;
+            const float dx1 = cursorX + g.x1 * scale;
+            const float dy1 = y + g.y1 * scale;
+            const float dw = dx1 - dx0;
+            const float dh = dy1 - dy0;
+            if (dw > 0.25f && dh > 0.25f)
+            {
+                const int ix0 = std::max(0, static_cast<int>(std::floor(dx0)));
+                const int iy0 = std::max(0, static_cast<int>(std::floor(dy0)));
+                const int ix1 = std::min(kNametagTexWidth, static_cast<int>(std::ceil(dx1)));
+                const int iy1 = std::min(kNametagTexHeight, static_cast<int>(std::ceil(dy1)));
+                for (int py = iy0; py < iy1; ++py)
+                {
+                    const float tv = (static_cast<float>(py) + 0.5f - dy0) / dh;
+                    const float v = g.v0 + (g.v1 - g.v0) * std::clamp(tv, 0.0f, 1.0f);
+                    const float fy = v * static_cast<float>(atlas->height) - 0.5f;
+                    const int sy0 = static_cast<int>(std::floor(fy));
+                    const float wy = fy - static_cast<float>(sy0);
+                    for (int px = ix0; px < ix1; ++px)
+                    {
+                        const float tu = (static_cast<float>(px) + 0.5f - dx0) / dw;
+                        const float u = g.u0 + (g.u1 - g.u0) * std::clamp(tu, 0.0f, 1.0f);
+                        const float fx = u * static_cast<float>(atlas->width) - 0.5f;
+                        const int sx0 = static_cast<int>(std::floor(fx));
+                        const float wx = fx - static_cast<float>(sx0);
+
+                        const float a00 = SampleAtlasAlpha(*atlas, sx0, sy0);
+                        const float a10 = SampleAtlasAlpha(*atlas, sx0 + 1, sy0);
+                        const float a01 = SampleAtlasAlpha(*atlas, sx0, sy0 + 1);
+                        const float a11 = SampleAtlasAlpha(*atlas, sx0 + 1, sy0 + 1);
+                        const float a0 = a00 + (a10 - a00) * wx;
+                        const float a1 = a01 + (a11 - a01) * wx;
+                        const float alpha = a0 + (a1 - a0) * wy;
+                        if (alpha > 0.02f)
+                            BlendPixel(buf, px, py, color, alpha);
+                    }
+                }
+            }
+            cursorX += g.advanceX * scale;
+        }
+        return;
+    }
+
+    const int cell = std::max(1, static_cast<int>(std::lround(targetPx / 7.0f)));
+    int cursorX = static_cast<int>(std::lround(x));
+    const int baseY = static_cast<int>(std::lround(y));
+    for (char ch : text)
+    {
+        const uint8_t* rows = GetFallbackGlyph5x7(ch);
+        for (int ry = 0; ry < 7; ++ry)
+        {
+            const uint8_t bits = rows[ry];
+            for (int rx = 0; rx < 5; ++rx)
+            {
+                if ((bits & (1u << (4 - rx))) != 0)
+                {
+                    FillRect(
+                        buf,
+                        cursorX + rx * cell,
+                        baseY + ry * cell,
+                        cursorX + (rx + 1) * cell,
+                        baseY + (ry + 1) * cell,
+                        color);
+                }
+            }
+        }
+        cursorX += 6 * cell;
+    }
+}
+
+inline void DrawShadowText(
+    std::vector<uint8_t>& buf,
+    float x,
+    float y,
+    float targetPx,
+    Rgba color,
+    const std::string& text,
+    const GlyphAtlasView* atlas)
+{
+    DrawText(buf, x + 2.0f, y + 2.0f, targetPx, Rgba{ 0, 0, 0, 210 }, text, atlas);
+    DrawText(buf, x, y, targetPx, color, text, atlas);
+}
+
+inline void HashBytes(uint64_t& h, const void* data, size_t n)
+{
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i)
+    {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+}
+
+inline void HashInt(uint64_t& h, int32_t v)
+{
+    HashBytes(h, &v, sizeof(v));
+}
+} // namespace detail
+
+inline uint64_t BuildNametagContentKey(const NametagRasterInput& in)
+{
+    uint64_t h = 14695981039346656037ULL;
+    detail::HashBytes(h, in.name.data(), in.name.size());
+    detail::HashInt(h, in.distanceMeters);
+    detail::HashInt(h, in.neuromodsUsed);
+    detail::HashInt(h, in.showNeuromods ? 1 : 0);
+    detail::HashInt(h, static_cast<int32_t>(std::lround(std::clamp(in.healthRatio, 0.0f, 1.0f) * 200.0f)));
+    detail::HashInt(h, in.showShield ? 1 : 0);
+    detail::HashInt(h, static_cast<int32_t>(std::lround(std::clamp(in.shieldRatio, 0.0f, 1.0f) * 200.0f)));
+    detail::HashInt(h, in.showPsi ? 1 : 0);
+    detail::HashInt(h, static_cast<int32_t>(std::lround(std::clamp(in.psiRatio, 0.0f, 1.0f) * 200.0f)));
+    detail::HashInt(h, in.lowHealth ? 1 : 0);
+    detail::HashInt(h, in.downed ? 1 : 0);
+    detail::HashInt(h, in.hasRadiation ? 1 : 0);
+    detail::HashInt(h, in.hasTrauma ? 1 : 0);
+    detail::HashBytes(h, in.reviveFooter.data(), in.reviveFooter.size());
+    detail::HashInt(h, static_cast<int32_t>(std::lround(std::clamp(in.reviveProgress, 0.0f, 1.0f) * 100.0f)));
+    return h;
+}
+
+inline void RasterizeNametagRgba8(
+    const NametagRasterInput& in,
+    const GlyphAtlasView* atlas,
+    std::vector<uint8_t>& outRgba)
+{
+    using namespace detail;
+    outRgba.assign(static_cast<size_t>(kNametagTexWidth) * static_cast<size_t>(kNametagTexHeight) * 4u, 0u);
+
+    constexpr float kPadX = 16.0f;
+    constexpr float kRightX = static_cast<float>(kNametagTexWidth) - kPadX;
+    constexpr float kContentW = kRightX - kPadX;
+    constexpr float kHeaderY = 10.0f;
+    constexpr float kHeaderPx = 30.0f;
+    constexpr float kDistPx = 27.0f;
+
+    const Rgba colName{ 240, 246, 250, 250 };
+    const Rgba colDist{ 232, 240, 245, 245 };
+    const Rgba colTeal{ 96, 218, 224, 250 };
+    const Rgba colHairline{ 205, 228, 236, 130 };
+    const Rgba colTrack{ 26, 30, 38, 185 };
+    const Rgba colHealthBlue{ 78, 148, 190, 248 };
+    const Rgba colHealthLow{ 232, 86, 76, 248 };
+    const Rgba colAmber{ 242, 184, 75, 248 };
+    const Rgba colShieldSilver{ 218, 224, 230, 248 };
+    const Rgba colPsiPurple{ 168, 108, 198, 248 };
+    const Rgba colWhite{ 248, 250, 252, 252 };
+
+    // 1. Top row: nametag (left) | teal concentric hex neuromods icon + count | distance (right)
+    const std::string distText = std::to_string(std::max(0, in.distanceMeters)) + "m";
+    const float distW = MeasureText(distText, kDistPx, atlas);
+    const bool drawNm = in.showNeuromods && in.neuromodsUsed > 0;
+    const std::string nmText = drawNm ? std::to_string(in.neuromodsUsed) : std::string();
+    const float nmTextW = drawNm ? MeasureText(nmText, kDistPx, atlas) : 0.0f;
+    constexpr float kNmGap = 14.0f;
+    constexpr float kNmHexSize = 24.0f;
+    const float nmClusterW = drawNm ? (kNmGap + kNmHexSize + 8.0f + nmTextW) : 0.0f;
+
+    std::string drawName = in.name.empty() ? std::string("Player") : in.name;
+    const float maxNameW = std::max(80.0f, kContentW - distW - nmClusterW - 14.0f);
+    while (MeasureText(drawName, kHeaderPx, atlas) > maxNameW && drawName.size() > 3)
+        drawName.pop_back();
+    if (drawName.size() < in.name.size() && drawName.size() >= 2)
+    {
+        drawName.pop_back();
+        drawName += ".";
+    }
+
+    const float nameW = MeasureText(drawName, kHeaderPx, atlas);
+    DrawShadowText(outRgba, kPadX, kHeaderY, kHeaderPx, colName, drawName, atlas);
+
+    if (drawNm)
+    {
+        const float nmIconX = kPadX + nameW + kNmGap + kNmHexSize * 0.5f;
+        const float nmIconY = kHeaderY + kHeaderPx * 0.50f;
+        StrokeRegularHex(outRgba, nmIconX + 1.5f, nmIconY + 1.5f, 11.0f, 2.8f, Rgba{ 0, 0, 0, 175 });
+        StrokeRegularHex(outRgba, nmIconX, nmIconY, 11.0f, 2.6f, colTeal);
+        StrokeRegularHex(outRgba, nmIconX, nmIconY, 5.5f, 2.0f, colTeal);
+        FillCircle(outRgba, nmIconX, nmIconY, 2.2f, colTeal);
+        DrawShadowText(
+            outRgba,
+            kPadX + nameW + kNmGap + kNmHexSize + 8.0f,
+            kHeaderY + (kHeaderPx - kDistPx) * 0.5f,
+            kDistPx,
+            colTeal,
+            nmText,
+            atlas);
+    }
+
+    DrawShadowText(
+        outRgba,
+        kRightX - distW,
+        kHeaderY + (kHeaderPx - kDistPx) * 0.5f,
+        kDistPx,
+        colDist,
+        distText,
+        atlas);
+
+    // 2. Thin horizontal hairline spanning full width below top row
+    constexpr int kLineY = 50;
+    FillRect(outRgba, static_cast<int>(kPadX), kLineY, static_cast<int>(kRightX), kLineY + 2, colHairline);
+
+    // 3. Status icons reserve on the right (radiation trefoil + trauma mark)
+    const int badgeCount = (in.hasRadiation ? 1 : 0) + (in.hasTrauma ? 1 : 0);
+    constexpr float kBadgeSize = 36.0f;
+    constexpr float kBadgeGap = 10.0f;
+    const float badgeAreaW = badgeCount > 0
+        ? (static_cast<float>(badgeCount) * kBadgeSize + static_cast<float>(badgeCount - 1) * kBadgeGap + 18.0f)
+        : 0.0f;
+
+    // 4. Three slanted Prey-HUD bars in exact user-labeled order:
+    //    Top = Health (steel-blue, coral-red when low, amber when downed)
+    //    Middle = Shield (off-white/silver)
+    //    Bottom = PsiKraft (purple)
+    constexpr float kBarSlant = 8.0f;
+    constexpr float kBarH = 14.0f;
+    constexpr float kBarGap = 6.5f;
+    const float barsLeft = kPadX;
+    const float barsW = std::max(140.0f, kContentW - badgeAreaW - kBarSlant);
+    const float barsTop = 62.0f;
+    float barY = barsTop;
+
+    auto drawBar = [&](float y, float ratio, Rgba fill)
+    {
+        FillSlantedBar(outRgba, barsLeft, y, barsW, kBarH, kBarSlant, colTrack);
+        const float clamped = std::clamp(ratio, 0.0f, 1.0f);
+        if (clamped > 0.002f)
+            FillSlantedBar(outRgba, barsLeft, y, std::max(3.0f, barsW * clamped), kBarH, kBarSlant, fill);
+    };
+
+    const Rgba hpColor = in.downed ? colAmber : (in.lowHealth ? colHealthLow : colHealthBlue);
+    drawBar(barY, in.healthRatio, hpColor);
+    barY += kBarH;
+
+    if (in.showShield)
+    {
+        barY += kBarGap;
+        drawBar(barY, in.shieldRatio, colShieldSilver);
+        barY += kBarH;
+    }
+
+    if (in.showPsi)
+    {
+        barY += kBarGap;
+        drawBar(barY, in.psiRatio, colPsiPurple);
+        barY += kBarH;
+    }
+
+    const float barsTotalH = barY - barsTop;
+
+    // 5. Right-side compact status icon badges
+    if (badgeCount > 0)
+    {
+        float bx = barsLeft + barsW + kBarSlant + 18.0f;
+        const float by = barsTop + (barsTotalH - kBadgeSize) * 0.5f;
+        if (in.hasRadiation)
+        {
+            FillRoundedRect(outRgba, bx, by, bx + kBadgeSize, by + kBadgeSize, 5.0f, Rgba{ 154, 30, 30, 242 });
+            const float cx = bx + kBadgeSize * 0.5f;
+            const float cy = by + kBadgeSize * 0.5f;
+            FillCircle(outRgba, cx, cy, 3.2f, colWhite);
+            for (int k = 0; k < 3; ++k)
+            {
+                const float angle = static_cast<float>(k) * 2.0943951f - 1.5707963f;
+                const float a0 = angle - 0.38f;
+                const float a1 = angle + 0.38f;
+                FillTriangle(
+                    outRgba,
+                    cx, cy,
+                    cx + std::cos(a0) * 12.2f, cy + std::sin(a0) * 12.2f,
+                    cx + std::cos(a1) * 12.2f, cy + std::sin(a1) * 12.2f,
+                    colWhite);
+            }
+            FillCircle(outRgba, cx, cy, 4.4f, Rgba{ 154, 30, 30, 242 });
+            FillCircle(outRgba, cx, cy, 2.5f, colWhite);
+            bx += kBadgeSize + kBadgeGap;
+        }
+        if (in.hasTrauma)
+        {
+            FillRoundedRect(outRgba, bx, by, bx + kBadgeSize, by + kBadgeSize, 5.0f, Rgba{ 200, 100, 32, 242 });
+            const float cx = bx + kBadgeSize * 0.5f;
+            const float cy = by + kBadgeSize * 0.5f;
+            StrokeSegment(outRgba, cx - 9.0f, cy, cx + 9.0f, cy, 4.5f, colWhite);
+            StrokeSegment(outRgba, cx, cy - 9.0f, cx, cy + 9.0f, 4.5f, colWhite);
+        }
+    }
+
+    // 6. Optional downed / revive footer row
+    float triTop = std::max(barY + 14.0f, 128.0f);
+    if (in.downed && !in.reviveFooter.empty())
+    {
+        const float footerPx = 20.0f;
+        const float fw = MeasureText(in.reviveFooter, footerPx, atlas);
+        DrawShadowText(outRgba, (static_cast<float>(kNametagTexWidth) - fw) * 0.5f, barY + 6.0f, footerPx, colAmber, in.reviveFooter, atlas);
+        if (in.reviveProgress > 0.001f)
+        {
+            FillSlantedBar(outRgba, 166.0f, barY + 29.0f, 180.0f, 6.0f, 3.0f, colTrack);
+            FillSlantedBar(outRgba, 166.0f, barY + 29.0f, std::max(3.0f, 180.0f * std::clamp(in.reviveProgress, 0.0f, 1.0f)), 6.0f, 3.0f, colAmber);
+        }
+        triTop = 148.0f;
+    }
+
+    // 7. Bottom-center hollow cyan downward triangle pointing directly at player head
+    constexpr float kTriCenterX = static_cast<float>(kNametagTexWidth) * 0.5f;
+    constexpr float kTriHalfW = 14.0f;
+    const float triBottom = std::min(static_cast<float>(kNametagTexHeight) - 6.0f, triTop + 18.0f);
+    const Rgba triOutline = in.downed ? colAmber : Rgba{ 98, 200, 220, 250 };
+    FillTriangle(outRgba, kTriCenterX - kTriHalfW, triTop, kTriCenterX + kTriHalfW, triTop, kTriCenterX, triBottom, Rgba{ 12, 22, 28, 110 });
+    StrokeSegment(outRgba, kTriCenterX - kTriHalfW, triTop, kTriCenterX + kTriHalfW, triTop, 2.8f, triOutline);
+    StrokeSegment(outRgba, kTriCenterX + kTriHalfW, triTop, kTriCenterX, triBottom, 2.8f, triOutline);
+    StrokeSegment(outRgba, kTriCenterX, triBottom, kTriCenterX - kTriHalfW, triTop, 2.8f, triOutline);
+}
+} // namespace Coop3dNametagRaster
