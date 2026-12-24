@@ -2346,9 +2346,10 @@ private:
     void SetCurrentHostSaveStateKey(const std::string& saveKey, bool retainPrevious);
     bool BuildLivePropTransformPacket(CoopProtocol::LivePropTransformPacket& packet, const LivePropState& state);
     bool CaptureLivePropState(IEntity& entity, bool removed, LivePropState& outState, std::string& reason, bool allowCarryableItem = false) const;
+    uint64_t ResolveLivePropTrackingGuid(IEntity& entity, bool carried, std::string& reason) const;
     bool ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bool allowCarryableItem = false, bool remoteCarried = false) const;
     void RetireLivePropTrackingForSharedDrop(EntityId entityId);
-    IEntity* ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, std::string& reason);
+    IEntity* ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, std::string& reason, bool allowRemoteCarriedCorpse = false);
     const char* GetLivePropLeasePhaseName(LivePropLeasePhase phase) const;
     bool IsLivePropLocalLeasePhase(LivePropLeasePhase phase) const;
     bool IsLivePropRemoteLeasePhase(LivePropLeasePhase phase) const;

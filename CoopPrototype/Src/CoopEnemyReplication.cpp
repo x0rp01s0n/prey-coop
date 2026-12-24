@@ -5,6 +5,7 @@
 #include "CoopRuntimeLog.h"
 #include "CoopSerialSequence.h"
 #include "CoopInteractionPolicy.h"
+#include "CoopLivePropCorpsePolicy.h"
 
 #include <algorithm>
 #include <array>
@@ -4138,6 +4139,8 @@ bool ModMain::TryGetRemoteDrivenEnemyTransformOverride(
         m_networkMode == CoopNetworkMode::Off ||
         kDisableRemoteEnemyTransformRewrite ||
         m_remoteEnemyTransformWriteDepth != 0 ||
+        m_livePropApplyActive ||
+        m_areaOverlayApplyActive ||
         !m_enemyLocomotionSyncEnabled ||
         m_enemyNetIdsByEntity.empty() ||
         !IsEnemyReplicationGameplayReady())
@@ -4169,6 +4172,37 @@ bool ModMain::TryGetRemoteDrivenEnemyTransformOverride(
     if (m_networkMode == CoopNetworkMode::Host &&
         !state->remoteLocomotionAuthority &&
         !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+
+    bool enemyDead = state->sentDeadState;
+    if (!enemyDead)
+    {
+        ArkNpc* npc = nullptr;
+        if (TryGuardedCall("remote enemy transform gate GetArkNpc", [entity]() { return EntityUtils::GetArkNpc(entity); }, npc, &reason) && npc)
+        {
+            TryGuardedCall("remote enemy transform gate IsDead", [npc]() { return npc->IsDead(); }, enemyDead, &reason);
+        }
+    }
+    bool locallyCarried = false;
+    if (ArkPlayer::GetInstancePtr())
+    {
+        EntityId pickedId = INVALID_ENTITYID;
+        if (TryGuardedCall(
+                "remote enemy transform gate picked id",
+                []() -> EntityId { return ArkPlayer::GetInstance().m_interaction.m_playerCarry.m_pickedUpEntityId; },
+                pickedId,
+                &reason))
+        {
+            locallyCarried = (pickedId == entityId);
+        }
+    }
+    if (CoopLivePropCorpsePolicy::ShouldBypassRemoteEnemyTransformGate(
+            m_livePropApplyActive,
+            m_areaOverlayApplyActive,
+            enemyDead,
+            locallyCarried))
     {
         return false;
     }

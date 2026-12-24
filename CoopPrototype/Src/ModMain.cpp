@@ -53308,13 +53308,21 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                     if (IEntity* entity = ResolveRuntimeEntityTarget(args[1], targetDetail))
                     {
                         entityId = entity->GetId();
-                        guid = entity->GetGuid();
+                        std::string guidReason;
+                        guid = ResolveLivePropTrackingGuid(*entity, entityId == carry.m_pickedUpEntityId, guidReason);
+                        if (guid == 0)
+                            guid = entity->GetGuid();
                     }
                 }
                 else if (entityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
                 {
                     if (IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId))
-                        guid = entity->GetGuid();
+                    {
+                        std::string guidReason;
+                        guid = ResolveLivePropTrackingGuid(*entity, true, guidReason);
+                        if (guid == 0)
+                            guid = entity->GetGuid();
+                    }
                 }
                 const auto stateIt = guid != 0 ? m_liveProps.find(guid) : m_liveProps.end();
                 const bool tracked = stateIt != m_liveProps.end();
@@ -53353,7 +53361,10 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 else
                 {
                     const EntityId entityId = entity->GetId();
-                    const uint64_t guid = entity->GetGuid();
+                    std::string guidReason;
+                    uint64_t guid = ResolveLivePropTrackingGuid(*entity, true, guidReason);
+                    if (guid == 0)
+                        guid = entity->GetGuid();
                     if (carry.m_pickedUpEntityId != INVALID_ENTITYID &&
                         carry.m_pickedUpEntityId != entityId)
                     {

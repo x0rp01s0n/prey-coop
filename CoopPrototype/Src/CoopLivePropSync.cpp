@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include "CoopLivePropCorpsePolicy.h"
 #include "CoopRuntimeConfig.h"
 #include "CoopRuntimeLog.h"
 #include "CoopSerialSequence.h"
@@ -115,10 +116,10 @@ constexpr float kLivePropMaxAngularVelocitySq = 2500.0f;
 constexpr float kLivePropCollisionPlayerDistanceSq = 4.0f;
 constexpr float kLivePropXformCarryDiscoveryDistanceSq = 4.0f;
 constexpr float kLivePropCollisionRecentQueueSeconds = 0.012f;
-constexpr uint64_t kLivePropSyntheticGuidMask = 0x8000000000000000ULL;
-constexpr uint64_t kLivePropStableCorpseGuidTagMask = 0xFFFF000000000000ULL;
-constexpr uint64_t kLivePropStableCorpseGuidTag = 0xC0DE000000000000ULL;
-constexpr uint64_t kLivePropStableCorpseGuidPayloadMask = 0x0000FFFFFFFFFFFFULL;
+constexpr uint64_t kLivePropSyntheticGuidMask = CoopLivePropCorpsePolicy::kSyntheticGuidMask;
+constexpr uint64_t kLivePropStableCorpseGuidTagMask = CoopLivePropCorpsePolicy::kStableCorpseGuidTagMask;
+constexpr uint64_t kLivePropStableCorpseGuidTag = CoopLivePropCorpsePolicy::kStableCorpseGuidTag;
+constexpr uint64_t kLivePropStableCorpseGuidPayloadMask = CoopLivePropCorpsePolicy::kStableCorpseGuidPayloadMask;
 constexpr float kLobbyMainLiftCargoMinX = 312.5f;
 constexpr float kLobbyMainLiftCargoMaxX = 324.5f;
 constexpr float kLobbyMainLiftCargoMinY = 715.5f;
@@ -1431,7 +1432,8 @@ bool ModMain::ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bo
         return false;
     }
 
-    if (entityId == m_proxyEntityId || entityId == m_mimicEntityId || IsEnemyPuppetEntity(entityId))
+    const bool enemyPuppet = IsEnemyPuppetEntity(entityId);
+    if (entityId == m_proxyEntityId || entityId == m_mimicEntityId)
     {
         reason = "coop runtime entity";
         return false;
@@ -1475,13 +1477,19 @@ bool ModMain::ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bo
     if (npc)
     {
         corpseNpc = IsLikelyLivePropObjectFast(npc) &&
-            IsLivePropCorpseNpc(npc, localCarried, npcReason);
-        if (corpseNpc)
+            IsLivePropCorpseNpc(npc, localCarried || remoteCarried, npcReason);
+        if (CoopLivePropCorpsePolicy::ShouldAllowPuppetEntityAsLiveProp(false, enemyPuppet, corpseNpc) &&
+            corpseNpc)
         {
             return true;
         }
 
         reason = npcReason.empty() ? "live npc" : npcReason;
+        return false;
+    }
+    if (enemyPuppet)
+    {
+        reason = "coop runtime entity";
         return false;
     }
 
@@ -1642,6 +1650,52 @@ void ModMain::RetireLivePropTrackingForSharedDrop(EntityId entityId)
     }
 }
 
+uint64_t ModMain::ResolveLivePropTrackingGuid(IEntity& entity, bool carried, std::string& reason) const
+{
+    EntityId entityId = INVALID_ENTITYID;
+    uint64_t rawGuid = 0;
+    if (!TryGuardedCall("live prop guid GetId", [&entity]() { return entity.GetId(); }, entityId, &reason) ||
+        entityId == INVALID_ENTITYID ||
+        !TryGuardedCall("live prop guid GetGuid", [&entity]() { return entity.GetGuid(); }, rawGuid, &reason))
+    {
+        return 0;
+    }
+
+    if (rawGuid != 0)
+        return rawGuid;
+
+    std::string corpseReason;
+    const bool corpseNpc = IsLivePropCorpseEntity(entity, carried, corpseReason);
+    uint64_t scriptedCorpseKey = 0;
+    uint64_t stableEnemyId = 0;
+    if (corpseNpc)
+    {
+        const auto bound = m_scriptedCorpseKeys.find(entityId);
+        if (bound != m_scriptedCorpseKeys.end())
+        {
+            scriptedCorpseKey = bound->second;
+        }
+        else
+        {
+            const IEntityArchetype* archetype = nullptr;
+            TryGuardedCall(
+                "live prop corpse archetype",
+                [&entity]() { return entity.GetArchetype(); },
+                archetype,
+                &reason);
+            const uint64_t archetypeId = archetype ? archetype->GetId() : 0;
+            stableEnemyId = ResolveEnemyStableId(entity, archetypeId, 0);
+        }
+    }
+
+    return CoopLivePropCorpsePolicy::SelectLivePropTrackingGuid(
+        rawGuid,
+        corpseNpc,
+        scriptedCorpseKey,
+        stableEnemyId,
+        static_cast<uint32_t>(entityId));
+}
+
 bool ModMain::CaptureLivePropState(IEntity& entity, bool removed, LivePropState& outState, std::string& reason, bool allowCarryableItem) const
 {
     if (!ShouldTrackLivePropEntity(entity, reason, allowCarryableItem))
@@ -1668,34 +1722,7 @@ bool ModMain::CaptureLivePropState(IEntity& entity, bool removed, LivePropState&
     }
 
     outState.carried = IsLocalPlayerCarryingEntity(outState.entityId);
-    std::string corpseReason;
-    const bool corpseNpc = IsLivePropCorpseEntity(entity, outState.carried, corpseReason);
-    if (rawGuid != 0)
-    {
-        outState.guid = rawGuid;
-    }
-    else if (corpseNpc)
-    {
-        const auto bound = m_scriptedCorpseKeys.find(outState.entityId);
-        if (bound != m_scriptedCorpseKeys.end())
-            outState.guid = bound->second;
-        else
-        {
-            const IEntityArchetype* archetype = nullptr;
-            TryGuardedCall(
-                "live prop corpse archetype",
-                [&entity]() { return entity.GetArchetype(); },
-                archetype,
-                &reason);
-            const uint64_t archetypeId = archetype ? archetype->GetId() : 0;
-            outState.guid = BuildStableCorpseLivePropGuid(
-                ResolveEnemyStableId(entity, archetypeId, 0));
-        }
-    }
-    else
-    {
-        outState.guid = BuildSyntheticLivePropGuid(outState.entityId);
-    }
+    outState.guid = rawGuid != 0 ? rawGuid : ResolveLivePropTrackingGuid(entity, outState.carried, reason);
     if (outState.guid == 0)
     {
         reason = "zero guid";
@@ -2472,7 +2499,7 @@ bool ModMain::QueueLivePropXformContactAuthority(IEntity& entity, const char* re
         fastEntityId == m_proxyEntityId ||
         fastEntityId == m_mimicEntityId ||
         IsRemoteProxyEntity(fastEntityId) ||
-        IsEnemyPuppetEntity(fastEntityId))
+        (IsEnemyPuppetEntity(fastEntityId) && !IsLivePropCorpseEntity(entity, false, guardReason)))
     {
         return false;
     }
@@ -2531,7 +2558,7 @@ bool ModMain::QueueLivePropXformLocalPlayerAuthority(IEntity& entity, const char
         fastEntityId == m_proxyEntityId ||
         fastEntityId == m_mimicEntityId ||
         IsRemoteProxyEntity(fastEntityId) ||
-        IsEnemyPuppetEntity(fastEntityId) ||
+        (IsEnemyPuppetEntity(fastEntityId) && !IsLivePropCorpseEntity(entity, false, guardReason)) ||
         m_sharedDropByEntityId.find(fastEntityId) != m_sharedDropByEntityId.end())
     {
         return false;
@@ -3272,7 +3299,7 @@ void ModMain::TickLivePropSync(float frameTime)
 
         uint64_t guid = releasedGuid;
         if (guid == 0)
-            TryGuardedCall("live prop release IEntity::GetGuid", [releasedEntity]() { return releasedEntity->GetGuid(); }, guid, &reason);
+            guid = ResolveLivePropTrackingGuid(*releasedEntity, true, reason);
         if (guid == 0)
             return;
 
@@ -3377,11 +3404,7 @@ void ModMain::TickLivePropSync(float frameTime)
         if (carriedEntity)
         {
             std::string carriedReason;
-            TryGuardedCall(
-                "live prop carried IEntity::GetGuid",
-                [carriedEntity]() { return carriedEntity->GetGuid(); },
-                carriedGuid,
-                &carriedReason);
+            carriedGuid = ResolveLivePropTrackingGuid(*carriedEntity, true, carriedReason);
             if (carriedGuid != 0)
             {
                 auto carriedIt = m_liveProps.find(carriedGuid);
@@ -3780,7 +3803,7 @@ void ModMain::TickLivePropSync(float frameTime)
         m_lastLivePropEvent = sendSummary.empty() ? "sent live props " + std::to_string(sent) : sendSummary;
 }
 
-IEntity* ModMain::ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, std::string& reason)
+IEntity* ModMain::ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, std::string& reason, bool allowRemoteCarriedCorpse)
 {
     if (!gEnv || !gEnv->pEntitySystem || guid == 0)
     {
@@ -3794,13 +3817,13 @@ IEntity* ModMain::ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, 
         {
             const EntityId entityId = bound->second.entityId;
             IEntity* corpse = entityId != INVALID_ENTITYID ? gEnv->pEntitySystem->GetEntity(entityId) : nullptr;
-            if (corpse && IsLivePropCorpseEntity(*corpse, IsLocalPlayerCarryingEntity(entityId), reason))
+            if (corpse && IsLivePropCorpseEntity(*corpse, IsLocalPlayerCarryingEntity(entityId) || allowRemoteCarriedCorpse, reason))
                 return corpse;
             reason = "bound scripted corpse not found";
             return nullptr;
         }
 
-        auto matchesStableCorpse = [this, guid, &reason](IEntity* candidate)
+        auto matchesStableCorpse = [this, guid, allowRemoteCarriedCorpse, &reason](IEntity* candidate)
         {
             if (!candidate)
                 return false;
@@ -3813,7 +3836,7 @@ IEntity* ModMain::ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, 
                 entityId == INVALID_ENTITYID ||
                 !TryGuardedCall("live prop stable corpse npc", [candidate]() { return EntityUtils::GetArkNpc(candidate); }, npc, &reason) ||
                 !npc ||
-                !IsLivePropCorpseNpc(npc, IsLocalPlayerCarryingEntity(entityId), reason) ||
+                !IsLivePropCorpseNpc(npc, IsLocalPlayerCarryingEntity(entityId) || allowRemoteCarriedCorpse, reason) ||
                 !TryGuardedCall("live prop stable corpse archetype", [candidate]() { return candidate->GetArchetype(); }, archetype, &reason) ||
                 !archetype ||
                 !TryGuardedCall("live prop stable corpse native guid", [candidate]() { return candidate->GetGuid(); }, nativeGuid, &reason))
@@ -4377,7 +4400,7 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     }
 
     std::string reason;
-    IEntity* entity = ResolveLivePropEntity(packet.guid, state.entityId, reason);
+    IEntity* entity = ResolveLivePropEntity(packet.guid, state.entityId, reason, packetCarried);
     if (!entity || !ShouldTrackLivePropEntity(*entity, reason, true, packetCarried))
     {
         ++m_droppedLivePropPackets;

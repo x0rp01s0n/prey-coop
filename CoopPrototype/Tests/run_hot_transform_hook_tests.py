@@ -127,6 +127,7 @@ def main():
         )
 
     cpp = r"""
+#include "CoopLivePropCorpsePolicy.h"
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -173,6 +174,24 @@ struct IEntity
     IEntityArchetype* GetArchetype() const { return archetype; }
     Vec3 GetWorldPos() const { return pos; }
     Quat GetWorldRotation() const { return rot; }
+};
+
+struct ArkNpc
+{
+    bool dead = false;
+    bool IsDead() const { return dead; }
+};
+namespace EntityUtils
+{
+inline ArkNpc* GetArkNpc(IEntity*) { return nullptr; }
+}
+struct ArkPlayerCarry { EntityId m_pickedUpEntityId = INVALID_ENTITYID; };
+struct ArkPlayerInteraction { ArkPlayerCarry m_playerCarry; };
+struct ArkPlayer
+{
+    ArkPlayerInteraction m_interaction;
+    static ArkPlayer* GetInstancePtr() { return nullptr; }
+    static ArkPlayer& GetInstance() { static ArkPlayer s; return s; }
 };
 
 struct ITimer { float GetAsyncCurTime() const { return 10.0f; } };
@@ -245,6 +264,7 @@ struct EnemyAuthorityState
     std::vector<int> attentionCandidates;
     uint64_t remoteTargetAccountToken = 0;
     bool remoteTransformNeedsAuthoritySnap = false;
+    bool sentDeadState = false;
     Vec3 remoteTargetPosition;
 };
 
@@ -256,6 +276,8 @@ struct ModMain
     CoopNetworkMode m_networkMode = CoopNetworkMode::Host;
     uint32_t m_remoteProxyTransformWriteDepth = 0;
     uint32_t m_remoteEnemyTransformWriteDepth = 0;
+    bool m_livePropApplyActive = false;
+    bool m_areaOverlayApplyActive = false;
     uint32_t m_remoteProxyTransformRequestBlocks = 0;
     uint32_t m_enemyTransformRequestBlocks = 0;
     bool m_enemyLocomotionSyncEnabled = true;
@@ -387,6 +409,13 @@ int main()
     assert(client.TryGetRemoteDrivenEnemyTransformOverride(&hostNpc, "SetPosRotScale", true, true, pos, rot, hostNpc.id));
     assert(gObjectProbes == 1 && gPolicyBuilds == 1 && pos.x == 1.f);
 
+    // 6. Dead enemy and LiveProp apply bypass remote transform override.
+    client.m_livePropApplyActive = true;
+    assert(!client.TryGetRemoteDrivenEnemyTransformOverride(&hostNpc, "SetPosRotScale", true, true, pos, rot, hostNpc.id));
+    client.m_livePropApplyActive = false;
+    client.m_enemyAuthorities[1002].sentDeadState = true;
+    assert(!client.TryGetRemoteDrivenEnemyTransformOverride(&hostNpc, "SetPosRotScale", true, true, pos, rot, hostNpc.id));
+
     std::cout << "Hot transform hook fast-path tests passed\n";
     return 0;
 }
@@ -397,7 +426,7 @@ int main()
         bin_path = Path(tmp) / "HotTransformTests"
         src_path.write_text(cpp)
         subprocess.run(
-            [*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17", "-Wall", "-Wextra", "-Werror", str(src_path), "-o", str(bin_path)],
+            [*shlex.split(os.environ.get("CXX", "c++")), "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{src}", str(src_path), "-o", str(bin_path)],
             check=True,
         )
         subprocess.run([str(bin_path)], check=True)
