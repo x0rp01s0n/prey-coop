@@ -1215,6 +1215,13 @@ void ModMain::DrawMultiplayerUi()
             m_onlineCoopAccepted
                 ? "Saved: online server list enabled"
                 : "Saved: online server list disabled (LAN only)");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        DrawSectionLabel("HUD");
+        if (ImGui::Checkbox("Show player nametags (3D)", &m_showRemoteNameplate))
+            SavePersistentConfig("profile nameplate toggle");
+        trackUiItem("profile_show_nametags");
         ImGui::EndChild();
 
         ImGui::SameLine();

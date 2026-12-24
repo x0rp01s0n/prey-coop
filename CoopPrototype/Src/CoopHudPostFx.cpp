@@ -1,18 +1,26 @@
 #include "ModMain.h"
+#include "CoopRemoteMarkerPolicy.h"
+#include "CoopRuntimeGuards.h"
 #include "CoopRuntimeLog.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <imgui.h>
 #include <Prey/CryAction/FlashUI/FlashUI.h>
 #include <Prey/Cry3DEngine/I3DEngine.h>
 #include <Prey/CryGame/Game.h>
+#include <Prey/CryMath/Cry_Camera.h>
+#include <Prey/CryPhysics/physinterface.h>
 #include <Prey/CryRenderer/IRenderAuxGeom.h>
 #include <Prey/CryRenderer/IRenderer.h>
+#include <Prey/CrySystem/ISystem.h>
 #include <Prey/GameDll/ark/player/ArkPlayer.h>
 #include <Prey/GameDll/ark/player/ArkPlayerInput.h>
 #include <Prey/GameDll/ark/ui/arkuihud.h>
@@ -428,86 +436,641 @@ void ModMain::DrawPostFxDebug()
 
 void ModMain::DrawRemoteNameplate()
 {
-    if (!m_showRemoteNameplate || !IsSessionGameplayReady())
-        return;
+    m_lastRemoteMarkerDrawnCount = 0;
+    m_lastRemoteMarkerOccludedCount = 0;
 
-    IEntity* proxyEntity = GetProxyEntity();
-    if (!proxyEntity || !gEnv || !gEnv->pRenderer || !gEnv->pAuxGeomRenderer)
-        return;
-
-    Vec3 labelPosition = proxyEntity->GetWorldPos() + Vec3(0.0f, 0.0f, 1.9f);
-    float screenX = 0.0f;
-    float screenY = 0.0f;
-    float screenZ = 0.0f;
-    if (!gEnv->pRenderer->ProjectToScreen(labelPosition.x, labelPosition.y, labelPosition.z, &screenX, &screenY, &screenZ))
-        return;
-
-    if (screenZ < 0.0f || screenZ > 1.0f)
-        return;
-
-    float labelX = screenX;
-    float labelY = screenY;
-    if (screenX >= -10.0f && screenX <= 110.0f && screenY >= -10.0f && screenY <= 110.0f)
+    if (!m_showRemoteNameplate)
     {
-        labelX = screenX * 8.0f;
-        labelY = screenY * 6.0f;
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_disabled";
+        return;
     }
-    else
+    if (!IsSessionGameplayReady())
     {
-        const int width = std::max(1, gEnv->pRenderer->GetOverlayWidth());
-        const int height = std::max(1, gEnv->pRenderer->GetOverlayHeight());
-        labelX = screenX * (800.0f / static_cast<float>(width));
-        labelY = screenY * (600.0f / static_cast<float>(height));
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_session_not_ready";
+        return;
+    }
+    if (m_saveLoadGuardActive)
+    {
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_load_guard";
+        return;
+    }
+    if (m_showMultiplayerUi)
+    {
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_multiplayer_ui";
+        return;
+    }
+    if (m_joinOverlayActive)
+    {
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_join_overlay";
+        return;
+    }
+    if (!gEnv || !gEnv->pRenderer || !gEnv->pSystem || !gEnv->pEntitySystem)
+    {
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_engine";
+        return;
+    }
+    if (!gCL || !gCL->pImGui || !ImGui::GetCurrentContext())
+    {
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_imgui";
+        return;
+    }
+    if (gEnv->pGame && gEnv->pGame->GetIGameFramework() && gEnv->pGame->GetIGameFramework()->IsGamePaused())
+    {
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_paused";
+        return;
     }
 
-    if (labelX < -40.0f || labelX > 840.0f || labelY < -40.0f || labelY > 640.0f)
-        return;
-
-    std::string label = GetRemoteUsernameOrFallback();
-    if (m_proxyHealthAvailable && m_lastProxyMaxHealth > 0.0f)
-        label += "  " + std::to_string(static_cast<int>(m_lastProxyHealth)) + "/" + std::to_string(static_cast<int>(m_lastProxyMaxHealth));
-
-    std::string promptLabel;
-    std::string progressLabel;
-    if (m_remotePlayerDowned)
+    ArkPlayer* localPlayer = ArkPlayer::GetInstancePtr();
+    IEntity* localPlayerEntity = localPlayer ? localPlayer->GetEntity() : nullptr;
+    if (localPlayer)
     {
-        if (m_remoteRevivePromptActive)
+        bool inMenuMode = false;
+        CoopRuntimeGuards::TryGuardedCall(
+            "marker check input mode",
+            [localPlayer]()
+            {
+                const auto& stack = localPlayer->m_input.m_modeStack;
+                return !stack.empty() && stack.back().m_mode == ArkPlayerInput::Mode::menu;
+            },
+            inMenuMode,
+            nullptr);
+        if (inMenuMode)
         {
-            const int percent = static_cast<int>(m_remoteReviveHoldProgress * 100.0f + 0.5f);
-            promptLabel = "[F] Revive " + std::to_string(percent) + "%";
-
-            constexpr int kReviveBarSegments = 14;
-            const int filledSegments = std::clamp(
-                static_cast<int>(m_remoteReviveHoldProgress * static_cast<float>(kReviveBarSegments) + 0.5f),
-                0,
-                kReviveBarSegments);
-            progressLabel = "REVIVE [";
-            for (int i = 0; i < kReviveBarSegments; ++i)
-                progressLabel += i < filledSegments ? '=' : '-';
-            progressLabel += "] " + std::to_string(percent) + "%";
-        }
-        else if (m_remoteReviveDistance > 0.0f && m_remoteReviveDistance <= kRemoteReviveDistanceMeters + 1.5f)
-        {
-            promptLabel = "[F] Revive";
-        }
-        else
-        {
-            promptLabel = "DOWNED";
+            m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_menu";
+            return;
         }
     }
 
-    const float color[4] = {
-        m_remotePlayerDowned ? 1.0f : 0.35f,
-        m_remotePlayerDowned ? 0.78f : 0.9f,
-        m_remotePlayerDowned ? 0.25f : 1.0f,
-        1.0f
+    ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* drawList = viewport ? ImGui::GetBackgroundDrawList(viewport) : nullptr;
+    if (!drawList || viewport->Size.x <= 1.0f || viewport->Size.y <= 1.0f)
+    {
+        m_lastRemoteMarkerProbeSummary = "marker_probe_suppressed_viewport";
+        return;
+    }
+
+    const float viewportX = viewport->Pos.x;
+    const float viewportY = viewport->Pos.y;
+    const float viewportW = viewport->Size.x;
+    const float viewportH = viewport->Size.y;
+    const float dpiScale = std::clamp(viewportH / 1080.0f, 0.75f, 1.75f);
+    const float dtSeconds = gEnv->pTimer
+        ? std::clamp(gEnv->pTimer->GetRealFrameTime(), 0.0f, 0.1f)
+        : 0.016f;
+
+    const CCamera& camera = gEnv->pSystem->GetViewCamera();
+    const Vec3 camPos = camera.GetPosition();
+    const Matrix34& camMatrix = camera.GetMatrix();
+    const Vec3 camRight = camMatrix.GetColumn0().GetNormalizedSafe(Vec3(1.0f, 0.0f, 0.0f));
+    const Vec3 camForward = camMatrix.GetColumn1().GetNormalizedSafe(Vec3(0.0f, 1.0f, 0.0f));
+    const Vec3 camUp = camMatrix.GetColumn2().GetNormalizedSafe(Vec3(0.0f, 0.0f, 1.0f));
+
+    IPhysicalEntity* localPlayerPhys = nullptr;
+    if (localPlayerEntity)
+    {
+        CoopRuntimeGuards::TryGuardedCall(
+            "marker local player physics",
+            [localPlayerEntity]() { return localPlayerEntity->GetPhysics(); },
+            localPlayerPhys,
+            nullptr);
+    }
+
+    struct MarkerCandidate
+    {
+        RemotePeerSession* peer = nullptr;
+        uint64_t accountToken = 0;
+        std::string name;
+        float distance = 0.0f;
+        float alpha = 0.0f;
+        bool unoccluded = false;
+        bool downed = false;
+        bool isPrimary = false;
+        bool vitalsValid = false;
+        float health = 0.0f;
+        float maxHealth = 0.0f;
+        float armor = 0.0f;
+        float maxArmor = 0.0f;
+        bool armorVisible = false;
+        float psi = 0.0f;
+        float maxPsi = 0.0f;
+        bool psiVisible = false;
+        CoopRemoteMarkerPolicy::RemoteBillboardScreenRect rect;
     };
-    const float promptColor[4] = { 0.95f, 0.95f, 1.0f, 1.0f };
-    gEnv->pAuxGeomRenderer->Draw2dLabel(labelX, labelY, 1.35f, color, true, "%s", label.c_str());
-    if (!promptLabel.empty())
-        gEnv->pAuxGeomRenderer->Draw2dLabel(labelX, labelY + 13.0f, 1.15f, promptColor, true, "%s", promptLabel.c_str());
-    if (!progressLabel.empty())
-        gEnv->pAuxGeomRenderer->Draw2dLabel(labelX, labelY + 27.0f, 1.05f, promptColor, true, "%s", progressLabel.c_str());
+
+    std::vector<MarkerCandidate> candidates;
+    candidates.reserve(m_remotePeers.size() + 1);
+    uint32_t sameLevelPeerCount = 0;
+    std::ostringstream probePeers;
+
+    auto processPeer = [&](RemotePeerSession* peer, uint64_t token, EntityId proxyId, const std::string& fallbackName, bool isPrimary)
+    {
+        if (peer)
+        {
+            peer->nameplateLastDrawn = false;
+            peer->nameplateLastInFront = false;
+            peer->nameplateLastOccluded = false;
+            peer->nameplateLastDistance = 0.0f;
+            peer->nameplateLastRectLeft = 0.0f;
+            peer->nameplateLastRectTop = 0.0f;
+            peer->nameplateLastRectRight = 0.0f;
+            peer->nameplateLastRectBottom = 0.0f;
+        }
+
+        if (peer && !IsKnownSameLevel(m_localLevelName, peer->levelName))
+            return;
+
+        if (proxyId == INVALID_ENTITYID && isPrimary)
+            proxyId = m_proxyEntityId;
+        if (proxyId == INVALID_ENTITYID)
+            return;
+
+        IEntity* proxyEntity = gEnv->pEntitySystem->GetEntity(proxyId);
+        if (!proxyEntity || proxyEntity == localPlayerEntity)
+            return;
+
+        ++sameLevelPeerCount;
+
+        const uint32_t poseFlags = peer ? peer->lastPoseFlags : 0u;
+        const bool peerDowned =
+            (peer && peer->downed) ||
+            (poseFlags & CoopProtocol::kPlayerPoseFlagDowned) != 0 ||
+            (isPrimary && m_remotePlayerDowned);
+        const bool peerCrawl = (poseFlags & CoopProtocol::kPlayerPoseFlagCrawl) != 0;
+        const bool peerCrouch =
+            (poseFlags & CoopProtocol::kPlayerPoseStanceMask) == static_cast<uint32_t>(EStance::STANCE_CROUCH);
+        const bool peerZeroG = (poseFlags & CoopProtocol::kPlayerPoseFlagZeroG) != 0;
+
+        const Vec3 proxyPos = proxyEntity->GetWorldPos();
+        const Vec3 entityUp = peerZeroG
+            ? proxyEntity->GetWorldRotation().GetColumn2().GetNormalizedSafe(Vec3(0.0f, 0.0f, 1.0f))
+            : Vec3(0.0f, 0.0f, 1.0f);
+        const float heightOffset = CoopRemoteMarkerPolicy::ResolveRemoteBillboardHeightMeters(
+            peerDowned,
+            peerCrawl,
+            peerCrouch);
+        const Vec3 anchorWorld = proxyPos + entityUp * heightOffset;
+        const Vec3 headWorld = proxyPos + entityUp * std::max(0.45f, heightOffset - 0.34f);
+
+        const Vec3 toAnchor = anchorWorld - camPos;
+        const float distance = toAnchor.GetLength();
+        const float forwardDot = toAnchor.Dot(camForward);
+        if (peer)
+            peer->nameplateLastDistance = distance;
+
+        const std::string displayName = (!fallbackName.empty() ? fallbackName : (peer && !peer->username.empty() ? peer->username : std::string("Player")));
+
+        auto decayAlpha = [&]()
+        {
+            if (peer)
+                peer->nameplateAlpha = CoopRemoteMarkerPolicy::StepRemoteBillboardAlpha(peer->nameplateAlpha, 0.0f, dtSeconds);
+        };
+
+        auto appendProbe = [&](bool drawn, bool inFront, bool occluded, float alpha, float hp, float maxHp, float arm, float ps, const CoopRemoteMarkerPolicy::RemoteBillboardScreenRect* r)
+        {
+            probePeers << " | peer=" << displayName
+                << " drawn=" << (drawn ? 1 : 0)
+                << " inFront=" << (inFront ? 1 : 0)
+                << " occluded=" << (occluded ? 1 : 0)
+                << " alpha=" << std::fixed << std::setprecision(2) << alpha
+                << " dist=" << std::setprecision(2) << distance
+                << " hp=" << static_cast<int>(hp + 0.5f) << "/" << static_cast<int>(maxHp + 0.5f)
+                << " armor=" << static_cast<int>(arm + 0.5f)
+                << " psi=" << static_cast<int>(ps + 0.5f)
+                << " downed=" << (peerDowned ? 1 : 0);
+            if (r && r->valid)
+            {
+                probePeers << " rect=" << static_cast<int>(r->left) << "," << static_cast<int>(r->top)
+                    << "," << static_cast<int>(r->right) << "," << static_cast<int>(r->bottom);
+            }
+        };
+
+        if (distance < 0.35f || forwardDot <= 0.15f)
+        {
+            decayAlpha();
+            appendProbe(false, false, false, peer ? peer->nameplateAlpha : 0.0f,
+                peer ? peer->health : 0.0f, peer ? peer->maxHealth : 0.0f,
+                peer ? peer->armor : 0.0f, peer ? peer->psi : 0.0f, nullptr);
+            return;
+        }
+        if (peer)
+            peer->nameplateLastInFront = true;
+
+        float halfW = 0.0f;
+        float halfH = 0.0f;
+        float distAlpha = 0.0f;
+        CoopRemoteMarkerPolicy::ComputeRemoteBillboardWorldHalfExtents(distance, peerDowned, halfW, halfH, distAlpha);
+
+        const Vec3 billboardRight = camRight;
+        const Vec3 billboardUp = peerZeroG
+            ? camUp
+            : (Vec3(0.0f, 0.0f, 1.0f) - camForward * camForward.z).GetNormalizedSafe(camUp);
+
+        const Vec3 tl3D = anchorWorld - billboardRight * halfW + billboardUp * halfH;
+        const Vec3 tr3D = anchorWorld + billboardRight * halfW + billboardUp * halfH;
+        const Vec3 br3D = anchorWorld + billboardRight * halfW - billboardUp * halfH;
+        const Vec3 bl3D = anchorWorld - billboardRight * halfW - billboardUp * halfH;
+
+        auto projectCorner = [&](const Vec3& worldPos, float& outX, float& outY) -> bool
+        {
+            float sx = 0.0f;
+            float sy = 0.0f;
+            float sz = 0.0f;
+            if (!gEnv->pRenderer->ProjectToScreen(worldPos.x, worldPos.y, worldPos.z, &sx, &sy, &sz))
+                return false;
+            if (!std::isfinite(sz) || sz < 0.0f || sz > 1.0f)
+                return false;
+            return CoopRemoteMarkerPolicy::ProjectScreenPercentToViewport(
+                sx, sy, viewportX, viewportY, viewportW, viewportH, outX, outY);
+        };
+
+        float tlX = 0.0f, tlY = 0.0f, trX = 0.0f, trY = 0.0f, brX = 0.0f, brY = 0.0f, blX = 0.0f, blY = 0.0f;
+        const bool projectedAll =
+            projectCorner(tl3D, tlX, tlY) &&
+            projectCorner(tr3D, trX, trY) &&
+            projectCorner(br3D, brX, brY) &&
+            projectCorner(bl3D, blX, blY);
+        if (!projectedAll)
+        {
+            decayAlpha();
+            appendProbe(false, false, false, peer ? peer->nameplateAlpha : 0.0f,
+                peer ? peer->health : 0.0f, peer ? peer->maxHealth : 0.0f,
+                peer ? peer->armor : 0.0f, peer ? peer->psi : 0.0f, nullptr);
+            return;
+        }
+
+        const CoopRemoteMarkerPolicy::RemoteBillboardScreenRect rect =
+            CoopRemoteMarkerPolicy::BuildRemoteBillboardScreenRect(
+                tlX, tlY, trX, trY, brX, brY, blX, blY,
+                viewportX, viewportY, viewportW, viewportH,
+                dpiScale, distAlpha);
+        if (!rect.valid)
+        {
+            decayAlpha();
+            appendProbe(false, true, false, peer ? peer->nameplateAlpha : 0.0f,
+                peer ? peer->health : 0.0f, peer ? peer->maxHealth : 0.0f,
+                peer ? peer->armor : 0.0f, peer ? peer->psi : 0.0f, &rect);
+            return;
+        }
+
+        IPhysicalEntity* proxyPhys = nullptr;
+        CoopRuntimeGuards::TryGuardedCall(
+            "marker proxy physics",
+            [proxyEntity]() { return proxyEntity->GetPhysics(); },
+            proxyPhys,
+            nullptr);
+
+        IPhysicalEntity* skipEnts[2] = {};
+        int skipCount = 0;
+        if (localPlayerPhys)
+            skipEnts[skipCount++] = localPlayerPhys;
+        if (proxyPhys && proxyPhys != localPlayerPhys)
+            skipEnts[skipCount++] = proxyPhys;
+
+        auto isWorldPointVisible = [&](const Vec3& targetPoint) -> bool
+        {
+            if (!gEnv->pPhysicalWorld)
+                return true;
+            const Vec3 rayDir = targetPoint - camPos;
+            const float rayLen = rayDir.GetLength();
+            if (rayLen <= 0.25f)
+                return true;
+
+            ray_hit hit = {};
+            int hitCount = 0;
+            const bool rayOk = CoopRuntimeGuards::TryGuardedCall(
+                "marker occlusion raycast",
+                [&]() -> int
+                {
+                    return gEnv->pPhysicalWorld->RayWorldIntersection(
+                        camPos,
+                        rayDir,
+                        ent_static | ent_terrain | ent_rigid | ent_sleeping_rigid,
+                        rwi_pierceability(1) | rwi_ignore_noncolliding,
+                        &hit,
+                        1,
+                        skipCount > 0 ? skipEnts : nullptr,
+                        skipCount,
+                        nullptr,
+                        0,
+                        "CoopRemoteMarkerOcclusion");
+                },
+                hitCount,
+                nullptr);
+            if (!rayOk || hitCount <= 0)
+                return true;
+            if (proxyPhys && hit.pCollider == proxyPhys)
+                return true;
+            return hit.dist >= (rayLen - 0.18f);
+        };
+
+        const bool centerVis = isWorldPointVisible(anchorWorld);
+        const bool headVis = isWorldPointVisible(headWorld);
+        const bool leftVis = isWorldPointVisible(anchorWorld - billboardRight * (halfW * 0.55f));
+        const bool rightVis = isWorldPointVisible(anchorWorld + billboardRight * (halfW * 0.55f));
+        const bool unoccluded = CoopRemoteMarkerPolicy::EvaluateRemoteBillboardVisibility(
+            centerVis, headVis, leftVis, rightVis);
+
+        if (peer)
+            peer->nameplateLastOccluded = !unoccluded;
+        if (!unoccluded)
+            ++m_lastRemoteMarkerOccludedCount;
+
+        const float targetAlpha = unoccluded
+            ? distAlpha
+            : (peerDowned ? 0.72f : 0.0f);
+        float alpha = targetAlpha;
+        if (peer)
+        {
+            peer->nameplateAlpha = CoopRemoteMarkerPolicy::StepRemoteBillboardAlpha(
+                peer->nameplateAlpha,
+                targetAlpha,
+                dtSeconds);
+            alpha = peer->nameplateAlpha;
+        }
+
+        const bool hasVitals = peer && peer->vitalsValid;
+        const float hp = hasVitals ? peer->health : (isPrimary && m_proxyHealthAvailable ? m_lastProxyHealth : 100.0f);
+        const float maxHp = hasVitals ? peer->maxHealth : (isPrimary && m_proxyHealthAvailable ? m_lastProxyMaxHealth : 100.0f);
+        const float arm = hasVitals ? peer->armor : 0.0f;
+        const float maxArm = hasVitals ? peer->maxArmor : 0.0f;
+        const bool armVis = hasVitals && peer->armorVisible;
+        const float ps = hasVitals ? peer->psi : 0.0f;
+        const float maxPs = hasVitals ? peer->maxPsi : 0.0f;
+        const bool psVis = hasVitals && peer->psiVisible;
+
+        const bool willDraw = alpha > 0.02f && rect.valid;
+        if (willDraw)
+        {
+            MarkerCandidate c;
+            c.peer = peer;
+            c.accountToken = token;
+            c.name = displayName;
+            c.distance = distance;
+            c.alpha = alpha;
+            c.unoccluded = unoccluded;
+            c.downed = peerDowned;
+            c.isPrimary = isPrimary;
+            c.vitalsValid = hasVitals;
+            c.health = hp;
+            c.maxHealth = maxHp;
+            c.armor = arm;
+            c.maxArmor = maxArm;
+            c.armorVisible = armVis;
+            c.psi = ps;
+            c.maxPsi = maxPs;
+            c.psiVisible = psVis;
+            c.rect = rect;
+            candidates.push_back(std::move(c));
+        }
+
+        appendProbe(willDraw, true, !unoccluded, alpha, hp, maxHp, arm, ps, &rect);
+    };
+
+    if (!m_remotePeers.empty())
+    {
+        for (auto& entry : m_remotePeers)
+        {
+            const bool isPrimary = entry.first == m_primaryRemotePeerToken;
+            const std::string name = !entry.second.username.empty()
+                ? entry.second.username
+                : (isPrimary ? GetRemoteUsernameOrFallback() : std::string("Player"));
+            processPeer(&entry.second, entry.first, entry.second.proxyEntityId, name, isPrimary);
+        }
+    }
+    else if (IEntity* proxyEntity = GetProxyEntity())
+    {
+        processPeer(nullptr, 0, proxyEntity->GetId(), GetRemoteUsernameOrFallback(), true);
+    }
+
+    // Sort back-to-front so closer 3D billboards layer cleanly over farther ones.
+    std::sort(candidates.begin(), candidates.end(), [](const MarkerCandidate& a, const MarkerCandidate& b)
+    {
+        return a.distance > b.distance;
+    });
+
+    ImFont* font = ImGui::GetFont();
+    const float baseFontSize = std::max(1.0f, ImGui::GetFontSize());
+
+    auto makeCol = [](int r, int g, int b, float a) -> ImU32
+    {
+        const int ia = std::clamp(static_cast<int>(a * 255.0f + 0.5f), 0, 255);
+        return IM_COL32(r, g, b, ia);
+    };
+
+    for (const MarkerCandidate& c : candidates)
+    {
+        const float a = c.alpha;
+        const bool showShield = CoopRemoteMarkerPolicy::ShouldShowShieldBar(c.vitalsValid, c.armorVisible, c.maxArmor);
+        const bool showPsi = CoopRemoteMarkerPolicy::ShouldShowPsiBar(c.vitalsValid, c.psiVisible, c.maxPsi);
+        const float healthRatio = c.maxHealth > 0.0f
+            ? CoopRemoteMarkerPolicy::ComputeVitalRatio(c.health, c.maxHealth)
+            : 1.0f;
+        const float armorRatio = showShield
+            ? CoopRemoteMarkerPolicy::ComputeVitalRatio(c.armor, c.maxArmor)
+            : 0.0f;
+        const float psiRatio = showPsi
+            ? CoopRemoteMarkerPolicy::ComputeVitalRatio(c.psi, c.maxPsi)
+            : 0.0f;
+        const bool lowHp = CoopRemoteMarkerPolicy::IsLowHealthRatio(healthRatio, c.downed);
+
+        const int distMetersInt = std::max(0, static_cast<int>(c.distance + 0.5f));
+        const std::string distText = std::to_string(distMetersInt) + "m";
+
+        if (!c.unoccluded && c.downed)
+        {
+            // Minimal amber rescue badge when a downed teammate is behind a wall.
+            const std::string badgeText = "[DOWNED] " + c.name + "  " + distText;
+            const float fontSize = std::clamp(13.5f * dpiScale, 11.5f, 18.0f);
+            const float textScale = fontSize / baseFontSize;
+            const ImVec2 textSize = font
+                ? font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, badgeText.c_str())
+                : ImVec2(ImGui::CalcTextSize(badgeText.c_str()).x * textScale, fontSize);
+            const float padX = 8.0f * dpiScale;
+            const float padY = 4.0f * dpiScale;
+            const float cx = (c.rect.left + c.rect.right) * 0.5f;
+            const float cy = (c.rect.top + c.rect.bottom) * 0.5f;
+            const ImVec2 bMin(cx - textSize.x * 0.5f - padX, cy - textSize.y * 0.5f - padY);
+            const ImVec2 bMax(cx + textSize.x * 0.5f + padX, cy + textSize.y * 0.5f + padY);
+            drawList->AddRectFilled(bMin, bMax, makeCol(18, 15, 11, 0.78f * a), 2.0f);
+            drawList->AddRect(bMin, bMax, makeCol(242, 184, 75, 0.85f * a), 2.0f, 0, 1.25f);
+            drawList->AddRectFilled(bMin, ImVec2(bMin.x + 2.5f * dpiScale, bMax.y), makeCol(242, 184, 75, 0.95f * a), 0.0f);
+            const ImVec2 textPos(bMin.x + padX, bMin.y + padY);
+            drawList->AddText(font, fontSize, ImVec2(textPos.x + 1.0f, textPos.y + 1.0f), makeCol(0, 0, 0, 0.70f * a), badgeText.c_str());
+            drawList->AddText(font, fontSize, textPos, makeCol(255, 224, 150, 0.96f * a), badgeText.c_str());
+            if (c.peer)
+            {
+                c.peer->nameplateLastDrawn = true;
+                c.peer->nameplateLastRectLeft = bMin.x;
+                c.peer->nameplateLastRectTop = bMin.y;
+                c.peer->nameplateLastRectRight = bMax.x;
+                c.peer->nameplateLastRectBottom = bMax.y;
+            }
+            ++m_lastRemoteMarkerDrawnCount;
+            continue;
+        }
+
+        const float padX = std::clamp(c.rect.width * 0.055f, 6.0f * dpiScale, 11.0f * dpiScale);
+        const float padY = std::clamp(c.rect.height * 0.09f, 4.0f * dpiScale, 8.0f * dpiScale);
+        const float fontSize = c.rect.fontSize;
+        const float barGap = std::max(2.0f, 2.5f * dpiScale);
+        const float hpBarH = std::max(4.0f, 5.0f * dpiScale);
+        const float subBarH = std::max(3.0f, 3.5f * dpiScale);
+        const float nameRowH = fontSize + 2.0f * dpiScale;
+        const float dividerGap = 3.0f * dpiScale;
+        const bool showDownedFooter = c.downed && c.isPrimary;
+        const float footerH = showDownedFooter ? (fontSize * 0.85f + 4.0f * dpiScale) : 0.0f;
+
+        float totalContentH = nameRowH + dividerGap + 1.0f + dividerGap + hpBarH;
+        if (showShield)
+            totalContentH += barGap + subBarH;
+        if (showPsi)
+            totalContentH += barGap + subBarH;
+        if (showDownedFooter)
+            totalContentH += barGap + footerH;
+
+        const float cardH = totalContentH + padY * 2.0f;
+        const float cardW = c.rect.width;
+        const float centerX = (c.rect.left + c.rect.right) * 0.5f;
+        const float cardLeft = centerX - cardW * 0.5f;
+        const float cardBottom = c.rect.bottom;
+        const float cardTop = cardBottom - cardH;
+        const float cardRight = cardLeft + cardW;
+
+        const ImVec2 qMin(cardLeft, cardTop);
+        const ImVec2 qMax(cardRight, cardBottom);
+
+        // Dark obsidian Prey HUD backing + subtle crisp teal/amber border + vertical accent strip.
+        drawList->AddRectFilled(qMin, qMax, makeCol(11, 18, 23, 0.74f * a), 2.0f);
+        const ImU32 borderCol = lowHp
+            ? makeCol(242, 184, 75, 0.72f * a)
+            : makeCol(103, 179, 183, 0.50f * a);
+        const ImU32 accentCol = c.downed
+            ? makeCol(242, 184, 75, 0.95f * a)
+            : (lowHp ? makeCol(232, 90, 79, 0.95f * a) : makeCol(103, 179, 183, 0.92f * a));
+        drawList->AddRect(qMin, qMax, borderCol, 2.0f, 0, 1.0f);
+        drawList->AddRectFilled(qMin, ImVec2(qMin.x + std::max(2.0f, 2.5f * dpiScale), qMax.y), accentCol, 0.0f);
+
+        // Subtle bottom-center pointer triangle anchoring billboard to player's head.
+        const float ptrHalfW = std::clamp(5.0f * dpiScale, 3.5f, 7.0f);
+        const float ptrH = std::clamp(5.5f * dpiScale, 4.0f, 8.0f);
+        drawList->AddTriangleFilled(
+            ImVec2(centerX - ptrHalfW, cardBottom),
+            ImVec2(centerX + ptrHalfW, cardBottom),
+            ImVec2(centerX, cardBottom + ptrH),
+            makeCol(11, 18, 23, 0.78f * a));
+
+        const float innerLeft = cardLeft + padX + 2.0f * dpiScale;
+        const float innerRight = cardRight - padX;
+        const float innerWidth = std::max(10.0f, innerRight - innerLeft);
+        float cursorY = cardTop + padY;
+
+        // Top row: username (left) + distance (right)
+        const ImVec2 distSize = font
+            ? font->CalcTextSizeA(fontSize * 0.86f, FLT_MAX, 0.0f, distText.c_str())
+            : ImVec2(ImGui::CalcTextSize(distText.c_str()).x * ((fontSize * 0.86f) / baseFontSize), fontSize * 0.86f);
+        const float nameMaxW = std::max(16.0f, innerWidth - distSize.x - 6.0f * dpiScale);
+        std::string drawName = c.name;
+        if (font && drawName.size() > 2)
+        {
+            ImVec2 nameSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, drawName.c_str());
+            while (nameSize.x > nameMaxW && drawName.size() > 3)
+            {
+                drawName.pop_back();
+                nameSize = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, (drawName + "..").c_str());
+            }
+            if (drawName.size() < c.name.size())
+                drawName += "..";
+        }
+        drawList->AddText(font, fontSize, ImVec2(innerLeft + 1.0f, cursorY + 1.0f), makeCol(0, 0, 0, 0.75f * a), drawName.c_str());
+        drawList->AddText(font, fontSize, ImVec2(innerLeft, cursorY), makeCol(240, 246, 250, 0.96f * a), drawName.c_str());
+
+        const ImVec2 distPos(innerRight - distSize.x, cursorY + (fontSize - fontSize * 0.86f) * 0.5f);
+        drawList->AddText(font, fontSize * 0.86f, ImVec2(distPos.x + 1.0f, distPos.y + 1.0f), makeCol(0, 0, 0, 0.70f * a), distText.c_str());
+        drawList->AddText(font, fontSize * 0.86f, distPos, makeCol(164, 200, 208, 0.88f * a), distText.c_str());
+        cursorY += nameRowH + dividerGap;
+
+        // Crisp 1px Prey teal divider.
+        drawList->AddLine(
+            ImVec2(innerLeft, cursorY),
+            ImVec2(innerRight, cursorY),
+            makeCol(103, 179, 183, 0.35f * a),
+            1.0f);
+        cursorY += 1.0f + dividerGap;
+
+        auto drawBar = [&](float y, float height, float ratio, ImU32 fillCol)
+        {
+            const ImVec2 bMin(innerLeft, y);
+            const ImVec2 bMax(innerRight, y + height);
+            drawList->AddRectFilled(bMin, bMax, makeCol(255, 255, 255, 0.14f * a), 0.0f);
+            if (ratio > 0.001f)
+            {
+                const float fillW = std::max(1.0f, innerWidth * std::clamp(ratio, 0.0f, 1.0f));
+                drawList->AddRectFilled(bMin, ImVec2(innerLeft + fillW, y + height), fillCol, 0.0f);
+            }
+        };
+
+        // Health bar (crisp white, coral-red when low, amber when downed).
+        const ImU32 hpCol = c.downed
+            ? makeCol(242, 184, 75, 0.94f * a)
+            : (lowHp ? makeCol(232, 90, 79, 0.94f * a) : makeCol(242, 247, 250, 0.94f * a));
+        drawBar(cursorY, hpBarH, healthRatio, hpCol);
+        cursorY += hpBarH;
+
+        // Shield / Suit Integrity bar (Prey cyan).
+        if (showShield)
+        {
+            cursorY += barGap;
+            drawBar(cursorY, subBarH, armorRatio, makeCol(88, 196, 224, 0.92f * a));
+            cursorY += subBarH;
+        }
+
+        // Psi bar (Prey indigo-violet).
+        if (showPsi)
+        {
+            cursorY += barGap;
+            drawBar(cursorY, subBarH, psiRatio, makeCol(154, 140, 255, 0.92f * a));
+            cursorY += subBarH;
+        }
+
+        // Optional downed / revive prompt footer for primary downed peer.
+        if (showDownedFooter)
+        {
+            cursorY += barGap;
+            std::string footerText = "DOWNED";
+            if (m_remoteRevivePromptActive)
+            {
+                const int pct = static_cast<int>(m_remoteReviveHoldProgress * 100.0f + 0.5f);
+                footerText = "[F] REVIVE " + std::to_string(pct) + "%";
+            }
+            else if (m_remoteReviveDistance > 0.0f && m_remoteReviveDistance <= kRemoteReviveDistanceMeters + 1.5f)
+            {
+                footerText = "[F] REVIVE";
+            }
+            drawList->AddText(font, fontSize * 0.80f, ImVec2(innerLeft + 1.0f, cursorY + 1.0f), makeCol(0, 0, 0, 0.72f * a), footerText.c_str());
+            drawList->AddText(font, fontSize * 0.80f, ImVec2(innerLeft, cursorY), makeCol(255, 214, 128, 0.95f * a), footerText.c_str());
+            if (m_remoteRevivePromptActive)
+            {
+                drawBar(cursorY + fontSize * 0.82f + 1.5f, std::max(2.5f, 3.0f * dpiScale), m_remoteReviveHoldProgress, makeCol(242, 184, 75, 0.95f * a));
+            }
+        }
+
+        if (c.peer)
+        {
+            c.peer->nameplateLastDrawn = true;
+            c.peer->nameplateLastRectLeft = cardLeft;
+            c.peer->nameplateLastRectTop = cardTop;
+            c.peer->nameplateLastRectRight = cardRight;
+            c.peer->nameplateLastRectBottom = cardBottom;
+        }
+        ++m_lastRemoteMarkerDrawnCount;
+    }
+
+    std::ostringstream summary;
+    summary << "marker_probe_peers=" << sameLevelPeerCount
+            << "_drawn=" << m_lastRemoteMarkerDrawnCount
+            << "_occluded=" << m_lastRemoteMarkerOccludedCount
+            << probePeers.str();
+    m_lastRemoteMarkerProbeSummary = summary.str();
 }
 
 void ModMain::DrawCoopHudOverlayPreRender()

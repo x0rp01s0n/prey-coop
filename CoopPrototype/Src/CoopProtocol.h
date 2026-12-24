@@ -47,6 +47,9 @@ constexpr uint32_t kPlayerPoseFlagSlide = 1u << 24;
 constexpr uint32_t kPlayerPoseFlagMimicVisual = 1u << 25;
 constexpr uint32_t kPlayerPoseFlagHacking = 1u << 26;
 constexpr uint32_t kPlayerPoseFlagZeroG = 1u << 27;
+constexpr uint32_t kPlayerPoseFlagVitalsValid = 1u << 28;
+constexpr uint32_t kPlayerPoseFlagPsiVisible = 1u << 29;
+constexpr uint32_t kPlayerPoseFlagArmorVisible = 1u << 30;
 constexpr uint32_t kPlayerPoseWeaponClassPistol = 1u;
 constexpr uint32_t kPlayerPoseWeaponClassShotgun = 2u;
 constexpr uint32_t kPlayerPoseWeaponClassWrench = 3u;
@@ -619,6 +622,12 @@ struct PlayerPosePacket
     float mimicSx = 1.0f;
     float mimicSy = 1.0f;
     float mimicSz = 1.0f;
+    uint16_t healthTenths = 0;
+    uint16_t maxHealthTenths = 0;
+    uint16_t armorTenths = 0;
+    uint16_t maxArmorTenths = 0;
+    uint16_t psiTenths = 0;
+    uint16_t maxPsiTenths = 0;
     char mimicModelPath[kMimicModelPathSize] = {};
 };
 

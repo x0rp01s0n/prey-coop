@@ -1,5 +1,6 @@
 #include "ModMain.h"
 #include "CoopPlayerOrientationPolicy.h"
+#include "CoopRemoteMarkerPolicy.h"
 #include "CoopSaveLevelStatePolicy.h"
 #include "CoopNetConfig.h"
 #include "CoopRuntimeGuards.h"
@@ -983,6 +984,9 @@ bool PlayerPosePacketsEquivalent(
         packet.mimicSx = quantize(packet.mimicSx, 0.002f);
         packet.mimicSy = quantize(packet.mimicSy, 0.002f);
         packet.mimicSz = quantize(packet.mimicSz, 0.002f);
+        packet.healthTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenthsForEquivalence(packet.healthTenths);
+        packet.armorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenthsForEquivalence(packet.armorTenths);
+        packet.psiTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenthsForEquivalence(packet.psiTenths);
     };
     comparableLhs.sequence = 0;
     comparableRhs.sequence = 0;
@@ -53383,6 +53387,15 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             LogCoop(m_lastRuntimeInteropEvent);
         }
     }
+    else if (command == "coop_remote_marker_probe")
+    {
+        action = "remote_marker_probe";
+        m_lastRuntimeInteropEvent = m_lastRemoteMarkerProbeSummary.empty()
+            ? std::string("marker_probe_empty")
+            : m_lastRemoteMarkerProbeSummary;
+        LogCoop(m_lastRuntimeInteropEvent);
+        ok = true;
+    }
     else if (command == "coop_load_level")
     {
         std::string detail;
@@ -59054,6 +59067,54 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
     {
         ++m_localPoseDownwardSamples;
         m_localPoseMinDownwardSpeed = std::min(m_localPoseMinDownwardSpeed, packet.vz);
+    }
+
+    if (ArkPlayer* vitalsPlayer = ArkPlayer::GetInstancePtr())
+    {
+        float localHealth = 0.0f;
+        float localMaxHealth = 0.0f;
+        int localArmor = 0;
+        int localMaxArmor = 0;
+        bool localShowArmor = false;
+        float localPsi = 0.0f;
+        float localMaxPsi = 0.0f;
+        bool localPsiVisible = false;
+        const bool healthOk =
+            TryGuardedCall("build local pose GetHealth", [vitalsPlayer]() { return vitalsPlayer->GetHealth(); }, localHealth, nullptr) &&
+            TryGuardedCall("build local pose GetMaxHealth", [vitalsPlayer]() { return vitalsPlayer->GetMaxHealth(); }, localMaxHealth, nullptr);
+        const bool armorOk =
+            TryGuardedCall("build local pose GetArmor", [vitalsPlayer]() { return vitalsPlayer->GetArmor(); }, localArmor, nullptr) &&
+            TryGuardedCall("build local pose GetMaxArmor", [vitalsPlayer]() { return vitalsPlayer->GetMaxArmor(); }, localMaxArmor, nullptr) &&
+            TryGuardedCall("build local pose m_bShowArmor", [vitalsPlayer]() { return vitalsPlayer->m_bShowArmor; }, localShowArmor, nullptr);
+        CArkPsiComponent& psiComponent = vitalsPlayer->m_playerComponent.GetPsiComponent();
+        const bool psiOk =
+            TryGuardedCall("build local pose psi GetPoints", [&psiComponent]() { return psiComponent.GetPoints(); }, localPsi, nullptr) &&
+            TryGuardedCall("build local pose psi GetMaxPoints", [&psiComponent]() { return psiComponent.GetMaxPoints(); }, localMaxPsi, nullptr) &&
+            TryGuardedCall("build local pose psi IsPsiMeterVisible", [&psiComponent]() { return psiComponent.IsPsiMeterVisible(); }, localPsiVisible, nullptr);
+
+        if (healthOk || armorOk || psiOk)
+        {
+            packet.flags |= CoopProtocol::kPlayerPoseFlagVitalsValid;
+            if (healthOk)
+            {
+                packet.healthTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localHealth);
+                packet.maxHealthTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localMaxHealth);
+            }
+            if (armorOk)
+            {
+                packet.armorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(static_cast<float>(localArmor));
+                packet.maxArmorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(static_cast<float>(localMaxArmor));
+                if (localShowArmor || localMaxArmor > 0)
+                    packet.flags |= CoopProtocol::kPlayerPoseFlagArmorVisible;
+            }
+            if (psiOk)
+            {
+                packet.psiTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localPsi);
+                packet.maxPsiTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localMaxPsi);
+                if (localPsiVisible || localMaxPsi > 0.0f)
+                    packet.flags |= CoopProtocol::kPlayerPoseFlagPsiVisible;
+            }
+        }
     }
 
     return true;
@@ -77763,8 +77824,30 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             }
             if (m_primaryRemotePeerToken == 0)
                 m_primaryRemotePeerToken = packet.sourceAccountToken;
+            auto applyPeerPoseVitals = [](RemotePeerSession& targetPeer, const CoopProtocol::PlayerPosePacket& posePacket)
+            {
+                targetPeer.lastPoseFlags = posePacket.flags;
+                targetPeer.downed = (posePacket.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+                if ((posePacket.flags & CoopProtocol::kPlayerPoseFlagVitalsValid) != 0)
+                {
+                    targetPeer.vitalsValid = true;
+                    targetPeer.health = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.healthTenths);
+                    targetPeer.maxHealth = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.maxHealthTenths);
+                    targetPeer.armor = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.armorTenths);
+                    targetPeer.maxArmor = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.maxArmorTenths);
+                    targetPeer.psi = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.psiTenths);
+                    targetPeer.maxPsi = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.maxPsiTenths);
+                    targetPeer.armorVisible = (posePacket.flags & CoopProtocol::kPlayerPoseFlagArmorVisible) != 0;
+                    targetPeer.psiVisible = (posePacket.flags & CoopProtocol::kPlayerPoseFlagPsiVisible) != 0;
+                }
+            };
             if (packet.sourceAccountToken != m_primaryRemotePeerToken)
             {
+                if (sourcePeer.lastPoseSequence == 0 ||
+                    CoopSerialSequence::IsAfter(packet.sequence, sourcePeer.lastPoseSequence))
+                {
+                    applyPeerPoseVitals(sourcePeer, packet);
+                }
                 ApplyAdditionalRemotePose(sourcePeer, packet);
                 continue;
             }
@@ -77776,6 +77859,7 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             }
             CoopSerialSequence::Observe(packet.sequence, sourcePeer.lastPoseSequence);
             sourcePeer.location = Vec3(packet.px, packet.py, packet.pz);
+            applyPeerPoseVitals(sourcePeer, packet);
             m_lastPrimaryRemotePosePacket = packet;
             m_hasLastPrimaryRemotePosePacket = true;
 
@@ -78618,6 +78702,20 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
             peerIt->second.poseSmoothing.targetSequence = packet.sequence;
             BeginRemotePeerPoseQuarantine(peerIt->second);
         }
+    }
+
+    if (auto statusPeerIt = m_remotePeers.find(m_activeRemotePeerToken); statusPeerIt != m_remotePeers.end())
+    {
+        if (packet.maxHealth > 0.0f && std::isfinite(packet.health) && std::isfinite(packet.maxHealth))
+        {
+            statusPeerIt->second.health = std::max(0.0f, packet.health);
+            statusPeerIt->second.maxHealth = packet.maxHealth;
+            statusPeerIt->second.vitalsValid = true;
+        }
+        if (revived)
+            statusPeerIt->second.downed = false;
+        else if (downed)
+            statusPeerIt->second.downed = true;
     }
 
     if (revived)
