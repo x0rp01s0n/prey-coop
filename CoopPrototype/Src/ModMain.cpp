@@ -33506,7 +33506,8 @@ void ModMain::OnFlashUILoadtimeUpdate(float frameTime)
         const float loadGuardFrameTime = std::max(frameTime, 0.1f);
         TickLoadControlNetwork(loadGuardFrameTime);
         TickCoopLoadGuard(loadGuardFrameTime, false);
-        m_runtimeExtractor.TickControlOnly(loadGuardFrameTime);
+        if (IsOnMainThread())
+            m_runtimeExtractor.TickControlOnly(loadGuardFrameTime);
     }
 
     m_flashLoadtimeUpdateSeconds += std::max(frameTime, 0.1f);
@@ -33531,7 +33532,8 @@ void ModMain::OnFlashUILoadtimeRender()
         constexpr float kLoadingRenderPumpFrameTime = 0.1f;
         TickLoadControlNetwork(kLoadingRenderPumpFrameTime);
         TickCoopLoadGuard(kLoadingRenderPumpFrameTime, false);
-        m_runtimeExtractor.TickControlOnly(kLoadingRenderPumpFrameTime);
+        if (IsOnMainThread())
+            m_runtimeExtractor.TickControlOnly(kLoadingRenderPumpFrameTime);
     }
 }
 
@@ -35087,6 +35089,7 @@ void ModMain::InitHooks()
 void ModMain::InitSystem(const ModInitInfo& initInfo, ModDllInfo& dllInfo)
 {
     BaseClass::InitSystem(initInfo, dllInfo);
+    m_mainThreadId.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
     CoopPtrHygiene::Initialize();
     LoadPersistentConfig();
     InstallCrashExceptionHandler();
@@ -38790,6 +38793,8 @@ void ModMain::OnArkSaveLoadSerializePersistentStateHook(
 //---------------------------------------------------------------------------------
 void ModMain::MainUpdate(unsigned updateFlags)
 {
+    m_mainThreadId.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
+    DrainPendingMainThreadLoadGame();
     const float frameTime = gEnv && gEnv->pTimer ? gEnv->pTimer->GetFrameTime() : 0.0f;
     const float realFrameTime = gEnv && gEnv->pTimer ? gEnv->pTimer->GetRealFrameTime() : frameTime;
     ProcessSharedDropDeliveryRecoveryFault();
@@ -48065,6 +48070,17 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             {
                 ok = false;
                 action = "load_game_no_save";
+            }
+            else if (!IsOnMainThread())
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+                    m_pendingMainThreadRuntimeLoadPath = savePath;
+                }
+                m_lastSaveLoadEvent = "deferred runtime load game to main thread: " + savePath;
+                LogCoop(m_lastSaveLoadEvent);
+                ok = true;
+                action = "load_game_deferred_main_thread";
             }
             else
             {
@@ -58324,16 +58340,26 @@ void ModMain::TickNetwork(float frameTime)
 
 void ModMain::TickLoadControlNetwork(float frameTime)
 {
-    if (m_loadControlNetworkPumpRunning ||
-        m_networkMode == CoopNetworkMode::Off ||
+    if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
         !m_saveLoadGuardActive)
     {
         return;
     }
+    if (m_loadControlNetworkPumpRunning.exchange(true, std::memory_order_acq_rel))
+        return;
 
-    m_loadControlNetworkPumpRunning = true;
-    m_loadControlNetworkPumpActive = true;
+    struct ScopedLoadControlPumpGuard
+    {
+        bool& active;
+        std::atomic<bool>& running;
+        ScopedLoadControlPumpGuard(bool& a, std::atomic<bool>& r) : active(a), running(r) { active = true; }
+        ~ScopedLoadControlPumpGuard()
+        {
+            active = false;
+            running.store(false, std::memory_order_release);
+        }
+    } pumpGuard(m_loadControlNetworkPumpActive, m_loadControlNetworkPumpRunning);
     TickCoopNetSession();
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ?
         "host load-control receive failed" : "client load-control receive failed");
@@ -58354,8 +58380,6 @@ void ModMain::TickLoadControlNetwork(float frameTime)
             TickAreaJournalTransfer(frameTime);
         }
     }
-    m_loadControlNetworkPumpActive = false;
-    m_loadControlNetworkPumpRunning = false;
 }
 
 void ModMain::TickSessionSend(float frameTime)
@@ -81961,6 +81985,75 @@ void ModMain::TickWorldSyncControl(float frameTime)
         m_lastWorldSyncEvent = "sent host world request";
 }
 
+bool ModMain::IsOnMainThread() const
+{
+    const uint32_t mainId = m_mainThreadId.load(std::memory_order_relaxed);
+    return mainId == 0 || mainId == static_cast<uint32_t>(GetCurrentThreadId());
+}
+
+void ModMain::DrainPendingMainThreadLoadGame()
+{
+    if (!IsOnMainThread())
+        return;
+    if (m_saveLoadGuardActive && !m_waitingForPostLoadContinue)
+        return;
+
+    bool runReceivedSaveLoad = false;
+    bool runHostWorldOffer = false;
+    CoopProtocol::WorldSyncPacket hostWorldOffer = {};
+    std::string runtimeLoadPath;
+    {
+        std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+        if (m_pendingMainThreadReceivedSaveLoad)
+        {
+            runReceivedSaveLoad = true;
+            m_pendingMainThreadReceivedSaveLoad = false;
+            m_pendingMainThreadHostWorldOfferValid = false;
+            m_pendingMainThreadRuntimeLoadPath.clear();
+        }
+        else if (m_pendingMainThreadHostWorldOfferValid)
+        {
+            runHostWorldOffer = true;
+            hostWorldOffer = m_pendingMainThreadHostWorldOffer;
+            m_pendingMainThreadHostWorldOfferValid = false;
+            m_pendingMainThreadRuntimeLoadPath.clear();
+        }
+        else if (!m_pendingMainThreadRuntimeLoadPath.empty())
+        {
+            runtimeLoadPath.swap(m_pendingMainThreadRuntimeLoadPath);
+        }
+    }
+
+    if (runReceivedSaveLoad)
+    {
+        LogCoop("draining deferred received host save load on main thread");
+        TryLoadReceivedHostSave();
+        return;
+    }
+    if (runHostWorldOffer)
+    {
+        LogCoop("draining deferred direct host save load on main thread");
+        TryLoadHostWorldSave(hostWorldOffer);
+        return;
+    }
+    if (!runtimeLoadPath.empty() && gEnv && gEnv->pGame && gEnv->pGame->GetIGameFramework())
+    {
+        m_lastSaveLoadEvent = "draining deferred runtime load game on main thread: " + runtimeLoadPath;
+        LogCoop(m_lastSaveLoadEvent);
+        if (m_networkMode == CoopNetworkMode::Host && m_hasRemoteEndpoint)
+            m_pendingHostSaveLoadBroadcastAfterLoad = true;
+
+        struct ScopedAuthorizedClientLoad
+        {
+            bool& flag;
+            bool previous;
+            explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+            ~ScopedAuthorizedClientLoad() { flag = previous; }
+        } allowClientLoad(m_allowAuthorizedClientLoadGame);
+        gEnv->pGame->GetIGameFramework()->LoadGame(runtimeLoadPath.c_str(), false, true);
+    }
+}
+
 bool ModMain::TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet)
 {
     if (m_networkMode != CoopNetworkMode::Client)
@@ -81971,6 +82064,18 @@ bool ModMain::TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet)
     {
         m_lastWorldSyncEvent = "host world needs save transfer";
         return false;
+    }
+
+    if (!IsOnMainThread())
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+            m_pendingMainThreadHostWorldOffer = packet;
+            m_pendingMainThreadHostWorldOfferValid = true;
+        }
+        m_lastWorldSyncEvent = "deferred host save load to main thread " + savePath;
+        LogCoop(m_lastWorldSyncEvent);
+        return true;
     }
 
     if (!gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
@@ -82414,6 +82519,8 @@ void ModMain::TickSaveTransfer(float frameTime)
                 return;
             }
 
+            if (!IsOnMainThread())
+                return;
             RequestHostSaveTransferSnapshot();
             return;
         }
@@ -82502,6 +82609,17 @@ bool ModMain::TryLoadReceivedHostSave()
 {
     if (m_networkMode != CoopNetworkMode::Client || m_saveTransferReceivePath.empty())
         return false;
+
+    if (!IsOnMainThread())
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+            m_pendingMainThreadReceivedSaveLoad = true;
+        }
+        m_lastSaveTransferEvent = "deferred received host save load to main thread";
+        LogCoop(m_lastSaveTransferEvent + ": " + m_saveTransferReceivePath);
+        return true;
+    }
 
     if (!gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
     {

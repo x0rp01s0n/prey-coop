@@ -2424,6 +2424,8 @@ private:
     void QueueClientHostWorldRequest();
     void SendClientWorldReady();
     void TickWorldSyncControl(float frameTime);
+    bool IsOnMainThread() const;
+    void DrainPendingMainThreadLoadGame();
     bool TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet);
     void ResetWorldSyncControlState(const char* lastEvent);
     bool BeginHostSaveTransfer();
@@ -5137,7 +5139,13 @@ private:
     bool m_clientParallelHostLoadActive = false;
     bool m_clientParallelHostLoadConfirmed = false;
     bool m_loadControlNetworkPumpActive = false;
-    bool m_loadControlNetworkPumpRunning = false;
+    std::atomic<bool> m_loadControlNetworkPumpRunning{false};
+    std::atomic<uint32_t> m_mainThreadId{0};
+    std::mutex m_pendingMainThreadLoadGameMutex;
+    bool m_pendingMainThreadReceivedSaveLoad = false;
+    bool m_pendingMainThreadHostWorldOfferValid = false;
+    CoopProtocol::WorldSyncPacket m_pendingMainThreadHostWorldOffer = {};
+    std::string m_pendingMainThreadRuntimeLoadPath;
     bool m_hostInternalSnapshotSaveActive = false;
     bool m_hostInternalSnapshotWriteCompleteReceived = false;
     bool m_hostInternalSnapshotWriteCompleteObserved = false;
