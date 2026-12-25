@@ -1214,33 +1214,88 @@ void ModMain::DrawJoinOverlayImGui(float nowSeconds)
 
 void ModMain::DrawDownedHudOverlay()
 {
+    const bool beingRevived =
+        m_localPlayerDowned &&
+        m_localBeingRevivedRemainingSeconds > 0.0f;
+    const bool revivingRemote =
+        !m_localPlayerDowned &&
+        m_remoteReviveHoldState.holding &&
+        m_remoteReviveHoldProgress > 0.0f;
     const bool shouldShow = m_showCoopHudOverlay &&
         m_downedModeEnabled &&
-        (m_localPlayerDowned || m_previewCoopHudOverlay);
+        (m_localPlayerDowned || revivingRemote || m_previewCoopHudOverlay);
 
     if (!shouldShow)
     {
         m_lastDownedHudOverlayLogTime = -1000.0f;
+        m_lastHudDownedBeingRevived = false;
+        m_lastHudRevivingRemote = false;
+        m_lastHudDownedRevivePercent = -1;
         m_nullUi.ClearNotice(NullUiNoticeSlot::Downed);
         return;
     }
 
+    const int activePercent = beingRevived
+        ? std::clamp(static_cast<int>(std::lround(m_localBeingRevivedProgress * 100.0f)), 0, 100)
+        : (revivingRemote
+            ? std::clamp(static_cast<int>(std::lround(m_remoteReviveHoldProgress * 100.0f)), 0, 100)
+            : -1);
+    const int quantizedPercent = activePercent >= 0 ? (activePercent / 5) * 5 : -1;
+    const bool stateChanged =
+        beingRevived != m_lastHudDownedBeingRevived ||
+        revivingRemote != m_lastHudRevivingRemote ||
+        quantizedPercent != m_lastHudDownedRevivePercent;
+
     const float now = GetHudNowSeconds();
-    if (now - m_lastDownedHudOverlayLogTime < kDownedFeedbackRefreshSeconds)
+    if (!stateChanged && now - m_lastDownedHudOverlayLogTime < kDownedFeedbackRefreshSeconds)
         return;
 
     m_lastDownedHudOverlayLogTime = now;
+    m_lastHudDownedBeingRevived = beingRevived;
+    m_lastHudRevivingRemote = revivingRemote;
+    m_lastHudDownedRevivePercent = quantizedPercent;
+
+    auto resolvePeerName = [this](uint64_t token) -> std::string
+    {
+        if (token != 0)
+        {
+            const auto it = m_remotePeers.find(token);
+            if (it != m_remotePeers.end() && !it->second.username.empty())
+                return it->second.username;
+        }
+        return "Teammate";
+    };
+
     std::string message = "COOP DOWNED HUD PREVIEW";
     if (m_teamWipe)
+    {
         message = "TEAM WIPE - Waiting for host checkpoint";
+    }
+    else if (beingRevived)
+    {
+        message =
+            resolvePeerName(m_localBeingRevivedByToken) +
+            " IS REVIVING YOU (" + std::to_string(activePercent) + "%) - Hold still";
+    }
     else if (m_localPlayerDowned)
-        message = "YOU ARE DOWNED - Find another player to revive you";
+    {
+        message = "YOU ARE DOWNED - Crawl toward a teammate to be revived";
+    }
+    else if (revivingRemote)
+    {
+        message =
+            "REVIVING " + resolvePeerName(m_remoteReviveHoldState.targetToken) +
+            "... " + std::to_string(activePercent) + "%";
+    }
     m_nullUi.ShowNotice(NullUiNoticeSlot::Downed, NullUiLayer::PreyHud, message, now, kDownedFeedbackDurationSeconds);
 }
 
 void ModMain::ClearDownedHudOverlay()
 {
     m_lastDownedHudOverlayLogTime = -1000.0f;
+    m_lastHudDownedBeingRevived = false;
+    m_lastHudRevivingRemote = false;
+    m_lastHudDownedRevivePercent = -1;
     m_previewCoopHudOverlay = false;
     m_nullUi.ClearNotice(NullUiNoticeSlot::Downed);
 }

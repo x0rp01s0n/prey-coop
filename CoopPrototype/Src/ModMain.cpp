@@ -917,6 +917,7 @@ constexpr float kRemoteReviveDistanceMeters = 2.8f;
 constexpr float kRemoteReviveFacingDot = 0.25f;
 constexpr float kRemoteReviveHoldSeconds = 2.0f;
 constexpr float kRemoteReviveHoldMilliseconds = kRemoteReviveHoldSeconds;
+constexpr float kPostReviveDownedGraceSeconds = 1.5f;
 constexpr float kDownedFeedbackDurationSeconds = 3.8f;
 constexpr float kDownedFeedbackRefreshSeconds = 3.0f;
 constexpr float kUnstuckTeleportOffsetMeters = 2.0f;
@@ -28485,12 +28486,20 @@ void ModMain::ResetRuntimeWorldRefsForLoad(const char* reason)
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
     m_localDownedAttentionObjectDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedSavedPsiPowers = false;
     m_proxyDownedSideEffectsDisabled = false;
     m_remoteProxySlotVisualsDisabled = false;
@@ -41957,6 +41966,14 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << " areaJournalLast=" << StatusToken(areaJournalLastEvent)
         << " downedLocal=" << (m_localPlayerDowned ? 1 : 0)
         << " downedRemote=" << (m_remotePlayerDowned ? 1 : 0)
+        << " downedUi="
+            << (m_localDownedInteractionPromptDisabled ? 1 : 0) << "/"
+            << (m_localDownedReviveMovementLocked ? 1 : 0) << "/"
+            << static_cast<int>(std::lround(m_localBeingRevivedProgress * 100.0f)) << "/"
+            << (m_remoteReviveHoldState.holding ? 1 : 0) << "/"
+            << static_cast<int>(std::lround(m_remoteReviveHoldProgress * 100.0f)) << "/"
+            << (ArkPlayer::GetInstancePtr() ? ArkPlayer::GetInstance().m_interaction.m_disableInteractionPromptCount : -1) << "/"
+            << (ArkPlayer::GetInstancePtr() ? (ArkPlayer::GetInstance().m_movementFSM.m_bMovementRestricted ? 1 : 0) : -1)
         << " deathFeedback=" << (m_nativeDeathFeedbackActive ? 1 : 0)
             << "/" << m_nativeDeathFeedbackRemainingSeconds
             << "/" << (m_teamWipe ? 1 : 0)
@@ -56242,6 +56259,13 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
         m_networkStatus = "queued runtime remote revive";
         action = "revive_remote";
     }
+    else if (command == "coop_revive_hold_test")
+    {
+        const std::string mode = args.empty() ? std::string("on") : ToLowerAscii(args.front());
+        m_debugForceReviveUseHeld = (mode == "on" || mode == "1" || mode == "true" || mode == "start");
+        action = m_debugForceReviveUseHeld ? "revive_hold_test_on" : "revive_hold_test_off";
+        m_networkStatus = m_debugForceReviveUseHeld ? "debug revive hold enabled" : "debug revive hold disabled";
+    }
     else if (command == "coop_unstuck_to_remote")
     {
         m_pendingUnstuckToRemote = true;
@@ -57158,10 +57182,16 @@ void ModMain::StartHost()
     m_pendingReviveLocalMaxHealth = 0.0f;
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedAttentionClearAccumulator = 0.0f;
     m_localDownedFocusCleanupAccumulator = 0.0f;
     m_localDownedAttentionScanCursor = 0;
@@ -57170,6 +57200,8 @@ void ModMain::StartHost()
     m_localPlayerStanceWritesDisabled = false;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
     m_localDownedEquipmentWritesDisabled = false;
     m_localDownedSavedPsiPowers = false;
     m_localDownedSavedSelectedPower = 15;
@@ -57629,10 +57661,16 @@ void ModMain::StartClient()
     m_pendingReviveLocalMaxHealth = 0.0f;
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedAttentionClearAccumulator = 0.0f;
     m_localDownedFocusCleanupAccumulator = 0.0f;
     m_localDownedAttentionScanCursor = 0;
@@ -57641,6 +57679,8 @@ void ModMain::StartClient()
     m_localPlayerStanceWritesDisabled = false;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
     m_localDownedEquipmentWritesDisabled = false;
     m_localDownedSavedPsiPowers = false;
     m_localDownedSavedSelectedPower = 15;
@@ -58158,16 +58198,24 @@ void ModMain::StopNetwork()
     m_pendingReviveLocalMaxHealth = 0.0f;
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedAttentionClearAccumulator = 0.0f;
     m_localPlayerHealthWritesDisabled = false;
     m_internalPlayerHealthWrite = false;
     m_localPlayerStanceWritesDisabled = false;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
     m_localDownedEquipmentWritesDisabled = false;
     m_localDownedSavedPsiPowers = false;
     m_localDownedSavedSelectedPower = 15;
@@ -59427,7 +59475,7 @@ bool ModMain::BuildRemotePlayerDamagePacket(CoopProtocol::RemotePlayerDamagePack
     return true;
 }
 
-bool ModMain::BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth)
+bool ModMain::BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth, uint64_t targetAccountToken)
 {
     packet.magic = CoopProtocol::kPacketMagic;
     packet.version = CoopProtocol::kProtocolVersion;
@@ -59445,6 +59493,7 @@ bool ModMain::BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, 
     packet.maxHealth = maxHealth;
     packet.flags = flags;
     packet.reason = reason;
+    packet.targetAccountToken = targetAccountToken;
 
     return true;
 }
@@ -74799,9 +74848,12 @@ ReliableSemanticKey BuildReliableSemanticKey(uint16_t payloadType, const void* p
             break;
         constexpr uint32_t transientFlags =
             CoopProtocol::kPlayerStatusFlagTeleport |
-            CoopProtocol::kPlayerStatusFlagUnreachableRecovery;
+            CoopProtocol::kPlayerStatusFlagUnreachableRecovery |
+            CoopProtocol::kPlayerStatusFlagReviveInProgress;
         if ((packet.flags & transientFlags) != 0)
             break;
+        key.primary = packet.sourceAccountToken;
+        key.secondary = packet.targetAccountToken;
         key.kind = payloadType;
         key.valid = true;
         break;
@@ -77171,7 +77223,8 @@ void ModMain::ApplyAdditionalRemotePose(
     ForceEntityRenderable(*entity);
     ApplyProxyNoPropCollision(*entity, "additional remote pose");
 
-    const bool downed = (packet.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+    const bool rawDowned = (packet.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+    const bool downed = rawDowned && peer.reviveSuppressDownedPoseSeconds <= 0.0f;
     peer.downed = downed;
     if (m_activeRemotePeerToken == peer.accountToken)
         m_remotePlayerDowned = downed;
@@ -78124,7 +78177,9 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             auto applyPeerPoseVitals = [](RemotePeerSession& targetPeer, const CoopProtocol::PlayerPosePacket& posePacket)
             {
                 targetPeer.lastPoseFlags = posePacket.flags;
-                targetPeer.downed = (posePacket.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+                const bool poseDowned = (posePacket.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+                if (!poseDowned || targetPeer.reviveSuppressDownedPoseSeconds <= 0.0f)
+                    targetPeer.downed = poseDowned;
                 if ((posePacket.flags & CoopProtocol::kPlayerPoseFlagVitalsValid) != 0)
                 {
                     targetPeer.vitalsValid = true;
@@ -78906,20 +78961,79 @@ void ModMain::HandleRemotePlayerDamage(const CoopProtocol::RemotePlayerDamagePac
 
 void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
 {
-    if (CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, m_lastPlayerStatusSequence))
-    {
-        m_networkStatus =
-            "ignored stale player status seq " + std::to_string(packet.sequence) +
-            " last " + std::to_string(m_lastPlayerStatusSequence) +
-            " flags " + std::to_string(packet.flags);
-        return;
-    }
-
     const bool downed = (packet.flags & CoopProtocol::kPlayerStatusFlagDowned) != 0;
     const bool revived = (packet.flags & CoopProtocol::kPlayerStatusFlagRevived) != 0;
     const bool teamWipe = (packet.flags & CoopProtocol::kPlayerStatusFlagTeamWipe) != 0;
     const bool teleport = (packet.flags & CoopProtocol::kPlayerStatusFlagTeleport) != 0;
     const bool targetLocalPlayer = (packet.flags & CoopProtocol::kPlayerStatusFlagTargetLocalPlayer) != 0;
+    const bool reviveInProgress = (packet.flags & CoopProtocol::kPlayerStatusFlagReviveInProgress) != 0;
+
+    const CoopRevivePolicy::PlayerStatusRoutingDecision routing =
+        CoopRevivePolicy::EvaluatePlayerStatusRouting(
+            m_networkMode == CoopNetworkMode::Host,
+            GetLocalAccountToken(),
+            packet.sourceAccountToken,
+            packet.targetAccountToken,
+            targetLocalPlayer,
+            reviveInProgress,
+            downed,
+            revived);
+
+    // Unreliable revive-in-progress heartbeats bypass m_lastPlayerStatusSequence
+    // so they never stall or get rejected by reliable Downed/Revived packets.
+    if (reviveInProgress)
+    {
+        if (routing.relayToTargetToken != 0)
+        {
+            const auto targetIt = m_remotePeers.find(routing.relayToTargetToken);
+            if (targetIt != m_remotePeers.end() && targetIt->second.address != 0 && targetIt->second.port != 0)
+            {
+                SendPacketTo(
+                    &packet,
+                    sizeof(packet),
+                    targetIt->second.address,
+                    targetIt->second.port,
+                    "relay revive progress failed");
+            }
+            return;
+        }
+
+        if (routing.applyLocally && m_localPlayerDowned)
+        {
+            const float progress = std::clamp(std::isfinite(packet.health) ? packet.health : 0.0f, 0.0f, 1.0f);
+            if (progress > 0.0f)
+            {
+                m_localBeingRevivedRemainingSeconds = CoopRevivePolicy::kReviveInProgressTimeoutSeconds;
+                m_localBeingRevivedProgress = progress;
+                m_localBeingRevivedByToken = packet.sourceAccountToken;
+            }
+            else if (m_localBeingRevivedByToken == 0 || m_localBeingRevivedByToken == packet.sourceAccountToken)
+            {
+                m_localBeingRevivedRemainingSeconds = 0.0f;
+                m_localBeingRevivedProgress = 0.0f;
+                m_localBeingRevivedByToken = 0;
+            }
+        }
+        return;
+    }
+
+    uint32_t* sequenceTracker = &m_lastPlayerStatusSequence;
+    if (packet.sourceAccountToken != 0 && packet.sourceAccountToken != m_activeRemotePeerToken)
+    {
+        auto sourcePeerIt = m_remotePeers.find(packet.sourceAccountToken);
+        if (sourcePeerIt != m_remotePeers.end())
+            sequenceTracker = &sourcePeerIt->second.lastPlayerStatusSequence;
+    }
+
+    if (CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, *sequenceTracker))
+    {
+        m_networkStatus =
+            "ignored stale player status seq " + std::to_string(packet.sequence) +
+            " last " + std::to_string(*sequenceTracker) +
+            " flags " + std::to_string(packet.flags);
+        return;
+    }
+
     const Vec3 position(packet.px, packet.py, packet.pz);
     const Quat rotation(packet.qw, packet.qx, packet.qy, packet.qz);
     if (!IsFiniteTransform(position, rotation))
@@ -78928,8 +79042,44 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
         return;
     }
 
-    CoopSerialSequence::Observe(packet.sequence, m_lastPlayerStatusSequence);
+    CoopSerialSequence::Observe(packet.sequence, *sequenceTracker);
+    if (sequenceTracker == &m_lastPlayerStatusSequence && m_activeRemotePeerToken != 0)
+    {
+        if (auto activeIt = m_remotePeers.find(m_activeRemotePeerToken); activeIt != m_remotePeers.end())
+            activeIt->second.lastPlayerStatusSequence = m_lastPlayerStatusSequence;
+    }
     ++m_receivedPlayerStatusPackets;
+
+    // Multi-peer Host relay: Client A reviving Client B.
+    if (routing.relayToTargetToken != 0)
+    {
+        const auto targetIt = m_remotePeers.find(routing.relayToTargetToken);
+        if (targetIt != m_remotePeers.end() && targetIt->second.address != 0 && targetIt->second.port != 0)
+        {
+            if (revived)
+            {
+                targetIt->second.downed = false;
+                targetIt->second.reviveSuppressDownedPoseSeconds = kPostReviveDownedGraceSeconds;
+                if (targetIt->second.proxyEntityId != INVALID_ENTITYID)
+                    UnregisterProxyReviveInteraction(targetIt->second.proxyEntityId);
+                if (routing.relayToTargetToken == m_activeRemotePeerToken)
+                {
+                    m_remotePlayerDowned = false;
+                    m_remoteReviveSuppressDownedPoseSeconds = kPostReviveDownedGraceSeconds;
+                }
+                RefreshHostTeamWipeState("relayed client revive");
+            }
+            SendPlayerStatusTo(packet, targetIt->second.address, targetIt->second.port, "relay player status failed");
+            for (int i = 0; i < 2; ++i)
+                SendPacketTo(&packet, sizeof(packet), targetIt->second.address, targetIt->second.port, "relay player status burst failed");
+            m_networkStatus = "relayed player status to target " + std::to_string(routing.relayToTargetToken);
+        }
+        return;
+    }
+
+    if (!routing.applyLocally)
+        return;
+
     const bool authoritativeTeamWipe =
         teamWipe &&
         m_networkMode == CoopNetworkMode::Client &&
@@ -78964,46 +79114,52 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
         return;
     }
 
+    const uint64_t statusPeerToken = packet.sourceAccountToken != 0 ? packet.sourceAccountToken : m_activeRemotePeerToken;
+    auto statusPeerIt = m_remotePeers.find(statusPeerToken);
+
     if (teleport && IsSessionGameplayReady())
     {
-        m_remotePlayerLocation = position;
-        const auto peerIt = m_remotePeers.find(m_activeRemotePeerToken);
-        if (peerIt != m_remotePeers.end())
+        if (statusPeerToken == m_activeRemotePeerToken)
+            m_remotePlayerLocation = position;
+        if (statusPeerIt != m_remotePeers.end())
         {
-            peerIt->second.location = position;
-            ResetRemotePeerPoseSmoothing(peerIt->second, position, rotation, true);
-            peerIt->second.poseSmoothing.targetSequence = packet.sequence;
-            BeginRemotePeerPoseQuarantine(peerIt->second);
+            statusPeerIt->second.location = position;
+            ResetRemotePeerPoseSmoothing(statusPeerIt->second, position, rotation, true);
+            statusPeerIt->second.poseSmoothing.targetSequence = packet.sequence;
+            BeginRemotePeerPoseQuarantine(statusPeerIt->second);
         }
-        if (IEntity* proxyEntity = GetProxyEntity())
+        IEntity* proxyEntity = statusPeerIt != m_remotePeers.end() && statusPeerIt->second.proxyEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem
+            ? gEnv->pEntitySystem->GetEntity(statusPeerIt->second.proxyEntityId)
+            : GetProxyEntity();
+        if (proxyEntity)
         {
             const bool transformApplied = ApplyRemoteProxyTransform(
                 *proxyEntity,
                 position,
                 rotation,
                 "remote player status teleport");
-            if (transformApplied && peerIt != m_remotePeers.end())
+            if (transformApplied && statusPeerIt != m_remotePeers.end())
             {
-                peerIt->second.poseSmoothing.hardSnapPending = false;
+                statusPeerIt->second.poseSmoothing.hardSnapPending = false;
             }
-            ResetProxyHealthBaseline();
+            if (statusPeerToken == m_activeRemotePeerToken)
+                ResetProxyHealthBaseline();
         }
     }
     else if (downed || revived)
     {
         // Down/revive is a presentation reset as well as an animation edge;
         // do not carry the prior locomotion velocity through that transition.
-        const auto peerIt = m_remotePeers.find(m_activeRemotePeerToken);
-        if (peerIt != m_remotePeers.end())
+        if (statusPeerIt != m_remotePeers.end())
         {
-            peerIt->second.location = position;
-            ResetRemotePeerPoseSmoothing(peerIt->second, position, rotation, true);
-            peerIt->second.poseSmoothing.targetSequence = packet.sequence;
-            BeginRemotePeerPoseQuarantine(peerIt->second);
+            statusPeerIt->second.location = position;
+            ResetRemotePeerPoseSmoothing(statusPeerIt->second, position, rotation, true);
+            statusPeerIt->second.poseSmoothing.targetSequence = packet.sequence;
+            BeginRemotePeerPoseQuarantine(statusPeerIt->second);
         }
     }
 
-    if (auto statusPeerIt = m_remotePeers.find(m_activeRemotePeerToken); statusPeerIt != m_remotePeers.end())
+    if (statusPeerIt != m_remotePeers.end())
     {
         if (packet.maxHealth > 0.0f && std::isfinite(packet.health) && std::isfinite(packet.maxHealth))
         {
@@ -79012,15 +79168,45 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
             statusPeerIt->second.vitalsValid = true;
         }
         if (revived)
+        {
             statusPeerIt->second.downed = false;
-        else if (downed)
+            statusPeerIt->second.reviveSuppressDownedPoseSeconds = 0.0f;
+            if (statusPeerIt->second.proxyEntityId != INVALID_ENTITYID)
+                UnregisterProxyReviveInteraction(statusPeerIt->second.proxyEntityId);
+        }
+        else if (downed && statusPeerIt->second.reviveSuppressDownedPoseSeconds <= 0.0f)
+        {
             statusPeerIt->second.downed = true;
+            if (statusPeerIt->second.proxyEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            {
+                if (IEntity* peerProxy = gEnv->pEntitySystem->GetEntity(statusPeerIt->second.proxyEntityId))
+                    RegisterProxyReviveInteraction(*peerProxy);
+            }
+        }
     }
 
-    if (revived)
-        SetRemotePlayerDowned(false);
-    else if (downed)
-        SetRemotePlayerDowned(true);
+    if (statusPeerToken == m_activeRemotePeerToken)
+    {
+        if (revived)
+            SetRemotePlayerDowned(false);
+        else if (downed)
+            SetRemotePlayerDowned(true);
+    }
+    else if (downed || revived)
+    {
+        RefreshHostTeamWipeState(downed ? "remote peer downed" : "remote peer revived");
+    }
+
+    // Multi-peer Host broadcast: propagate peer downed/revived status to other Clients.
+    if (routing.broadcastToOtherPeers && m_remotePeers.size() > 1)
+    {
+        for (const auto& entry : m_remotePeers)
+        {
+            if (entry.first == statusPeerToken || entry.second.address == 0 || entry.second.port == 0)
+                continue;
+            SendPlayerStatusTo(packet, entry.second.address, entry.second.port, "broadcast peer status failed");
+        }
+    }
 
     if (m_networkMode == CoopNetworkMode::Host && downed && m_autoTeleportRemoteDownedToHost)
         TeleportRemoteProxyNearLocal(packet.reason);
@@ -92759,15 +92945,6 @@ bool ModMain::HandleProxyReviveInteraction(IEntity* entity, EArkInteractionMode 
 
     if (!IsRemoteReviveInteractionAvailable(entity))
         return false;
-
-    for (const auto& entry : m_remotePeers)
-    {
-        if (entry.second.proxyEntityId == entity->GetId())
-        {
-            ActivateRemotePeerContext(entry.first);
-            break;
-        }
-    }
 
     if (mode != EArkInteractionMode::holdUse)
         return false;

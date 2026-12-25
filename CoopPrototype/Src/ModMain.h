@@ -14,6 +14,7 @@
 
 #include "CoopProtocol.h"
 #include "CoopLivePropInterpBuffer.h"
+#include "CoopRevivePolicy.h"
 #include "Coop3dNametagRenderer.h"
 #include "CoopDialogueWire.h"
 #include "CoopPlayerStateStore.h"
@@ -1509,6 +1510,7 @@ private:
         bool weaponVisualLowCrouched = false;
         bool weaponVisualZeroG = false;
         bool downed = false;
+        float reviveSuppressDownedPoseSeconds = 0.0f;
         bool sessionReady = false;
         float health = 0.0f;
         float maxHealth = 0.0f;
@@ -1977,7 +1979,7 @@ private:
     bool BuildSessionHelloPacket(CoopProtocol::SessionHelloPacket& packet);
     bool BuildAreaLeasePacket(CoopProtocol::AreaLeasePacket& packet, CoopProtocol::AreaLeaseCommand command);
     bool BuildRemotePlayerDamagePacket(CoopProtocol::RemotePlayerDamagePacket& packet, const HitInfo& hitInfo, float damage, float healthBefore, float healthAfter, float maxHealth);
-    bool BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth);
+    bool BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth, uint64_t targetAccountToken = 0);
     bool BuildTestMimicSpawnPacket(CoopProtocol::TestMimicSpawnPacket& packet, const Vec3& position, const Quat& rotation, uint32_t flags);
     bool BuildTestMimicStatePacket(CoopProtocol::TestMimicStatePacket& packet);
     bool BuildEnemyStatePacket(EnemyAuthorityState& state, CoopProtocol::TestMimicStatePacket& packet);
@@ -2765,7 +2767,8 @@ private:
         std::string* failureReason = nullptr);
     void ApplyRemotePoseToProxy(const CoopProtocol::PlayerPosePacket& packet, bool presentationReplay = false);
     void ProcessPendingDebugActions();
-    void SendRemoteReviveCommand();
+    void SendRemoteReviveCommand(uint64_t targetAccountToken = 0);
+    void SendRemoteReviveProgress(uint64_t targetAccountToken, float progress);
     bool SetLocalPlayerHealthSafe(float health, const char* reason);
     bool SetLocalPlayerStanceSafe(int stance, const char* reason);
     void ApplyLocalDownedStance(ArkPlayer& player);
@@ -5100,6 +5103,17 @@ private:
     bool m_localDownedInputDisabled = false;
     bool m_localDownedWeaponDisabled = false;
     bool m_localDownedAttentionObjectDisabled = false;
+    bool m_localDownedInteractionPromptDisabled = false;
+    bool m_localDownedReviveMovementLocked = false;
+    float m_localBeingRevivedRemainingSeconds = 0.0f;
+    float m_localBeingRevivedProgress = 0.0f;
+    uint64_t m_localBeingRevivedByToken = 0;
+    CoopRevivePolicy::ReviveHoldState m_remoteReviveHoldState;
+    float m_remoteReviveHeartbeatAccumulator = 0.0f;
+    bool m_lastHudDownedBeingRevived = false;
+    bool m_lastHudRevivingRemote = false;
+    int m_lastHudDownedRevivePercent = -1;
+    bool m_debugForceReviveUseHeld = false;
     bool m_nativeDeathFeedbackActive = false;
     bool m_nativeDeathFeedbackByRecycler = false;
     bool m_nativeDeathFeedbackPresentationComplete = false;

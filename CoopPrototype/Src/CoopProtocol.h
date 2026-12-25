@@ -179,6 +179,7 @@ constexpr uint32_t kPlayerStatusFlagTeamWipe = 1u << 2;
 constexpr uint32_t kPlayerStatusFlagTeleport = 1u << 3;
 constexpr uint32_t kPlayerStatusFlagUnreachableRecovery = 1u << 4;
 constexpr uint32_t kPlayerStatusFlagTargetLocalPlayer = 1u << 5;
+constexpr uint32_t kPlayerStatusFlagReviveInProgress = 1u << 6;
 constexpr uint32_t kRemoteDamageFlagAimed = 1u << 0;
 constexpr uint32_t kRemoteDamageFlagKnocksDown = 1u << 1;
 constexpr uint32_t kRemoteDamageFlagKnocksDownLeg = 1u << 2;
@@ -1438,6 +1439,7 @@ struct PlayerStatusPacket
     float maxHealth = 0.0f;
     uint32_t flags = 0;
     uint32_t reason = 0;
+    uint64_t targetAccountToken = 0;
 };
 
 struct WorldSyncPacket
