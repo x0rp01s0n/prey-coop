@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "CoopProtocol.h"
+#include "CoopLivePropInterpBuffer.h"
 #include "Coop3dNametagRenderer.h"
 #include "CoopDialogueWire.h"
 #include "CoopPlayerStateStore.h"
@@ -1609,6 +1610,10 @@ private:
         float remoteBallisticUntilTime = -1000.0f;
         float remoteBlendStartTime = -1000.0f;
         float remoteBlendDuration = 0.35f;
+        float localRestStartTime = -1000.0f;
+        uint64_t remoteAuthorityOwnerToken = 0;
+        CoopLivePropInterpBuffer::InterpBuffer interpBuffer;
+        CoopLivePropInterpBuffer::InterpSmoothnessStats interpStats;
         LivePropLeasePhase leasePhase = LivePropLeasePhase::Settled;
         bool dirty = false;
         bool hasSnapshot = false;
@@ -2404,6 +2409,8 @@ private:
     void ReceiveScriptedCorpseRoot(const CoopProtocol::LivePropTransformPacket& packet);
     bool ApplyLivePropRemoteState(IEntity& entity, LivePropState& state, bool finalStep, std::string& reason);
     bool ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& state, std::string& reason);
+    bool ApplyLivePropInterpolatedRemoteFrame(IEntity& entity, LivePropState& state, float frameTime, std::string& reason);
+    void RelayLivePropTransformToOtherPeers(const CoopProtocol::LivePropTransformPacket& packet);
     void ResetLivePropDebugTrace(uint64_t focusGuid, const char* reason);
     void AppendLivePropDebugTrace(const char* stage, uint64_t guid, EntityId entityId, const LivePropState* state, const char* detail);
     void HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet);

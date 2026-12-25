@@ -23,22 +23,27 @@ def assert_not_contains(text: str, needle: str, label: str) -> None:
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="coop-prop-ballistic-") as tmp:
-        exe = Path(tmp) / "coop_prop_ballistic_tests"
+    with tempfile.TemporaryDirectory(prefix="coop-prop-interp-") as tmp:
+        exe = Path(tmp) / "coop_prop_interp_tests"
         subprocess.run(
             ["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", str(TEST_CPP), "-o", str(exe)],
             check=True,
         )
         subprocess.run([str(exe)], check=True)
 
+    mod_h = read_text("ModMain.h")
     live_prop = read_text("CoopLivePropSync.cpp")
-    assert_contains(live_prop, '#include "CoopLivePropBallisticPolicy.h"', "CoopLivePropSync includes ballistic policy")
-    assert_contains(live_prop, "CoopLivePropBallisticPolicy::ComputeLatencyAwareBallisticCorrection(", "ApplyLivePropRemoteBallisticState uses latency-aware policy")
-    assert_contains(live_prop, "CoopLivePropBallisticPolicy::ShouldTriggerBallisticLaunchSnap(", "HandleLivePropTransform gates launch snap")
-    assert_contains(live_prop, "CaptureLivePropState(entity, removed, snapshot, guardReason, wasTracked)", "QueueLivePropTransform preserves tracked carryable props (ArkLight)")
-    assert_not_contains(live_prop, "kMaxLivePropRemoteAppliesPerTick", "No per-frame ballistic override loop")
 
-    print("PASS source regression anchors for #7b (packet-driven latency-aware live prop flight + ArkLight tracking)")
+    assert_contains(mod_h, '#include "CoopLivePropInterpBuffer.h"', "ModMain.h includes InterpBuffer")
+    assert_contains(mod_h, "CoopLivePropInterpBuffer::InterpBuffer interpBuffer;", "LivePropState has interpBuffer")
+    assert_contains(live_prop, "ApplyLivePropInterpolatedRemoteFrame(*entity, state, frameTime, reason)", "TickLivePropSync runs per-frame Hermite interp")
+    assert_contains(live_prop, "state.interpBuffer.PushSnapshot(", "HandleLivePropTransform pushes snapshots")
+    assert_contains(live_prop, "CaptureLivePropState(entity, removed, snapshot, guardReason, wasTracked)", "QueueLivePropTransform preserves ArkLight tracking")
+    assert_contains(live_prop, "RelayLivePropTransformToOtherPeers(packet)", "Host relays client-authored prop streams")
+    assert_contains(live_prop, "tick.host_failsafe_takeover", "Host mid-throw disconnect failsafe present")
+    assert_not_contains(live_prop, "recv.client_auth.import_host_flight", "No premature Host mid-flight takeover")
+
+    print("PASS source regression anchors for #7b (thrower-owned flight + Hermite interpolation)")
 
 
 if __name__ == "__main__":
