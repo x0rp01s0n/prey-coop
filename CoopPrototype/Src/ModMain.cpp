@@ -58792,6 +58792,8 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
     }
     if (localHacking)
         packet.flags |= CoopProtocol::kPlayerPoseFlagHacking;
+    if (!m_localPlayerDowned && m_remoteReviveHoldState.holding)
+        packet.flags |= CoopProtocol::kPlayerPoseFlagReviving;
     if (localZeroG)
         packet.flags |= CoopProtocol::kPlayerPoseFlagZeroG;
     if (m_localPlayerDowned)
@@ -77235,6 +77237,7 @@ void ModMain::ApplyAdditionalRemotePose(
     const bool moving = (packet.flags & CoopProtocol::kPlayerPoseFlagMoving) != 0;
     const bool running = (packet.flags & CoopProtocol::kPlayerPoseFlagRunning) != 0;
     const bool hacking = (packet.flags & CoopProtocol::kPlayerPoseFlagHacking) != 0;
+    const bool reviving = (packet.flags & CoopProtocol::kPlayerPoseFlagReviving) != 0;
     const bool zeroG = (packet.flags & CoopProtocol::kPlayerPoseFlagZeroG) != 0;
     const bool sliding = (packet.flags & CoopProtocol::kPlayerPoseFlagSlide) != 0;
     const int stance = static_cast<int>(packet.flags & CoopProtocol::kPlayerPoseStanceMask);
@@ -77354,10 +77357,15 @@ void ModMain::ApplyAdditionalRemotePose(
     // clips produces fear or ragdoll motion, not the requested player state.
     if (downed)
     {
-        clip = "combat_forceresist_front_out_empty";
-        animationBlend = 0.01f;
+        clip = "Relaxed_Ragdoll_Recovery_Front";
+        animationBlend = 0.02f;
         frozenPose = true;
-        frozenPoseTime = 0.25f;
+        frozenPoseTime = 0.50f;
+    }
+    else if (reviving)
+    {
+        clip = "SimulationLabs_Sq04_Mechanic_Working_2_Mechanic";
+        duration = 6.0f;
     }
     else if (hacking)
     {
@@ -94655,6 +94663,7 @@ void ModMain::ApplyRemotePoseToProxy(
         remoteStance == static_cast<int>(EStance::STANCE_PRONE);
     const bool remoteSliding = (packet.flags & CoopProtocol::kPlayerPoseFlagSlide) != 0;
     const bool remoteHacking = (packet.flags & CoopProtocol::kPlayerPoseFlagHacking) != 0;
+    const bool remoteReviving = (packet.flags & CoopProtocol::kPlayerPoseFlagReviving) != 0;
     const bool remoteZeroG = (packet.flags & CoopProtocol::kPlayerPoseFlagZeroG) != 0;
     const bool remoteAnyCrouched = remoteCrouched || remoteLowCrouched;
     const Vec3 remoteVelocity(packet.vx, packet.vy, packet.vz);
@@ -94934,6 +94943,19 @@ void ModMain::ApplyRemotePoseToProxy(
         {
             m_proxyStandStanceApplied = false;
         }
+        else if (remoteReviving)
+        {
+            std::string detail;
+            StartRemoteProxyAnimationLoop(
+                "reviving_loop",
+                "SimulationLabs_Sq04_Mechanic_Working_2_Mechanic",
+                6.0f,
+                0,
+                0,
+                0.08f,
+                detail);
+            m_proxyStandStanceApplied = false;
+        }
         else if (remoteHacking)
         {
             std::string detail;
@@ -95088,14 +95110,14 @@ void ModMain::ApplyRemotePoseToProxy(
     else
     {
         std::string detail;
-        // Hand-tuned knocked-down surrogate frame; the full reaction must not play.
+        // Hand-tuned downed hands-and-knees surrogate frame; the full recovery must not play.
         StartRemoteProxyPoseHold(
             "downed_pose",
-            "combat_forceresist_front_out_empty",
-            0.25f,
+            "Relaxed_Ragdoll_Recovery_Front",
+            0.50f,
             0,
             0,
-            0.01f,
+            0.02f,
             detail);
         m_proxyStandStanceApplied = false;
     }

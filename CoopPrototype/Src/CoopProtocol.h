@@ -50,6 +50,7 @@ constexpr uint32_t kPlayerPoseFlagZeroG = 1u << 27;
 constexpr uint32_t kPlayerPoseFlagVitalsValid = 1u << 28;
 constexpr uint32_t kPlayerPoseFlagPsiVisible = 1u << 29;
 constexpr uint32_t kPlayerPoseFlagArmorVisible = 1u << 30;
+constexpr uint32_t kPlayerPoseFlagReviving = 1u << 31;
 constexpr uint32_t kPlayerPoseStatusBadgeRadiation = 1u << 0;
 constexpr uint32_t kPlayerPoseStatusBadgeSuitYellow = 1u << 1;
 constexpr uint32_t kPlayerPoseStatusBadgeSuitOrange = 1u << 2;

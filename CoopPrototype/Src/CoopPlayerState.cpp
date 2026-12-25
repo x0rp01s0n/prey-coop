@@ -2338,11 +2338,11 @@ void ModMain::SetRemotePlayerDowned(bool downed)
             std::string detail;
             StartRemoteProxyPoseHold(
                 "downed_pose",
-                "combat_forceresist_front_out_empty",
-                0.25f,
+                "Relaxed_Ragdoll_Recovery_Front",
+                0.50f,
                 0,
                 0,
-                0.01f,
+                0.02f,
                 detail);
         }
         else
@@ -3185,11 +3185,11 @@ void ModMain::TickDownedState(float frameTime)
                 std::string detail;
                 StartRemoteProxyPoseHold(
                     "downed_pose",
-                    "combat_forceresist_front_out_empty",
-                    0.25f,
+                    "Relaxed_Ragdoll_Recovery_Front",
+                    0.50f,
                     0,
                     0,
-                    0.01f,
+                    0.02f,
                     detail);
                 m_proxyStandStanceApplied = false;
             }
