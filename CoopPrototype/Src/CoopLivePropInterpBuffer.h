@@ -181,7 +181,7 @@ class InterpBuffer
 public:
     static constexpr size_t kCapacity = 12;
     static constexpr float kInterpDelaySeconds = 0.065f;
-    static constexpr float kMaxExtrapSeconds = 0.050f;
+    static constexpr float kMaxExtrapSeconds = 0.035f;
     static constexpr float kStreamResetGapSeconds = 0.35f;
 
     void Clear()
@@ -290,11 +290,14 @@ public:
             }
 
             const float ext = std::min(m_renderTime - latest.recvTime, kMaxExtrapSeconds);
+            const bool allowVelocityExtrap = LengthSq(latest.vel) >= 0.0625f; // >= 0.25 m/s
             out.valid = true;
             out.settledNow = false;
             out.carried = latest.carried;
             out.extrapolated = true;
-            out.pos = Add(latest.pos, Scale(latest.vel, ext * 0.7f));
+            out.pos = allowVelocityExtrap
+                ? Add(latest.pos, Scale(latest.vel, ext * 0.5f))
+                : latest.pos;
             out.rot = latest.rot;
             out.scale = latest.scale;
             return out;
@@ -327,18 +330,23 @@ public:
 
         const Vec3Like chord = Sub(s1.pos, s0.pos);
         const float chordLen = Length(chord);
+        const float s0Speed = Length(s0.vel);
+        const float s1Speed = Length(s1.vel);
+        constexpr float kHermiteMinAlignCos = 0.70f;
         const bool useHermite =
             !s0.carried &&
             !s1.carried &&
             chordLen >= 0.002f &&
-            Dot(s0.vel, s1.vel) > 0.0f &&
-            Dot(s0.vel, chord) > 0.0f &&
-            Dot(s1.vel, chord) > 0.0f;
+            s0Speed > 0.15f &&
+            s1Speed > 0.15f &&
+            Dot(s0.vel, s1.vel) >= kHermiteMinAlignCos * s0Speed * s1Speed &&
+            Dot(s0.vel, chord) >= kHermiteMinAlignCos * s0Speed * chordLen &&
+            Dot(s1.vel, chord) >= kHermiteMinAlignCos * s1Speed * chordLen;
 
         if (useHermite)
         {
-            const Vec3Like m0 = ClampLength(Scale(s0.vel, dtSeg), 1.35f * chordLen);
-            const Vec3Like m1 = ClampLength(Scale(s1.vel, dtSeg), 1.35f * chordLen);
+            const Vec3Like m0 = ClampLength(Scale(s0.vel, dtSeg), 1.10f * chordLen);
+            const Vec3Like m1 = ClampLength(Scale(s1.vel, dtSeg), 1.10f * chordLen);
             const float u2 = u * u;
             const float u3 = u2 * u;
             const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;

@@ -2037,9 +2037,7 @@ void ModMain::QueueLivePropTransform(IEntity& entity, bool removed, const char* 
     const Vec3 releaseAngularVelocity = state.releaseAngularVelocity;
     const bool pendingRemoteApply = state.pendingRemoteApply;
     const uint8_t remoteApplyStepsRemaining = state.remoteApplyStepsRemaining;
-    const uint32_t previousFlags = state.flags;
-    const Vec3 previousVelocity = state.velocity;
-    const Vec3 previousAngularVelocity = state.angularVelocity;
+    const float previousLocalRestStartTime = state.localRestStartTime;
     state = snapshot;
     state.lastSentTime = lastSentTime;
     state.lastAppliedTime = lastAppliedTime;
@@ -2052,50 +2050,20 @@ void ModMain::QueueLivePropTransform(IEntity& entity, bool removed, const char* 
     state.releaseMotionUntilTime = releaseMotionUntilTime;
     state.releaseVelocity = releaseVelocity;
     state.releaseAngularVelocity = releaseAngularVelocity;
+    state.localRestStartTime = previousLocalRestStartTime;
     state.pendingRemoteApply = pendingRemoteApply;
     state.remoteApplyStepsRemaining = remoteApplyStepsRemaining;
     state.remoteBallisticActive = false;
     state.remoteBallisticUntilTime = -1000.0f;
     state.leasePhase =
         carried ? LivePropLeasePhase::CarriedLocal :
-        moving ? LivePropLeasePhase::FlightLocal :
+        (moving || state.localAuthorityUntilTime > now) ? LivePropLeasePhase::FlightLocal :
         LivePropLeasePhase::Settled;
-    const bool releaseMotionActive =
-        !carried &&
-        now <= state.releaseMotionUntilTime &&
-        (state.releaseVelocity.GetLengthSquared() >= kLivePropReleaseImpulseVelocitySq ||
-            state.releaseAngularVelocity.GetLengthSquared() >= kLivePropReleaseImpulseAngularVelocitySq);
-    if (releaseMotionActive)
+    if (!carried && state.localAuthorityUntilTime > now && now <= state.releaseMotionUntilTime)
     {
         state.flags |= CoopProtocol::kLivePropTransformFlagActive;
-        if (state.velocity.GetLengthSquared() < kLivePropBallisticVelocitySq &&
-            state.releaseVelocity.GetLengthSquared() >= kLivePropBallisticVelocitySq)
-        {
-            state.velocity = state.releaseVelocity;
-        }
-        if (state.angularVelocity.GetLengthSquared() < kLivePropBallisticAngularVelocitySq &&
-            state.releaseAngularVelocity.GetLengthSquared() >= kLivePropBallisticAngularVelocitySq)
-        {
-            state.angularVelocity = state.releaseAngularVelocity;
-        }
         state.activelyMoving = true;
         state.activeUntilTime = std::max(state.activeUntilTime, state.releaseMotionUntilTime);
-    }
-    if ((previousFlags & CoopProtocol::kLivePropTransformFlagImpulse) != 0 && now <= state.forceSendUntilTime)
-    {
-        state.flags |= CoopProtocol::kLivePropTransformFlagActive;
-        state.flags |= CoopProtocol::kLivePropTransformFlagImpulse;
-        if (state.velocity.GetLengthSquared() < kLivePropBallisticVelocitySq &&
-            previousVelocity.GetLengthSquared() >= kLivePropBallisticVelocitySq)
-        {
-            state.velocity = previousVelocity;
-        }
-        if (state.angularVelocity.GetLengthSquared() < kLivePropBallisticAngularVelocitySq &&
-            previousAngularVelocity.GetLengthSquared() >= kLivePropBallisticAngularVelocitySq)
-        {
-            state.angularVelocity = previousAngularVelocity;
-        }
-        state.activelyMoving = true;
     }
     state.dirty = true;
     m_lastLivePropEvent =
@@ -2393,8 +2361,6 @@ bool ModMain::QueueLivePropCollisionAuthority(
     const float contactAuthorityUntilTime = state.contactAuthorityUntilTime;
     const bool pendingRemoteApply = state.pendingRemoteApply;
     const uint8_t remoteApplyStepsRemaining = state.remoteApplyStepsRemaining;
-    const Vec3 previousVelocity = state.velocity;
-    const Vec3 previousAngularVelocity = state.angularVelocity;
 
     state = snapshot;
     state.lastSentTime = hadContactAuthority ? lastSentTime : -1000.0f;
@@ -2414,16 +2380,6 @@ bool ModMain::QueueLivePropCollisionAuthority(
     state.carried = false;
     state.flags &= ~CoopProtocol::kLivePropTransformFlagCarried;
     state.flags |= CoopProtocol::kLivePropTransformFlagActive;
-    if (state.velocity.GetLengthSquared() < kLivePropVelocityActiveSq &&
-        previousVelocity.GetLengthSquared() >= kLivePropVelocityActiveSq)
-    {
-        state.velocity = previousVelocity;
-    }
-    if (state.angularVelocity.GetLengthSquared() < kLivePropAngularVelocityActiveSq &&
-        previousAngularVelocity.GetLengthSquared() >= kLivePropAngularVelocityActiveSq)
-    {
-        state.angularVelocity = previousAngularVelocity;
-    }
     if (state.velocity.GetLengthSquared() >= kLivePropVelocityActiveSq ||
         state.angularVelocity.GetLengthSquared() >= kLivePropAngularVelocityActiveSq)
     {
@@ -3137,35 +3093,10 @@ void ModMain::OnArkPlayerCarryStopHook(EntityId entityId, float impulse, bool ap
     state.interpStats.Reset();
     state.leasePhase = LivePropLeasePhase::FlightLocal;
 
-    bool synthesizedThrowVelocity = false;
-    if (effectiveThrown && ArkPlayer::GetInstancePtr())
-    {
-        Quat viewRotation(IDENTITY);
-        std::string viewReason;
-        if (TryGuardedCall("live prop throw synth view", []() -> Quat { return ArkPlayer::GetInstance().GetViewRotation(); }, viewRotation, &viewReason))
-        {
-            Vec3 forward = viewRotation.GetColumn1();
-            forward.NormalizeSafe(FORWARD_DIRECTION);
-            const float throwSpeed = std::clamp(effectiveImpulse > 0.0f ? effectiveImpulse : 12.0f, 8.0f, 28.0f);
-            const float nativeSpeedSq = state.velocity.GetLengthSquared();
-            const float nativeForwardSpeed = state.velocity.Dot(forward);
-            const bool weakNativeThrow =
-                nativeSpeedSq < 36.0f ||
-                nativeForwardSpeed < throwSpeed * 0.45f;
-            if (weakNativeThrow)
-            {
-                state.velocity = forward * throwSpeed;
-                if (state.velocity.z > -1.0f)
-                    state.velocity.z += 0.85f;
-                synthesizedThrowVelocity = true;
-            }
-            if ((synthesizedThrowVelocity || effectiveApplyAngularImpulse) &&
-                state.angularVelocity.GetLengthSquared() < kLivePropBallisticAngularVelocitySq)
-            {
-                state.angularVelocity = Vec3(0.0f, 0.0f, throwSpeed * 0.35f);
-            }
-        }
-    }
+    // Never fabricate a fake launch velocity vector; report real CryPhysics
+    // velocity so receiver Hermite tangents and extrapolation stay faithful to
+    // the thrower trajectory and never push a landed prop against real forces.
+    const bool synthesizedThrowVelocity = false;
 
     bool derivedReleaseVelocity = false;
     if (!effectiveThrown &&
@@ -3194,30 +3125,19 @@ void ModMain::OnArkPlayerCarryStopHook(EntityId entityId, float impulse, bool ap
         state.flags |= CoopProtocol::kLivePropTransformFlagImpulse;
 
     const bool clientOrigin = m_networkMode == CoopNetworkMode::Client;
-    const float authoritySeconds = clientOrigin ?
-        (releaseHasMotion ? kLivePropReleaseFlightAuthoritySeconds :
-            effectiveThrown ? kLivePropClientThrowAuthoritySeconds : kLivePropClientDropAuthoritySeconds) :
-        (effectiveThrown ? kLivePropReleaseFlightAuthoritySeconds : 0.45f);
+    const float authoritySeconds =
+        (effectiveThrown || releaseHasMotion)
+            ? kLivePropReleaseFlightAuthoritySeconds
+            : kLivePropClientDropAuthoritySeconds;
     const float forceSendSeconds =
-        clientOrigin && releaseHasMotion ?
-        std::min(authoritySeconds, kLivePropClientReleaseForceSendSeconds) :
-        authoritySeconds;
+        std::min(authoritySeconds, kLivePropClientReleaseForceSendSeconds);
     state.activeUntilTime = now + authoritySeconds;
     state.localAuthorityUntilTime = now + authoritySeconds;
     state.remoteAuthorityUntilTime = -1000.0f;
     state.forceSendUntilTime = now + forceSendSeconds;
-    if (releaseHasMotion)
-    {
-        state.releaseVelocity = state.velocity;
-        state.releaseAngularVelocity = state.angularVelocity;
-        state.releaseMotionUntilTime = now + std::min(authoritySeconds, kLivePropReleaseMotionLatchSeconds);
-    }
-    else
-    {
-        state.releaseVelocity = Vec3(ZERO);
-        state.releaseAngularVelocity = Vec3(ZERO);
-        state.releaseMotionUntilTime = -1000.0f;
-    }
+    state.releaseVelocity = Vec3(ZERO);
+    state.releaseAngularVelocity = Vec3(ZERO);
+    state.releaseMotionUntilTime = now + 0.15f;
     state.pendingRemoteApply = false;
     state.remoteApplyStepsRemaining = 0;
     state.dirty = true;
@@ -3359,18 +3279,10 @@ void ModMain::TickLivePropSync(float frameTime)
             state.velocity.GetLengthSquared() >= kLivePropReleaseImpulseVelocitySq ||
             state.angularVelocity.GetLengthSquared() >= kLivePropReleaseImpulseAngularVelocitySq;
         if (releaseHasMotion)
-        {
             state.flags |= CoopProtocol::kLivePropTransformFlagImpulse;
-            state.releaseVelocity = state.velocity;
-            state.releaseAngularVelocity = state.angularVelocity;
-            state.releaseMotionUntilTime = now + kLivePropReleaseMotionLatchSeconds;
-        }
-        else
-        {
-            state.releaseVelocity = Vec3(ZERO);
-            state.releaseAngularVelocity = Vec3(ZERO);
-            state.releaseMotionUntilTime = -1000.0f;
-        }
+        state.releaseVelocity = Vec3(ZERO);
+        state.releaseAngularVelocity = Vec3(ZERO);
+        state.releaseMotionUntilTime = now + 0.15f;
         state.carried = false;
         state.activelyMoving = true;
         state.remoteBallisticActive = false;
@@ -3380,13 +3292,9 @@ void ModMain::TickLivePropSync(float frameTime)
         state.leasePhase = LivePropLeasePhase::FlightLocal;
         const bool clientOrigin = m_networkMode == CoopNetworkMode::Client;
         const float authoritySeconds =
-            clientOrigin && releaseHasMotion ? kLivePropReleaseFlightAuthoritySeconds :
-            clientOrigin ? kLivePropClientDropAuthoritySeconds :
-            0.45f;
+            releaseHasMotion ? kLivePropReleaseFlightAuthoritySeconds : kLivePropClientDropAuthoritySeconds;
         const float forceSendSeconds =
-            clientOrigin && releaseHasMotion ?
-            std::min(authoritySeconds, kLivePropClientReleaseForceSendSeconds) :
-            authoritySeconds;
+            std::min(authoritySeconds, kLivePropClientReleaseForceSendSeconds);
         state.activeUntilTime = now + authoritySeconds;
         state.localAuthorityUntilTime = now + authoritySeconds;
         state.remoteAuthorityUntilTime = -1000.0f;
@@ -3521,9 +3429,6 @@ void ModMain::TickLivePropSync(float frameTime)
         const float releaseMotionUntilTime = state.releaseMotionUntilTime;
         const Vec3 releaseVelocity = state.releaseVelocity;
         const Vec3 releaseAngularVelocity = state.releaseAngularVelocity;
-        const uint32_t previousFlags = state.flags;
-        const Vec3 previousVelocity = state.velocity;
-        const Vec3 previousAngularVelocity = state.angularVelocity;
         const float previousLocalRestStartTime = state.localRestStartTime;
         state = snapshot;
         state.lastSentTime = lastSentTime;
@@ -3540,47 +3445,14 @@ void ModMain::TickLivePropSync(float frameTime)
         state.interpStats.Reset();
         state.carried = false;
         state.flags &= ~CoopProtocol::kLivePropTransformFlagCarried;
-        const bool releaseMotionActive =
-            now <= state.releaseMotionUntilTime &&
-            (state.releaseVelocity.GetLengthSquared() >= kLivePropReleaseImpulseVelocitySq ||
-                state.releaseAngularVelocity.GetLengthSquared() >= kLivePropReleaseImpulseAngularVelocitySq);
-        if (releaseMotionActive)
-        {
-            if (state.velocity.GetLengthSquared() < kLivePropBallisticVelocitySq &&
-                state.releaseVelocity.GetLengthSquared() >= kLivePropBallisticVelocitySq)
-            {
-                state.velocity = state.releaseVelocity;
-            }
-            if (state.angularVelocity.GetLengthSquared() < kLivePropBallisticAngularVelocitySq &&
-                state.releaseAngularVelocity.GetLengthSquared() >= kLivePropBallisticAngularVelocitySq)
-            {
-                state.angularVelocity = state.releaseAngularVelocity;
-            }
-            state.activelyMoving = true;
-            state.activeUntilTime = std::max(state.activeUntilTime, state.releaseMotionUntilTime);
-        }
-        if ((previousFlags & CoopProtocol::kLivePropTransformFlagImpulse) != 0 && releaseMotionActive)
-        {
-            state.flags |= CoopProtocol::kLivePropTransformFlagActive;
-            state.flags |= CoopProtocol::kLivePropTransformFlagImpulse;
-            if (state.velocity.GetLengthSquared() < kLivePropBallisticVelocitySq &&
-                previousVelocity.GetLengthSquared() >= kLivePropBallisticVelocitySq)
-            {
-                state.velocity = previousVelocity;
-            }
-            if (state.angularVelocity.GetLengthSquared() < kLivePropBallisticAngularVelocitySq &&
-                previousAngularVelocity.GetLengthSquared() >= kLivePropBallisticAngularVelocitySq)
-            {
-                state.angularVelocity = previousAngularVelocity;
-            }
-        }
+        const bool releaseGraceActive = now <= state.releaseMotionUntilTime;
         state.remoteBallisticActive = false;
         state.remoteBallisticUntilTime = -1000.0f;
         state.leasePhase = LivePropLeasePhase::FlightLocal;
         state.pendingRemoteApply = false;
         state.remoteApplyStepsRemaining = 0;
 
-        if (!releaseMotionActive && !snapshot.activelyMoving)
+        if (!releaseGraceActive && !snapshot.activelyMoving)
         {
             if (state.localRestStartTime <= -999.0f)
                 state.localRestStartTime = now;
@@ -4618,12 +4490,20 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     }
 
     // A completed Vanilla grab ends flight, but cannot replace another carry.
+    const bool removed = (packet.flags & CoopProtocol::kLivePropTransformFlagRemoved) != 0;
     const bool localAuthorityActive =
         state.localAuthorityUntilTime > now &&
         !packetCarried;
-    const float previousLocalAuthorityUntilTime = state.localAuthorityUntilTime;
-    const float previousForceSendUntilTime = state.forceSendUntilTime;
-    const float previousContactAuthorityUntilTime = state.contactAuthorityUntilTime;
+    if (localAuthorityActive && !removed)
+    {
+        CoopSerialSequence::Observe(packet.sequence, sequences[packet.guid]);
+        m_lastLivePropEvent =
+            "deferred live prop guid=" + std::to_string(packet.guid) +
+            " reason=local authority active=" + std::to_string(packetActive ? 1 : 0) +
+            " impulse=" + std::to_string(packetImpulse ? 1 : 0);
+        AppendLivePropDebugTrace("recv.defer.local_authority", packet.guid, entityId, &state, m_lastLivePropEvent.c_str());
+        return;
+    }
 
     Vec3 currentPosition = Vec3(ZERO);
     if (!TryGuardedCall("live prop receive GetWorldPos", [entity]() { return entity->GetWorldPos(); }, currentPosition, &reason) ||
@@ -4638,7 +4518,6 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     const bool wasRemoteBallistic = state.remoteBallisticActive && now <= state.remoteBallisticUntilTime;
     const bool previousRemoteLaunchVelocityApplied = state.remoteLaunchVelocityApplied;
     const Vec3 previousPacketVelocity = state.velocity;
-    const LivePropLeasePhase previousLeasePhase = state.leasePhase;
     const float targetDeltaSq = (packetPosition - currentPosition).GetLengthSquared();
     const float velocityJumpSq = (packetVelocity - previousPacketVelocity).GetLengthSquared();
 
@@ -4657,18 +4536,20 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
     state.flags = packet.flags;
     CoopSerialSequence::Observe(packet.sequence, sequences[packet.guid]);
     state.remoteCarrierAccountToken = packetCarried ? packet.sourceAccountToken : 0;
-    state.localAuthorityUntilTime = localAuthorityActive ? previousLocalAuthorityUntilTime : -1000.0f;
-    state.forceSendUntilTime = localAuthorityActive ? previousForceSendUntilTime : -1000.0f;
-    state.contactAuthorityUntilTime = localAuthorityActive ? previousContactAuthorityUntilTime : -1000.0f;
+    state.localAuthorityUntilTime = -1000.0f;
+    state.forceSendUntilTime = -1000.0f;
+    state.contactAuthorityUntilTime = -1000.0f;
     state.dirty = false;
     state.hasSnapshot = true;
     state.carried = packetCarried;
     state.remoteBallisticJustStarted = false;
     state.remoteLaunchVelocityApplied = wasRemoteBallistic ? previousRemoteLaunchVelocityApplied : false;
-    // Active also extends collision ownership while a body is at rest. Only
-    // an impulse or measured motion selects the ballistic physics path.
+    // Respect sender's Active flag so brief velocity dips during bounces or
+    // slow rolling never cause the receiver to prematurely settle mid-flight
+    // and echo divergent local physics back to the thrower.
     state.activelyMoving =
         state.carried ||
+        packetActive ||
         packetImpulse ||
         state.velocity.GetLengthSquared() >= kLivePropVelocityActiveSq ||
         state.angularVelocity.GetLengthSquared() >= kLivePropAngularVelocityActiveSq;
@@ -4678,12 +4559,6 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         state.angularVelocity.GetLengthSquared() >= kLivePropBallisticAngularVelocitySq;
     const bool ballisticPacket = !state.carried && state.activelyMoving && (packetImpulse || ballisticVelocity);
     const bool remoteFlightPacket = !packetCarried && (packetActive || packetImpulse || ballisticVelocity || wasRemoteBallistic);
-    const bool acceptHostHandoffPacket =
-        m_networkMode == CoopNetworkMode::Client &&
-        !packetClientAuthority &&
-        localAuthorityActive &&
-        previousLeasePhase == LivePropLeasePhase::FlightLocal &&
-        remoteFlightPacket;
     const bool startBallistic =
         ballisticPacket &&
         CoopLivePropBallisticPolicy::ShouldTriggerBallisticLaunchSnap(
@@ -4692,27 +4567,19 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
             previousRemoteLaunchVelocityApplied,
             packetImpulse,
             ballisticVelocity,
-            acceptHostHandoffPacket,
+            false,
             velocityJumpSq,
             targetDeltaSq);
     const float remoteSuppressSeconds =
         packetCarried ? kLivePropLocalCarryAuthorityGraceSeconds :
         remoteFlightPacket ?
-            (m_networkMode == CoopNetworkMode::Host ? kLivePropHostTakeoverSuppressSeconds : kLivePropReleaseFlightAuthoritySeconds) :
-            kLivePropRemoteAuthoritySuppressSeconds;
+            (m_networkMode == CoopNetworkMode::Host ? 1.25f : kLivePropReleaseFlightAuthoritySeconds) :
+            0.75f;
     state.remoteAuthorityUntilTime = now + remoteSuppressSeconds;
     state.leasePhase =
         packetCarried ? LivePropLeasePhase::CarriedRemote :
         remoteFlightPacket ? LivePropLeasePhase::FlightRemote :
         LivePropLeasePhase::Settling;
-    if (acceptHostHandoffPacket)
-    {
-        state.localAuthorityUntilTime = -1000.0f;
-        state.forceSendUntilTime = -1000.0f;
-        state.contactAuthorityUntilTime = -1000.0f;
-        state.remoteAuthorityUntilTime = now + kLivePropReleaseFlightAuthoritySeconds;
-        state.leasePhase = LivePropLeasePhase::FlightRemote;
-    }
     if (remoteFlightPacket)
     {
         if (startBallistic || state.remoteBlendStartTime <= 0.0f)
@@ -4735,7 +4602,7 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         state.remoteBallisticJustStarted = startBallistic;
         state.remoteLaunchVelocityApplied = startBallistic
             ? false
-            : (acceptHostHandoffPacket ? true : previousRemoteLaunchVelocityApplied);
+            : previousRemoteLaunchVelocityApplied;
         if (startBallistic)
             ++m_livePropBallisticStarts;
     }
@@ -4759,34 +4626,10 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
         AppendLivePropDebugTrace("recv.packet", state.guid, state.entityId, &state, detail.c_str());
     }
 
-    const bool removed = (packet.flags & CoopProtocol::kLivePropTransformFlagRemoved) != 0;
     // Relay Client-authored carried/thrown prop streams to other connected Clients
     // in multi-peer sessions so every observer interpolates smoothly.
     if (m_networkMode == CoopNetworkMode::Host && packetClientAuthority && m_remotePeers.size() > 1)
         RelayLivePropTransformToOtherPeers(packet);
-
-    // Protect an active local Client throw against stale Host idle packets that
-    // were already in flight when the Client released the object. Genuine Host
-    // carry or impulse preemptions still take over immediately.
-    const bool staleHostIdleDuringClientThrow =
-        m_networkMode == CoopNetworkMode::Client &&
-        !packetClientAuthority &&
-        !packetCarried &&
-        !packetImpulse &&
-        !ballisticVelocity &&
-        localAuthorityActive &&
-        previousLeasePhase == LivePropLeasePhase::FlightLocal;
-    if (localAuthorityActive && !removed && (!acceptHostHandoffPacket || staleHostIdleDuringClientThrow))
-    {
-        state.remoteBallisticJustStarted = false;
-        state.remoteLaunchVelocityApplied = true;
-        m_lastLivePropEvent =
-            "deferred live prop guid=" + std::to_string(packet.guid) +
-            " reason=local authority target active=" + std::to_string(state.activelyMoving ? 1 : 0) +
-            " impulse=" + std::to_string(packetImpulse ? 1 : 0);
-        AppendLivePropDebugTrace("recv.defer.local_authority", state.guid, state.entityId, &state, m_lastLivePropEvent.c_str());
-        return;
-    }
 
     bool ok = true;
     if (removed)
@@ -4832,7 +4675,7 @@ void ModMain::HandleLivePropTransform(const CoopProtocol::LivePropTransformPacke
             { currentScale.x, currentScale.y, currentScale.z },
             { currentVelocity.x, currentVelocity.y, currentVelocity.z });
         state.remoteAuthorityOwnerToken = packet.sourceAccountToken;
-        state.remoteAuthorityUntilTime = now + (packetCarried ? kLivePropLocalCarryAuthorityGraceSeconds : (state.activelyMoving ? 0.50f : 0.40f));
+        state.remoteAuthorityUntilTime = now + (packetCarried ? kLivePropLocalCarryAuthorityGraceSeconds : (state.activelyMoving ? 1.25f : 0.75f));
         state.pendingRemoteApply = true;
         state.remoteApplyStepsRemaining = 0;
         ok = true;
@@ -4947,7 +4790,9 @@ bool ModMain::ApplyLivePropInterpolatedRemoteFrame(
         state.pendingRemoteApply = false;
         state.remoteApplyStepsRemaining = 0;
         state.leasePhase = LivePropLeasePhase::Settled;
-        state.remoteAuthorityUntilTime = -1000.0f;
+        // Brief post-settle echo shield so CryPhysics settlement micro-events
+        // on the receiver cannot immediately bounce packets back to the thrower.
+        state.remoteAuthorityUntilTime = now + 0.75f;
         state.remoteAuthorityOwnerToken = 0;
         state.interpBuffer.Clear();
         state.interpStats.Reset();

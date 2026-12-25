@@ -41,7 +41,10 @@ def main() -> None:
     assert_contains(live_prop, "CaptureLivePropState(entity, removed, snapshot, guardReason, wasTracked)", "QueueLivePropTransform preserves ArkLight tracking")
     assert_contains(live_prop, "RelayLivePropTransformToOtherPeers(packet)", "Host relays client-authored prop streams")
     assert_contains(live_prop, "tick.host_failsafe_takeover", "Host mid-throw disconnect failsafe present")
+    assert_contains(live_prop, "state.remoteAuthorityUntilTime = now + 0.75f;", "Post-settle echo shield present")
     assert_not_contains(live_prop, "recv.client_auth.import_host_flight", "No premature Host mid-flight takeover")
+    assert_not_contains(live_prop, "acceptHostHandoffPacket", "Client never surrenders throw to Host handoff")
+    assert_not_contains(live_prop, "synthesizedThrowVelocity = true;", "No fake synthesized throw velocity")
 
     print("PASS source regression anchors for #7b (thrower-owned flight + Hermite interpolation)")
 

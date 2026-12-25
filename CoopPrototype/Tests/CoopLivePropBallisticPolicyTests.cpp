@@ -213,9 +213,43 @@ void TestPacketGapExtrapolationBounded()
         if (eval.extrapolated && eval.pos.x > maxExtrapX)
             maxExtrapX = eval.pos.x;
     }
-    // Max allowed extrapolation: 0.125 + 5.0 * (0.050 * 0.7) = 0.300m
+    // Max allowed extrapolation: 0.125 + 5.0 * (0.035 * 0.5) = 0.2125m
     std::cout << "PacketGap maxExtrapX=" << maxExtrapX << "\n";
-    assert(maxExtrapX <= 0.301f);
+    assert(maxExtrapX <= 0.215f);
+}
+
+void TestGrazingBounceAndSlowNoDrift()
+{
+    constexpr float frameDt = 1.0f / 144.0f;
+    InterpBuffer buf;
+    // Grazing/perpendicular velocities after landing must fall back to linear
+    // lerp rather than bulging upward against gravity, and slow landed
+    // snapshots (< 0.25 m/s) must never extrapolate past the landing pose.
+    buf.PushSnapshot(
+        { 0.000f, { 1.00f, 0.0f, 0.50f }, { 1, 0, 0, 0 }, { 1, 1, 1 }, { 0.10f, 0.0f, 4.0f }, {}, false, true },
+        { 1.00f, 0.0f, 0.50f }, { 1, 0, 0, 0 }, { 1, 1, 1 }, { 0.10f, 0.0f, 4.0f });
+    buf.PushSnapshot(
+        { 0.033f, { 1.04f, 0.0f, 0.50f }, { 1, 0, 0, 0 }, { 1, 1, 1 }, { 0.10f, 0.0f, 4.0f }, {}, false, true },
+        { 1.00f, 0.0f, 0.50f }, { 1, 0, 0, 0 }, { 1, 1, 1 }, { 0.10f, 0.0f, 4.0f });
+    buf.PushSnapshot(
+        { 0.066f, { 1.05f, 0.0f, 0.50f }, { 1, 0, 0, 0 }, { 1, 1, 1 }, { 0.15f, 0.0f, 0.0f }, {}, false, true },
+        { 1.00f, 0.0f, 0.50f }, { 1, 0, 0, 0 }, { 1, 1, 1 }, { 0.10f, 0.0f, 4.0f });
+
+    float maxZ = 0.0f;
+    float maxX = 0.0f;
+    for (int i = 0; i < 40; ++i)
+    {
+        const auto eval = buf.AdvanceAndEvaluate(frameDt);
+        if (!eval.valid)
+            continue;
+        if (eval.pos.z > maxZ)
+            maxZ = eval.pos.z;
+        if (eval.pos.x > maxX)
+            maxX = eval.pos.x;
+    }
+    std::cout << "GrazingSlow maxZ=" << maxZ << " maxX=" << maxX << "\n";
+    assert(maxZ <= 0.501f);
+    assert(maxX <= 1.051f);
 }
 } // namespace
 
@@ -228,6 +262,7 @@ int main()
     TestWallBounceNoPenetration();
     TestCarriedRotationSmoothness();
     TestPacketGapExtrapolationBounded();
+    TestGrazingBounceAndSlowNoDrift();
     std::cout << "PASS CoopLivePropBallisticPolicyTests (Hermite InterpBuffer)\n";
     return 0;
 }
