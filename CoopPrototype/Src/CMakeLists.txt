@@ -8,6 +8,8 @@ set(SOURCE_FILES
 	CoopAreaObjectJournal.h
 	CoopAreaStateOverlay.cpp
 	CoopAreaStateOverlay.h
+	CoopAuthoredWorldPickups.cpp
+	CoopAuthoredWorldPickups.h
 	CoopAnimationTest.cpp
 	CoopChat.cpp
 	CoopChat.h

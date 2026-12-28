@@ -13,7 +13,7 @@ def main():
     mod_cpp = (src / "ModMain.cpp").read_text()
 
     start = mod_cpp.index("bool ModMain::WriteDefaultHostPlayerStateFile(")
-    end = mod_cpp.index("\nuint32_t ModMain::SnapshotLatestHostPlayerStatesForSave(", start)
+    end = mod_cpp.index("\nconst std::vector<CoopAuthoredWorldPickups::Entry>& ModMain::GetAuthoredWorldPickupsForLevel(", start)
     method = mod_cpp[start:end]
 
     harness = r"""
@@ -105,15 +105,29 @@ int main(int argc, char** argv)
     assert(gWrittenPayload.find("health=1000.000000 1000.000000\n") != std::string::npos);
     assert(gWrittenPayload.find("health=100.000000") == std::string::npos);
     assert(gWrittenPayload.find("psi=0.000000\n") != std::string::npos);
+    assert(gWrittenPayload.find("psychoscopeAvailable=0\n") != std::string::npos);
+    assert(gWrittenPayload.find("collectedWorldPickupCount=0\n") != std::string::npos);
     assert(gWrittenPayload.find("resetTransientState=1\n") != std::string::npos);
     assert(gWrittenPayload.find("abilityCount=0\n") != std::string::npos);
-    assert(gWrittenPayload.find("inventoryCount=0\n") != std::string::npos);
+    assert(gWrittenPayload.find("inventoryCount=1\n") != std::string::npos);
+    assert(gWrittenPayload.find("item=10739735956144611849 1 -1 -1 0 2 1 17 -1 1 100.000000 0 0 0 0\n") != std::string::npos);
+    assert(gWrittenPayload.find("equippedWeapon=10739735956144611849\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelectCount=2\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelect=0 0 1 10739735956144611849\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelect=1 0 1 10739735956144611849\n") != std::string::npos);
     assert(gWrittenPayload.find("position=1.500000 2.500000 3.500000\n") != std::string::npos);
 
     mod.gameReady = false;
     assert(mod.WriteDefaultHostPlayerStateFile(outPath, ""));
     assert(gWrittenPayload.find("health=1000.000000 1000.000000\n") != std::string::npos);
     assert(gWrittenPayload.find("health=100.000000") == std::string::npos);
+    assert(gWrittenPayload.find("psychoscopeAvailable=0\n") != std::string::npos);
+    assert(gWrittenPayload.find("collectedWorldPickupCount=0\n") != std::string::npos);
+    assert(gWrittenPayload.find("inventoryCount=1\n") != std::string::npos);
+    assert(gWrittenPayload.find("item=10739735956144611849 1 -1 -1 0 2 1 17 -1 1 100.000000 0 0 0 0\n") != std::string::npos);
+    assert(gWrittenPayload.find("equippedWeapon=10739735956144611849\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelectCount=2\n") != std::string::npos);
+    assert(gWrittenPayload.find("quickSelect=1 0 1 10739735956144611849\n") != std::string::npos);
     assert(gWrittenPayload.find("username=Player\n") != std::string::npos);
     assert(gWrittenPayload.find("position=") == std::string::npos);
     return 0;
@@ -132,7 +146,18 @@ int main(int argc, char** argv)
         )
         subprocess.run([str(binary), str(state_file)], check=True)
 
-    print("Default player state tests passed (health=1000.000000 1000.000000)")
+    sidecar_cpp = (src / "CoopPlayerSidecar.cpp").read_text()
+    inventory_bridge_cpp = (src / "CoopNativeInventoryBridge.cpp").read_text()
+    assert "item->SetFavorite(favorite);" in sidecar_cpp
+    assert "EnsureLocalPlayerWeaponRegistered(itemId, \"sidecar equipment restore\");" in sidecar_cpp
+    assert "CArkItem::GetItemFromEntityId(itemId)" in sidecar_cpp
+    assert "item->GetArchetype();" in sidecar_cpp
+    assert "player->m_weaponComponent.GetEquippedOrToEquipWeaponId()" in sidecar_cpp
+    assert "sidecar inventory already applied during native PostSerialize items=" in sidecar_cpp
+    assert "ReconcileMissingLocalPlayerWeaponsIfNeeded(\"PostSerializeForLevelChange\");" in inventory_bridge_cpp
+    assert "ReconcileMissingLocalPlayerWeaponsIfNeeded(\"post-load interactive\");" in mod_cpp
+
+    print("Default player state tests passed (health=1000.000000 1000.000000 + wrench wheel registration)")
 
 
 if __name__ == "__main__":
