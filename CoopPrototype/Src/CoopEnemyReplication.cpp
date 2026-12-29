@@ -53,6 +53,9 @@
 #include <Prey/GameDll/ark/npc/desires/ArkNpcLookDesireManager.h>
 #include <Prey/GameDll/ark/npc/desires/ArkNpcMovementDesireManager.h>
 #include <Prey/GameDll/ark/player/ArkPlayer.h>
+
+// Must be file-scope so Chairloader PreyFunctionSystem relocates it against PreyDll base at DLL init.
+static PreyFunction<bool(void*)> s_funcArkNpcFsmTransitionToStanding(0x11FAE60);
 #include <Prey/GameDll/ark/player/ArkPlayerAwarenessComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerUIComponent.h>
 #include <Prey/GameDll/ark/player/psipower/ArkPsiPowerCreatePhantom.h>
@@ -8768,6 +8771,11 @@ bool ModMain::SendClientEnemyAuthorityStateNow(EnemyAuthorityState& state, uint3
     if ((sourceFlags & CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot) != 0)
         ++m_enemyAuthoritySnapshotsSent;
 
+    state.localBurstMannequinSendPending = false;
+    state.lastTransmittedStatePacket = packet;
+    state.hasLastTransmittedStatePacket = true;
+    state.localSnapshotSilenceSeconds = 0.0f;
+
     return true;
 }
 
@@ -10166,8 +10174,6 @@ void ModMain::SyncRemoteEnemyRagdollState(
     bool authorityRagdolled,
     float deltaSeconds)
 {
-    static PreyFunction<bool(void*)> s_funcArkNpcFsmTransitionToStanding(0x11FAE60);
-
     bool localIsRagdolled = false;
     TryGuardedCall(
         "remote enemy IsRagdolled",
@@ -10305,7 +10311,7 @@ void ModMain::SyncRemoteEnemyRagdollState(
                 nullptr);
         }
 
-        if (ragdollDecision.shouldZeroRagdollVelocity)
+        if (ragdollDecision.shouldZeroRagdollVelocity && localIsRagdolled)
         {
             if (IPhysicalEntity* physics = entity.GetPhysics())
             {
@@ -10375,18 +10381,28 @@ void ModMain::SyncRemoteEnemyRagdollState(
                 state.remoteRagdollRecoverySuppressDrag = false;
         }
 
+        const bool meaningfulClear =
+            ragdollDecision.shouldPopIndefinite ||
+            ragdollDecision.shouldZeroCorruptIndefiniteCount ||
+            ragdollDecision.shouldForceStandUpFallback ||
+            state.remoteAuthorityRagdollApplied;
         state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
-        ++m_remoteEnemyAuthorityRagdollClears;
-        m_lastRemoteEnemyRagdollEvent =
-            "cleared_authority_enemy_ragdoll net=" + std::to_string(state.netId) +
-            " entity=" + std::to_string(entity.GetId()) +
-            " localRagdoll=" + std::to_string(localIsRagdolled ? 1 : 0) +
-            " body=" + std::to_string(fsmStateBefore) + "->" + std::to_string(fsmStateAfter) +
-            " refCount=" + std::to_string(nativeIndefiniteCount) +
-            " lock=" + std::to_string(nativePreventExit) +
-            " fallback=" + std::to_string(ragdollDecision.shouldForceStandUpFallback ? 1 : 0) +
-            " fsmExit=" + std::to_string(fsmExitOk ? 1 : 0);
-        AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
+        if (meaningfulClear)
+        {
+            ++m_remoteEnemyAuthorityRagdollClears;
+            m_lastRemoteEnemyRagdollEvent =
+                "cleared_authority_enemy_ragdoll net=" + std::to_string(state.netId) +
+                " entity=" + std::to_string(entity.GetId()) +
+                " localRagdoll=" + std::to_string(localIsRagdolled ? 1 : 0) +
+                " body=" + std::to_string(fsmStateBefore) + "->" + std::to_string(fsmStateAfter) +
+                " refCount=" + std::to_string(nativeIndefiniteCount) +
+                " lock=" + std::to_string(nativePreventExit) +
+                " ownerOk=" + std::to_string(fsmOwnerMatchesNpc ? 1 : 0) +
+                " standPtr=" + std::to_string(standUpActionPtr > 0x10000 ? 1 : 0) +
+                " fallback=" + std::to_string(ragdollDecision.shouldForceStandUpFallback ? 1 : 0) +
+                " fsmExit=" + std::to_string(fsmExitOk ? 1 : 0);
+            AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
+        }
     }
     else
     {
@@ -10472,7 +10488,9 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
         // enemy state packets.
         if (state.remoteRagdollRecoverySuppressDrag)
         {
-            SyncRemoteEnemyRagdollState(state, *entity, *npc, false, realTickSeconds);
+            const bool authorityRagdolled =
+                (state.remoteLocomotionFlags & CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
+            SyncRemoteEnemyRagdollState(state, *entity, *npc, authorityRagdolled, realTickSeconds);
             if (state.remoteRagdollRecoverySuppressDrag)
                 continue;
         }
@@ -10865,12 +10883,75 @@ void ModMain::TickClientEnemyAuthorityClaims(float frameTime)
             !state.remoteLocomotionAuthority;
         state.localAttentionClaimed = localOwnsLease &&
             localAttentionLevel > CoopEnemyAuthorityPolicy::kUnknownAttention;
+        state.localSnapshotSilenceSeconds += tickSeconds;
         const bool levelChanged =
             state.lastAdvertisedAttentionLevel != localAttentionLevel;
         const bool heartbeatDue =
             state.localAttentionAdvertisementSeconds >= kEnemyAttentionCandidateHeartbeatSeconds;
         if (!levelChanged && !heartbeatDue)
         {
+            // When this Client holds the active per-enemy lease, stream pose,
+            // locomotion, and ragdoll edges to the Host at full active cadence
+            // instead of waiting for the 1 Hz attention-candidate heartbeat.
+            if (localOwnsLease && localAttentionLevel > CoopEnemyAuthorityPolicy::kUnknownAttention)
+            {
+                CoopProtocol::TestMimicStatePacket ownerPacket = {};
+                if (BuildEnemyStatePacket(state, ownerPacket))
+                {
+                    ownerPacket.sourceFlags |=
+                        CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot |
+                        CoopProtocol::kEnemyStateSourceFlagAuthorityHasAttention;
+                    ownerPacket.authorityOwnerAccountToken = localAccountToken;
+                    ownerPacket.authorityEpoch = std::max<uint32_t>(1, state.authorityEpoch);
+                    ownerPacket.authorityAttentionLevel = localAttentionLevel;
+                    ownerPacket.targetAccountToken = localAccountToken;
+
+                    const bool ragdollChanged =
+                        !state.hasLastTransmittedStatePacket ||
+                        ((ownerPacket.locomotionFlags ^ state.lastTransmittedStatePacket.locomotionFlags) &
+                            CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
+                    if (ragdollChanged)
+                    {
+                        if (SendClientEnemyAuthorityStateNow(
+                                state,
+                                CoopProtocol::kEnemyStateSourceFlagAuthorityClaim |
+                                    CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot,
+                                "client enemy ragdoll edge send failed"))
+                        {
+                            state.lastAdvertisedAttentionLevel = localAttentionLevel;
+                            state.lastAdvertisedAttentionAuthorityEpoch = state.authorityEpoch;
+                            state.hasAdvertisedAttentionAuthorityEpoch = true;
+                            state.localAttentionAdvertisementSeconds = 0.0f;
+                        }
+                    }
+                    else
+                    {
+                        const bool changedSnapshot =
+                            EnemyStatePacketMateriallyDiffers(ownerPacket, state.lastTransmittedStatePacket);
+                        const bool changeCadenceReady =
+                            state.localSnapshotSilenceSeconds >=
+                            EnemyStateMinimumTransmitInterval(ownerPacket, 0.0f);
+                        if (state.localBurstMannequinSendPending || (changedSnapshot && changeCadenceReady))
+                        {
+                            uint32_t hostAddress = m_remoteAddress;
+                            uint16_t hostPort = m_remotePort;
+                            if (ResolveSessionHostEndpoint(hostAddress, hostPort) &&
+                                SendTestMimicStateTo(
+                                    ownerPacket,
+                                    hostAddress,
+                                    hostPort,
+                                    "client enemy owner locomotion send failed"))
+                            {
+                                ++m_enemyAuthoritySnapshotsSent;
+                                state.localBurstMannequinSendPending = false;
+                                state.lastTransmittedStatePacket = ownerPacket;
+                                state.hasLastTransmittedStatePacket = true;
+                                state.localSnapshotSilenceSeconds = 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
             state.clientClaimDecision = localAttentionLevel > 0 ? 5 : 9;
             continue;
         }
@@ -12704,8 +12785,13 @@ void ModMain::TickLocalEnemyAreaAuthoritySync(float frameTime)
                 hasRemotePlayerPosition
                     ? (packetPosition - remotePlayerPosition).GetLengthSquared()
                     : std::numeric_limits<float>::max());
+            const bool ragdollChanged =
+                state.hasLastTransmittedStatePacket &&
+                ((packet.locomotionFlags ^ state.lastTransmittedStatePacket.locomotionFlags) &
+                    CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
             const bool forceSnapshot =
                 !state.hasLastTransmittedStatePacket ||
+                ragdollChanged ||
                 state.localBurstMannequinSendPending ||
                 state.localSnapshotSilenceSeconds >= EnemyStateHeartbeatSeconds(interestDistanceSq) ||
                 (packet.flags & (CoopProtocol::kTestMimicStateFlagHitCommit |
