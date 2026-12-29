@@ -3694,6 +3694,15 @@ bool ModMain::ShouldBlockRemoteEnemyMannequinActionStart(
                 entry.second.lease != nullptr &&
                 snapshot.base == entry.second.lease.get();
         });
+    const std::string lowerFragmentForRecovery = ToLowerAsciiAnimation(fragmentNameWithKind);
+    const bool recoveryStandUpAction =
+        !npcDead &&
+        state->remoteRagdollRecoverySuppressDrag &&
+        (ContainsToken(lowerFragmentForRecovery, "standup") ||
+            ContainsToken(lowerFragmentForRecovery, "getup") ||
+            ContainsToken(lowerFragmentForRecovery, "blendragdoll") ||
+            ContainsToken(lowerFragmentForRecovery, "ragdoll") ||
+            ContainsToken(lowerFragmentForRecovery, "recover"));
     bool block = false;
     const char* reason = "-";
     if (remoteNativeMirrorMatch)
@@ -3702,6 +3711,14 @@ bool ModMain::ShouldBlockRemoteEnemyMannequinActionStart(
         // may pass. Observer-local AI and reconstructed ability contexts never
         // receive an exception from this gate.
         block = false;
+    }
+    else if (recoveryStandUpAction)
+    {
+        // While clearing a desynced local ragdoll back to a standing authority,
+        // allow Prey's native stand-up/blend-out Mannequin action to finish so
+        // ArkNpcStateRagdoll can exit cleanly.
+        block = false;
+        reason = "remote_ragdoll_recovery_standup";
     }
     else if (!decision.localFocus)
     {

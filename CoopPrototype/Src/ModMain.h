@@ -3091,6 +3091,12 @@ private:
     void TickClientEnemyAuthorityClaims(float frameTime);
     void TickLocalFocusedOperatorCombat(float frameTime);
     void ResetLocalFocusedOperatorCombat(const char* reason);
+    void SyncRemoteEnemyRagdollState(
+        EnemyAuthorityState& state,
+        IEntity& entity,
+        ArkNpc& npc,
+        bool authorityRagdolled,
+        float deltaSeconds);
     void TickRemoteEnemySmoothing(float frameTime, float realFrameTime);
     bool IsLocalPlayerAuthorityBlockedByModalState() const;
     bool SendClientEnemyAuthorityStateNow(EnemyAuthorityState& state, uint32_t sourceFlags, const char* failurePrefix);

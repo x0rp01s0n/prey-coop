@@ -88,6 +88,53 @@ int main()
         assert(!clientOwner.requestAuthorityClaim);
     }
 
+    // #7d: Turret fire FX emission when a non-owner peer is targeted locally (Typhon hostility).
+    {
+        // Client owns turret, Host has Typhon mods and gets shot -> Host MUST emit fire FX.
+        assert(ShouldEmitTurretFireFx(
+            /*isHost=*/true,
+            /*localOwnsAuthority=*/false,
+            /*fallbackHostAuthority=*/false,
+            /*targetIsLocalPlayer=*/true));
+        // Client owns turret, Host targets an NPC -> Host must NOT emit fire FX.
+        assert(!ShouldEmitTurretFireFx(
+            /*isHost=*/true,
+            /*localOwnsAuthority=*/false,
+            /*fallbackHostAuthority=*/false,
+            /*targetIsLocalPlayer=*/false));
+        // Host owns turret, Client has Typhon mods and gets shot -> Client MUST emit fire FX.
+        assert(ShouldEmitTurretFireFx(
+            /*isHost=*/false,
+            /*localOwnsAuthority=*/false,
+            /*fallbackHostAuthority=*/true,
+            /*targetIsLocalPlayer=*/true));
+
+        // Receiver accepts local-player-target fire FX from a known peer/Host even when another peer owns turret authority.
+        assert(ShouldAcceptRemoteTurretFireFx(
+            /*hasAuthorityEntry=*/true,
+            /*ownerMatchesPacket=*/false,
+            /*epochMatchesPacket=*/true,
+            /*sourceMatchesPacketOwner=*/true,
+            /*packetTargetsSourceLocalPlayer=*/true,
+            /*sourceIsKnownPeerOrHost=*/true));
+        // Reject spoofed local-player-target fire FX if source does not match packet owner.
+        assert(!ShouldAcceptRemoteTurretFireFx(
+            /*hasAuthorityEntry=*/true,
+            /*ownerMatchesPacket=*/false,
+            /*epochMatchesPacket=*/true,
+            /*sourceMatchesPacketOwner=*/false,
+            /*packetTargetsSourceLocalPlayer=*/true,
+            /*sourceIsKnownPeerOrHost=*/true));
+        // Normal authority-owner fire FX still accepted.
+        assert(ShouldAcceptRemoteTurretFireFx(
+            /*hasAuthorityEntry=*/true,
+            /*ownerMatchesPacket=*/true,
+            /*epochMatchesPacket=*/true,
+            /*sourceMatchesPacketOwner=*/true,
+            /*packetTargetsSourceLocalPlayer=*/false,
+            /*sourceIsKnownPeerOrHost=*/true));
+    }
+
     std::cout << "PASS CoopTurretTyphonPolicyTests\n";
     return 0;
 }

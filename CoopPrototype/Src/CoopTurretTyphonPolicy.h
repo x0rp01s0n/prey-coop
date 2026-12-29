@@ -41,4 +41,34 @@ inline TurretProjectileSuppressionDecision EvaluateTurretProjectileSuppression(
 
     return { true, false };
 }
+
+inline bool ShouldEmitTurretFireFx(
+    bool isHost,
+    bool localOwnsAuthority,
+    bool fallbackHostAuthority,
+    bool targetIsLocalPlayer)
+{
+    // A peer that is personally shot by a turret (for example because of Typhon
+    // neuromod hostility) fires real projectiles locally even if another peer
+    // currently holds turret authority. Always broadcast fire FX so remote
+    // peers see the turret aim, recoil, and muzzle flash.
+    if (targetIsLocalPlayer)
+        return true;
+
+    return localOwnsAuthority || (isHost && fallbackHostAuthority);
+}
+
+inline bool ShouldAcceptRemoteTurretFireFx(
+    bool hasAuthorityEntry,
+    bool ownerMatchesPacket,
+    bool epochMatchesPacket,
+    bool sourceMatchesPacketOwner,
+    bool packetTargetsSourceLocalPlayer,
+    bool sourceIsKnownPeerOrHost)
+{
+    if (hasAuthorityEntry && ownerMatchesPacket && epochMatchesPacket && sourceMatchesPacketOwner)
+        return true;
+
+    return packetTargetsSourceLocalPlayer && sourceIsKnownPeerOrHost && sourceMatchesPacketOwner;
+}
 } // namespace CoopTurretTyphonPolicy

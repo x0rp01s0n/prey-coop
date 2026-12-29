@@ -2719,6 +2719,37 @@ void ModMain::HandleHazardEvent(const CoopProtocol::HazardEventPacket& packet)
                 bool called = true;
                 if (read && state != EArkExplosiveTankState::Destroyed)
                 {
+                    const Vec3 detonationPos(packet.px, packet.py, packet.pz);
+                    const Quat detonationRot(packet.qw, packet.qx, packet.qy, packet.qz);
+                    if (std::isfinite(detonationPos.x) && std::isfinite(detonationPos.y) && std::isfinite(detonationPos.z))
+                    {
+                        IEntity* tankEntity = nullptr;
+                        if (CoopRuntimeGuards::TryGuardedCall(
+                                "persistent explosive tank GetEntity",
+                                [tank]() { return tank->GetEntity(); },
+                                tankEntity,
+                                &detail) &&
+                            tankEntity)
+                        {
+                            CoopRuntimeGuards::TryGuardedVoidCall(
+                                "persistent explosive tank snap detonation transform",
+                                [tankEntity, detonationPos, detonationRot]()
+                                {
+                                    const Vec3 curPos = tankEntity->GetWorldPos();
+                                    if (curPos.GetSquaredDistance(detonationPos) > 0.01f)
+                                    {
+                                        const Quat safeRot =
+                                            (std::isfinite(detonationRot.w) && std::isfinite(detonationRot.v.x) &&
+                                                std::isfinite(detonationRot.v.y) && std::isfinite(detonationRot.v.z) &&
+                                                detonationRot.GetLength() > 0.001f)
+                                                ? detonationRot.GetNormalized()
+                                                : tankEntity->GetWorldRotation();
+                                        tankEntity->SetPosRotScale(detonationPos, safeRot, tankEntity->GetScale());
+                                    }
+                                },
+                                &detail);
+                        }
+                    }
                     called = CoopRuntimeGuards::TryGuardedVoidCall(
                         "persistent explosive tank Explode",
                         [tank]() { tank->Explode(); },

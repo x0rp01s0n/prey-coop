@@ -5,7 +5,7 @@
 namespace CoopEnemyRagdollPolicy
 {
 constexpr uint64_t kMaxSaneIndefiniteRagdollCount = 8;
-constexpr float kRagdollRecoveryGraceSeconds = 0.75f;
+constexpr float kRagdollRecoveryGraceSeconds = 0.35f;
 
 struct RemoteRagdollSyncInput
 {
@@ -81,15 +81,12 @@ inline RemoteRagdollSyncDecision EvaluateRemoteRagdollSync(const RemoteRagdollSy
     if (in.localIsRagdolled)
     {
         out.shouldZeroRagdollVelocity = true;
+        // Never drag a limp ragdoll with SetWorldTM while the authority is standing.
+        // Keep root-transform drag suppressed until localIsRagdolled actually clears.
+        out.suppressRootTransformDrag = true;
         if (in.mismatchSeconds >= kRagdollRecoveryGraceSeconds)
         {
             out.shouldForceStandUpFallback = true;
-        }
-        else
-        {
-            // Stop dragging the ragdoll with SetWorldTM during the short exit window
-            // so CryEngine sees a settled body and finishes standing up naturally.
-            out.suppressRootTransformDrag = true;
         }
     }
 

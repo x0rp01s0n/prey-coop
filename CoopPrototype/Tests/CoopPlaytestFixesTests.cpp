@@ -81,16 +81,29 @@ void TestEnemyRagdollPolicyAndUnderflowProtection()
         assert(!d.shouldForceStandUpFallback);
     }
 
-    // Case 2: Still stuck after 0.75s grace -> force stand-up fallback.
+    // Case 2: Still stuck after 0.35s grace -> force stand-up fallback while STILL suppressing root drag.
     {
         CoopEnemyRagdollPolicy::RemoteRagdollSyncInput in = {};
         in.authorityRagdolled = false;
         in.localIsRagdolled = true;
         in.inNativeRagdollFsmState = true;
         in.nativeIndefiniteCount = 0;
-        in.mismatchSeconds = 0.80f;
+        in.mismatchSeconds = 0.40f;
         const auto d = CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(in);
         assert(d.shouldForceStandUpFallback);
+        assert(d.suppressRootTransformDrag);
+    }
+
+    // Case 2b: Once local ragdoll clears, root drag suppression clears immediately.
+    {
+        CoopEnemyRagdollPolicy::RemoteRagdollSyncInput in = {};
+        in.authorityRagdolled = false;
+        in.localIsRagdolled = false;
+        in.inNativeRagdollFsmState = false;
+        in.nativeIndefiniteCount = 0;
+        in.mismatchSeconds = 0.0f;
+        const auto d = CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(in);
+        assert(!d.shouldForceStandUpFallback);
         assert(!d.suppressRootTransformDrag);
     }
 

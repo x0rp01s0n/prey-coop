@@ -249,6 +249,7 @@ constexpr uint16_t kEnemyAbilityFxFlagTurretFortified = 1u << 11;
 constexpr uint16_t kEnemyAbilityFxFlagTurretCarried = 1u << 12;
 constexpr uint16_t kEnemyAbilityFxFlagTurretFallbackAuthority = 1u << 13;
 constexpr uint16_t kEnemyAbilityFxFlagMimicIgnorePsi = 1u << 14;
+constexpr uint16_t kEnemyAbilityFxFlagTurretLocalPlayerTarget = 1u << 15;
 constexpr uint32_t kEnemyDamageRequestFlagTurretSource = 1u << 18;
 constexpr uint16_t kStoryEventGrantKeycard = 1;
 constexpr uint16_t kStoryEventGrantKeycode = 2;

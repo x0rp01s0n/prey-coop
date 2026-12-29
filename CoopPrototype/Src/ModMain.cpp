@@ -8943,6 +8943,7 @@ static auto s_hookArkNpcStartStun = ArkNpc::FStartStun.MakeHook();
 static auto s_hookArkNpcStopStun = ArkNpc::FStopStun.MakeHook();
 static auto s_hookArkNpcRagdoll = ArkNpc::FRagdoll.MakeHook();
 static auto s_hookArkNpcPushIndefiniteRagdoll = ArkNpc::FPushIndefiniteRagdoll.MakeHook();
+static auto s_hookArkNpcOnKnockdownHitReaction = ArkNpc::FOnKnockdownHitReaction.MakeHook();
 static auto s_hookArkNpcOnCollisionSignal = ArkNpc::FOnCollisionSignal.MakeHook();
 static auto s_hookArkNpcOnHitFloor = ArkNpc::FOnHitFloor.MakeHook();
 static auto s_hookArkNpcMimicCollisionRebound = ArkNpc::FMimicCollisionRebound.MakeHook();
@@ -13524,12 +13525,32 @@ static CArkProjectile* ArkProjectile_SpawnProjectile_Hook(
             uint64_t ownerArchetypeId = 0;
             if (const IEntityArchetype* ownerArchetype = ownerEntity->GetArchetype())
                 ownerArchetypeId = ownerArchetype->GetId();
+            EntityId turretTargetId = INVALID_ENTITYID;
+            ArkTurret* turretPtr = nullptr;
+            if (TryGuardedCall(
+                    "turret fire event GetArkTurret",
+                    [ownerEntity]() { return EntityUtils::GetArkTurret(ownerEntity); },
+                    turretPtr,
+                    nullptr) &&
+                turretPtr)
+            {
+                EntityId rawTarget = 0;
+                if (TryGuardedCall(
+                        "turret fire event m_targetEntityId",
+                        [turretPtr]() { return turretPtr->m_fsm.m_targetEntityId; },
+                        rawTarget,
+                        nullptr) &&
+                    rawTarget != 0)
+                {
+                    turretTargetId = rawTarget;
+                }
+            }
             gMod->QueueLocalTurretFireEventForHook(
                 static_cast<EntityId>(ownerId),
                 ownerArchetypeId,
                 position,
                 direction,
-                INVALID_ENTITYID,
+                turretTargetId,
                 "CArkProjectile::SpawnProjectile turret_owner");
         }
     }
@@ -16083,6 +16104,15 @@ static bool ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook(ArkNpc* npc)
     if (gMod && gMod->ShouldBlockRemoteEnemyRagdoll(npc, "ArkNpc::PushIndefiniteRagdoll"))
         return false;
     return s_hookArkNpcPushIndefiniteRagdoll.InvokeOrig(npc);
+}
+
+static bool ArkNpc_OnKnockdownHitReaction_CoopAuthority_Hook(
+    ArkNpc* npc,
+    const _smart_ptr<ArkNpcAnimAction>& pKnockdownAnim)
+{
+    if (gMod && gMod->ShouldBlockRemoteEnemyRagdoll(npc, "ArkNpc::OnKnockdownHitReaction"))
+        return false;
+    return s_hookArkNpcOnKnockdownHitReaction.InvokeOrig(npc, pKnockdownAnim);
 }
 
 static void ArkNpc_StartGlooEffects_Hook(ArkNpc* npc, bool skipSlow)
@@ -35013,6 +35043,7 @@ void ModMain::InitHooks()
     {
         s_hookArkNpcRagdoll.SetHookFunc(&ArkNpc_Ragdoll_CoopAuthority_Hook);
         s_hookArkNpcPushIndefiniteRagdoll.SetHookFunc(&ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook);
+        s_hookArkNpcOnKnockdownHitReaction.SetHookFunc(&ArkNpc_OnKnockdownHitReaction_CoopAuthority_Hook);
         s_hookArkNpcStartGlooEffects.SetHookFunc(&ArkNpc_StartGlooEffects_Hook);
         s_hookArkNpcStopGlooEffects.SetHookFunc(&ArkNpc_StopGlooEffects_Hook);
         s_hookArkNpcOnGlooFrozen.SetHookFunc(&ArkNpc_OnGlooFrozen_Hook);
@@ -60507,8 +60538,35 @@ void ModMain::QueueLocalTurretFireEventForHook(
         authorityIt->second.confirmed &&
         authorityIt->second.ownerAccountToken == GetLocalAccountToken() &&
         !authorityIt->second.fallbackHostAuthority;
-    if (!hostFallback && !localOwns)
+
+    EntityId localPlayerEntityId = INVALID_ENTITYID;
+    if (ArkPlayer* localPlayer = ArkPlayer::GetInstancePtr())
+    {
+        IEntity* localPlayerEntity = nullptr;
+        if (TryGuardedCall(
+                "turret fire local player entity",
+                [localPlayer]() { return localPlayer->GetEntity(); },
+                localPlayerEntity,
+                nullptr) &&
+            localPlayerEntity)
+        {
+            localPlayerEntityId = localPlayerEntity->GetId();
+        }
+    }
+    const bool targetIsLocalPlayer =
+        localPlayerEntityId != INVALID_ENTITYID &&
+        targetEntityId != INVALID_ENTITYID &&
+        targetEntityId != 0 &&
+        targetEntityId == localPlayerEntityId;
+
+    if (!CoopTurretTyphonPolicy::ShouldEmitTurretFireFx(
+            m_networkMode == CoopNetworkMode::Host,
+            localOwns,
+            hostFallback,
+            targetIsLocalPlayer))
+    {
         return;
+    }
 
     CoopProtocol::EnemyAbilityFxEventPacket packet = {};
     packet.magic = CoopProtocol::kPacketMagic;
@@ -60521,9 +60579,13 @@ void ModMain::QueueLocalTurretFireEventForHook(
     packet.enemyArchetypeId = turretArchetypeId;
     packet.abilityKind = CoopProtocol::kEnemyAbilityFxTurretFire;
     packet.flags = CoopProtocol::kEnemyAbilityFxFlagWorldEvent;
-    packet.authorityOwnerAccountToken = authorityIt != m_turretAuthorities.end()
-        ? authorityIt->second.ownerAccountToken
-        : GetLocalAccountToken();
+    if (targetIsLocalPlayer)
+        packet.flags |= CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget;
+    packet.authorityOwnerAccountToken = targetIsLocalPlayer
+        ? GetLocalAccountToken()
+        : (authorityIt != m_turretAuthorities.end()
+            ? authorityIt->second.ownerAccountToken
+            : GetLocalAccountToken());
     packet.authorityEpoch = authorityIt != m_turretAuthorities.end()
         ? authorityIt->second.epoch
         : 1;
@@ -60538,15 +60600,38 @@ void ModMain::QueueLocalTurretFireEventForHook(
     packet.dy = safeDirection.y;
     packet.dz = safeDirection.z;
 
-    const bool sent = m_networkMode == CoopNetworkMode::Host
-        ? SendEnemyAbilityFxEventTo(packet, m_remoteAddress, m_remotePort, "turret fire event send failed")
-        : SendReliablePayloadTo(
+    bool sent = false;
+    if (m_networkMode == CoopNetworkMode::Host)
+    {
+        bool sentToAnyPeer = false;
+        for (const auto& entry : m_remotePeers)
+        {
+            const RemotePeerSession& peer = entry.second;
+            if (peer.address == 0 || peer.port == 0 || !peer.sessionReady ||
+                !IsKnownSameLevel(m_localLevelName, peer.levelName))
+            {
+                continue;
+            }
+            sentToAnyPeer = SendEnemyAbilityFxEventTo(
+                packet,
+                peer.address,
+                peer.port,
+                "turret fire event broadcast failed") || sentToAnyPeer;
+        }
+        if (!sentToAnyPeer && m_remoteAddress != 0 && m_remotePort != 0)
+            sentToAnyPeer = SendEnemyAbilityFxEventTo(packet, m_remoteAddress, m_remotePort, "turret fire event send failed");
+        sent = sentToAnyPeer;
+    }
+    else
+    {
+        sent = SendReliablePayloadTo(
             static_cast<uint16_t>(CoopProtocol::PacketType::EnemyAbilityFxEvent),
             &packet,
             sizeof(packet),
             m_remoteAddress,
             m_remotePort,
             "turret fire request send failed");
+    }
     if (sent)
     {
         if (m_networkMode == CoopNetworkMode::Client)
@@ -76556,9 +76641,16 @@ void ModMain::RelayReliablePayloadToPeers(
         else if (ability.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire)
         {
             const auto authorityIt = m_turretAuthorities.find(ability.enemyNetId);
-            relayShared = authorityIt != m_turretAuthorities.end() &&
-                authorityIt->second.ownerAccountToken == packet.sourceAccountToken &&
-                authorityIt->second.epoch == ability.authorityEpoch;
+            const bool hasAuthority = authorityIt != m_turretAuthorities.end();
+            const bool packetTargetsSourceLocalPlayer =
+                (ability.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0;
+            relayShared = CoopTurretTyphonPolicy::ShouldAcceptRemoteTurretFireFx(
+                hasAuthority,
+                hasAuthority && authorityIt->second.ownerAccountToken == packet.sourceAccountToken,
+                hasAuthority && authorityIt->second.epoch == ability.authorityEpoch,
+                ability.authorityOwnerAccountToken == packet.sourceAccountToken,
+                packetTargetsSourceLocalPlayer,
+                packet.sourceAccountToken != 0);
         }
     }
 
@@ -78030,10 +78122,18 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
                 packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire)
             {
                 const auto authorityIt = m_turretAuthorities.find(packet.enemyNetId);
-                if (!endpointPeer || authorityIt == m_turretAuthorities.end() ||
-                    endpointPeer->accountToken != packet.authorityOwnerAccountToken ||
-                    authorityIt->second.ownerAccountToken != packet.authorityOwnerAccountToken ||
-                    authorityIt->second.epoch != packet.authorityEpoch)
+                const bool hasAuthority = authorityIt != m_turretAuthorities.end();
+                const bool packetTargetsSourceLocalPlayer =
+                    (packet.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0;
+                const bool validTurretFire = endpointPeer &&
+                    CoopTurretTyphonPolicy::ShouldAcceptRemoteTurretFireFx(
+                        hasAuthority,
+                        hasAuthority && authorityIt->second.ownerAccountToken == packet.authorityOwnerAccountToken,
+                        hasAuthority && authorityIt->second.epoch == packet.authorityEpoch,
+                        endpointPeer->accountToken == packet.authorityOwnerAccountToken,
+                        packetTargetsSourceLocalPlayer,
+                        endpointPeer->accountToken != 0);
+                if (!validTurretFire)
                 {
                     ++m_droppedEnemyAbilityFxPackets;
                     continue;
@@ -81243,9 +81343,15 @@ void ModMain::HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventP
     const bool turretStateEvent =
         packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretSnapshot ||
         packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretBrokenState;
+    const bool turretLocalPlayerFireEvent =
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire &&
+        (packet.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0;
+    const uint64_t abilitySeqKey = turretLocalPlayerFireEvent
+        ? (packet.enemyNetId ^ (packet.authorityOwnerAccountToken * 0x9e3779b97f4a7c15ULL))
+        : packet.enemyNetId;
     uint32_t& lastSequence = turretStateEvent
         ? m_turretStateLastSequences[packet.enemyNetId]
-        : m_enemyAbilityFxLastSequences[packet.enemyNetId];
+        : m_enemyAbilityFxLastSequences[abilitySeqKey];
     if (CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, lastSequence))
         return;
 
@@ -81305,11 +81411,22 @@ void ModMain::HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventP
     if (packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire)
     {
         const auto authorityIt = m_turretAuthorities.find(packet.enemyNetId);
-        const bool validAuthority = authorityIt != m_turretAuthorities.end() &&
-            authorityIt->second.ownerAccountToken == packet.authorityOwnerAccountToken &&
-            authorityIt->second.epoch == packet.authorityEpoch &&
-            (m_activePacketSourceAccountToken == 0 ||
-                m_activePacketSourceAccountToken == packet.authorityOwnerAccountToken);
+        const bool hasAuthority = authorityIt != m_turretAuthorities.end();
+        const bool packetTargetsSourceLocalPlayer =
+            (packet.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0 &&
+            packet.authorityOwnerAccountToken != 0;
+        const bool sourceIsKnownPeerOrHost =
+            (m_networkMode == CoopNetworkMode::Client) ||
+            (m_activePacketSourceAccountToken != 0 &&
+                m_remotePeers.find(m_activePacketSourceAccountToken) != m_remotePeers.end());
+        const bool validAuthority = CoopTurretTyphonPolicy::ShouldAcceptRemoteTurretFireFx(
+            hasAuthority,
+            hasAuthority && authorityIt->second.ownerAccountToken == packet.authorityOwnerAccountToken,
+            hasAuthority && authorityIt->second.epoch == packet.authorityEpoch,
+            m_activePacketSourceAccountToken == 0 ||
+                m_activePacketSourceAccountToken == packet.authorityOwnerAccountToken,
+            packetTargetsSourceLocalPlayer,
+            sourceIsKnownPeerOrHost);
         if (!validAuthority)
         {
             ++m_droppedEnemyAbilityFxPackets;

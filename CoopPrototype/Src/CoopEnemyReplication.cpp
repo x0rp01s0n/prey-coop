@@ -7070,167 +7070,7 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
     state.archetypeId = archetypeId;
     if (ArkNpc* npc = EntityUtils::GetArkNpc(entity))
     {
-        bool localIsRagdolled = false;
-        TryGuardedCall(
-            "remote enemy IsRagdolled",
-            [npc]() { return npc->IsRagdolled(); },
-            localIsRagdolled,
-            nullptr);
-
-        bool inRagdollFsm = false;
-        uint64_t nativeIndefiniteCount = 0;
-        uintptr_t ragdollStateAddr = 0;
-        TryGuardedVoidCall(
-            "remote enemy inspect ragdoll fsm",
-            [npc, &inRagdollFsm, &nativeIndefiniteCount, &ragdollStateAddr]()
-            {
-                auto* base = reinterpret_cast<const uint8_t*>(npc);
-                uintptr_t fsmAddr = 0;
-                std::memcpy(&fsmAddr, base + 0x1000, sizeof(fsmAddr));
-                if (fsmAddr > 0x10000)
-                {
-                    int32_t fsmState = 0;
-                    std::memcpy(&fsmState, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x20, sizeof(fsmState));
-                    if (fsmState == 0x19)
-                    {
-                        inRagdollFsm = true;
-                        ragdollStateAddr = fsmAddr + 0x9d8;
-                        std::memcpy(
-                            &nativeIndefiniteCount,
-                            reinterpret_cast<const uint8_t*>(ragdollStateAddr) + 0x2f0,
-                            sizeof(nativeIndefiniteCount));
-                    }
-                }
-            },
-            nullptr);
-
-        if (!authorityRagdolled && localIsRagdolled)
-            state.remoteRagdollMismatchSeconds += 0.05f;
-        else
-            state.remoteRagdollMismatchSeconds = 0.0f;
-
-        CoopEnemyRagdollPolicy::RemoteRagdollSyncInput ragdollInput = {};
-        ragdollInput.authorityRagdolled = authorityRagdolled;
-        ragdollInput.localIsRagdolled = localIsRagdolled;
-        ragdollInput.trackerApplied = state.remoteAuthorityRagdollApplied;
-        ragdollInput.inNativeRagdollFsmState = inRagdollFsm;
-        ragdollInput.nativeIndefiniteCount = nativeIndefiniteCount;
-        ragdollInput.mismatchSeconds = state.remoteRagdollMismatchSeconds;
-        const CoopEnemyRagdollPolicy::RemoteRagdollSyncDecision ragdollDecision =
-            CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(ragdollInput);
-
-        state.remoteRagdollRecoverySuppressDrag = ragdollDecision.suppressRootTransformDrag;
-
-        if (ragdollDecision.shouldPushIndefinite)
-        {
-            bool nativeResult = false;
-            const bool invoked = TryGuardedCall(
-                "remote enemy apply authority PushIndefiniteRagdoll",
-                [npc]() { return npc->PushIndefiniteRagdoll(); },
-                nativeResult,
-                nullptr);
-            if (invoked && nativeResult)
-            {
-                state.remoteAuthorityRagdollApplied = true;
-                ++m_remoteEnemyAuthorityRagdollApplies;
-                m_lastRemoteEnemyRagdollEvent =
-                    "applied_authority_enemy_ragdoll net=" + std::to_string(enemyNetId) +
-                    " entity=" + std::to_string(entity->GetId());
-            }
-            else
-            {
-                ++m_remoteEnemyAuthorityRagdollFailures;
-                m_lastRemoteEnemyRagdollEvent =
-                    "failed_authority_enemy_ragdoll_apply net=" + std::to_string(enemyNetId) +
-                    " entity=" + std::to_string(entity->GetId());
-            }
-            AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
-        }
-        else if (ragdollDecision.shouldPopIndefinite ||
-            ragdollDecision.shouldZeroCorruptIndefiniteCount ||
-            ragdollDecision.shouldZeroTimedRagdollInterval ||
-            ragdollDecision.shouldForceStandUpFallback)
-        {
-            if (ragdollDecision.shouldZeroCorruptIndefiniteCount && ragdollStateAddr != 0)
-            {
-                TryGuardedVoidCall(
-                    "remote enemy zero corrupt ragdoll refcount",
-                    [ragdollStateAddr]()
-                    {
-                        const uint64_t zero = 0;
-                        std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x2f0, &zero, sizeof(zero));
-                    },
-                    nullptr);
-            }
-            else if (ragdollDecision.shouldPopIndefinite)
-            {
-                bool nativeResult = false;
-                TryGuardedCall(
-                    "remote enemy clear authority PopIndefiniteRagdoll",
-                    [npc]() { return npc->PopIndefiniteRagdoll(); },
-                    nativeResult,
-                    nullptr);
-            }
-
-            if (ragdollDecision.shouldZeroTimedRagdollInterval && ragdollStateAddr != 0)
-            {
-                TryGuardedVoidCall(
-                    "remote enemy clear timed ragdoll interval",
-                    [ragdollStateAddr]()
-                    {
-                        const float zeroInterval[2] = {0.0f, 0.0f};
-                        std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x70, zeroInterval, sizeof(zeroInterval));
-                    },
-                    nullptr);
-            }
-
-            if (ragdollDecision.shouldZeroRagdollVelocity)
-            {
-                if (IPhysicalEntity* physics = entity->GetPhysics())
-                {
-                    TryGuardedVoidCall(
-                        "remote enemy zero stuck ragdoll velocity",
-                        [physics]()
-                        {
-                            pe_action_set_velocity zeroVel;
-                            zeroVel.v = Vec3(ZERO);
-                            zeroVel.w = Vec3(ZERO);
-                            physics->Action(&zeroVel);
-                        },
-                        nullptr);
-                }
-            }
-
-            if (ragdollDecision.shouldForceStandUpFallback)
-            {
-                TryGuardedVoidCall(
-                    "remote enemy force standup fallback",
-                    [npc]()
-                    {
-                        npc->EndAnimatedStunned();
-                        npc->StopStun();
-                        npc->MakeConscious();
-                        if (npc->IsInRaiseFromCorpseAnim())
-                            npc->FinishRaiseFromCorpse();
-                    },
-                    nullptr);
-                state.remoteRagdollMismatchSeconds = 0.0f;
-            }
-
-            state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
-            ++m_remoteEnemyAuthorityRagdollClears;
-            m_lastRemoteEnemyRagdollEvent =
-                "cleared_authority_enemy_ragdoll net=" + std::to_string(enemyNetId) +
-                " entity=" + std::to_string(entity->GetId()) +
-                " localRagdoll=" + std::to_string(localIsRagdolled ? 1 : 0) +
-                " refCount=" + std::to_string(nativeIndefiniteCount) +
-                " fallback=" + std::to_string(ragdollDecision.shouldForceStandUpFallback ? 1 : 0);
-            AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
-        }
-        else
-        {
-            state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
-        }
+        SyncRemoteEnemyRagdollState(state, *entity, *npc, authorityRagdolled, 0.05f);
     }
     state.lastPosition = currentPosition;
     state.lastRotation = currentRotation;
@@ -10318,6 +10158,205 @@ bool ModMain::ShouldBlockRemoteEnemyRagdoll(void* npcPtr, const char* stage)
     return true;
 }
 
+void ModMain::SyncRemoteEnemyRagdollState(
+    EnemyAuthorityState& state,
+    IEntity& entity,
+    ArkNpc& npc,
+    bool authorityRagdolled,
+    float deltaSeconds)
+{
+    static PreyFunction<bool(void*)> s_funcArkNpcFsmTransitionToStanding(0x11FAE60);
+
+    bool localIsRagdolled = false;
+    TryGuardedCall(
+        "remote enemy IsRagdolled",
+        [&npc]() { return npc.IsRagdolled(); },
+        localIsRagdolled,
+        nullptr);
+
+    bool inRagdollFsm = false;
+    bool fsmOwnerMatchesNpc = false;
+    uint64_t nativeIndefiniteCount = 0;
+    uintptr_t fsmAddr = 0;
+    uintptr_t ragdollStateAddr = 0;
+    TryGuardedVoidCall(
+        "remote enemy inspect ragdoll fsm",
+        [&npc, &inRagdollFsm, &fsmOwnerMatchesNpc, &nativeIndefiniteCount, &fsmAddr, &ragdollStateAddr]()
+        {
+            auto* base = reinterpret_cast<const uint8_t*>(&npc);
+            std::memcpy(&fsmAddr, base + 0x1000, sizeof(fsmAddr));
+            if (fsmAddr > 0x10000)
+            {
+                uintptr_t ownerPtr = 0;
+                std::memcpy(&ownerPtr, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x18, sizeof(ownerPtr));
+                fsmOwnerMatchesNpc = (ownerPtr == reinterpret_cast<uintptr_t>(&npc));
+
+                int32_t fsmState = 0;
+                std::memcpy(&fsmState, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x20, sizeof(fsmState));
+                if (fsmState == 0x19)
+                {
+                    inRagdollFsm = true;
+                    ragdollStateAddr = fsmAddr + 0x9d8;
+                    std::memcpy(
+                        &nativeIndefiniteCount,
+                        reinterpret_cast<const uint8_t*>(ragdollStateAddr) + 0x2f0,
+                        sizeof(nativeIndefiniteCount));
+                }
+            }
+        },
+        nullptr);
+
+    const float clampedDelta = std::clamp(deltaSeconds, 0.0f, 0.25f);
+    if (!authorityRagdolled && (localIsRagdolled || inRagdollFsm))
+        state.remoteRagdollMismatchSeconds += clampedDelta;
+    else
+        state.remoteRagdollMismatchSeconds = 0.0f;
+
+    CoopEnemyRagdollPolicy::RemoteRagdollSyncInput ragdollInput = {};
+    ragdollInput.authorityRagdolled = authorityRagdolled;
+    ragdollInput.localIsRagdolled = localIsRagdolled || inRagdollFsm;
+    ragdollInput.trackerApplied = state.remoteAuthorityRagdollApplied;
+    ragdollInput.inNativeRagdollFsmState = inRagdollFsm;
+    ragdollInput.nativeIndefiniteCount = nativeIndefiniteCount;
+    ragdollInput.mismatchSeconds = state.remoteRagdollMismatchSeconds;
+    const CoopEnemyRagdollPolicy::RemoteRagdollSyncDecision ragdollDecision =
+        CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(ragdollInput);
+
+    state.remoteRagdollRecoverySuppressDrag = ragdollDecision.suppressRootTransformDrag;
+
+    if (ragdollDecision.shouldPushIndefinite)
+    {
+        bool nativeResult = false;
+        const bool invoked = TryGuardedCall(
+            "remote enemy apply authority PushIndefiniteRagdoll",
+            [&npc]() { return npc.PushIndefiniteRagdoll(); },
+            nativeResult,
+            nullptr);
+        if (invoked && nativeResult)
+        {
+            state.remoteAuthorityRagdollApplied = true;
+            ++m_remoteEnemyAuthorityRagdollApplies;
+            m_lastRemoteEnemyRagdollEvent =
+                "applied_authority_enemy_ragdoll net=" + std::to_string(state.netId) +
+                " entity=" + std::to_string(entity.GetId());
+        }
+        else
+        {
+            ++m_remoteEnemyAuthorityRagdollFailures;
+            m_lastRemoteEnemyRagdollEvent =
+                "failed_authority_enemy_ragdoll_apply net=" + std::to_string(state.netId) +
+                " entity=" + std::to_string(entity.GetId());
+        }
+        AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
+        return;
+    }
+
+    if (ragdollDecision.shouldPopIndefinite ||
+        ragdollDecision.shouldZeroCorruptIndefiniteCount ||
+        ragdollDecision.shouldZeroTimedRagdollInterval ||
+        ragdollDecision.shouldForceStandUpFallback)
+    {
+        if (ragdollDecision.shouldZeroCorruptIndefiniteCount && ragdollStateAddr != 0)
+        {
+            TryGuardedVoidCall(
+                "remote enemy zero corrupt ragdoll refcount",
+                [ragdollStateAddr]()
+                {
+                    const uint64_t zero = 0;
+                    std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x2f0, &zero, sizeof(zero));
+                },
+                nullptr);
+        }
+        else if (ragdollDecision.shouldPopIndefinite)
+        {
+            bool nativeResult = false;
+            TryGuardedCall(
+                "remote enemy clear authority PopIndefiniteRagdoll",
+                [&npc]() { return npc.PopIndefiniteRagdoll(); },
+                nativeResult,
+                nullptr);
+        }
+
+        if (ragdollDecision.shouldZeroTimedRagdollInterval && ragdollStateAddr != 0)
+        {
+            TryGuardedVoidCall(
+                "remote enemy clear timed ragdoll interval",
+                [ragdollStateAddr]()
+                {
+                    const float zeroInterval[2] = {0.0f, 0.0f};
+                    std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x70, zeroInterval, sizeof(zeroInterval));
+                },
+                nullptr);
+        }
+
+        if (ragdollDecision.shouldZeroRagdollVelocity)
+        {
+            if (IPhysicalEntity* physics = entity.GetPhysics())
+            {
+                TryGuardedVoidCall(
+                    "remote enemy zero stuck ragdoll velocity",
+                    [physics]()
+                    {
+                        pe_action_set_velocity zeroVel;
+                        zeroVel.v = Vec3(ZERO);
+                        zeroVel.w = Vec3(ZERO);
+                        physics->Action(&zeroVel);
+                    },
+                    nullptr);
+            }
+        }
+
+        bool fsmExitOk = false;
+        if (ragdollDecision.shouldForceStandUpFallback)
+        {
+            if (inRagdollFsm && fsmAddr > 0x10000 && fsmOwnerMatchesNpc)
+            {
+                TryGuardedCall(
+                    "remote enemy ArkNpcFsm TransitionToStanding",
+                    [fsmAddr]() { return s_funcArkNpcFsmTransitionToStanding(reinterpret_cast<void*>(fsmAddr)); },
+                    fsmExitOk,
+                    nullptr);
+            }
+            TryGuardedVoidCall(
+                "remote enemy force standup fallback",
+                [&npc]()
+                {
+                    npc.EndAnimatedStunned();
+                    npc.StopStun();
+                    npc.MakeConscious();
+                    if (npc.IsInRaiseFromCorpseAnim())
+                        npc.FinishRaiseFromCorpse();
+                },
+                nullptr);
+            state.remoteRagdollMismatchSeconds = 0.0f;
+
+            bool stillRagdolledAfter = false;
+            TryGuardedCall(
+                "remote enemy IsRagdolled after standup",
+                [&npc]() { return npc.IsRagdolled(); },
+                stillRagdolledAfter,
+                nullptr);
+            if (!stillRagdolledAfter)
+                state.remoteRagdollRecoverySuppressDrag = false;
+        }
+
+        state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
+        ++m_remoteEnemyAuthorityRagdollClears;
+        m_lastRemoteEnemyRagdollEvent =
+            "cleared_authority_enemy_ragdoll net=" + std::to_string(state.netId) +
+            " entity=" + std::to_string(entity.GetId()) +
+            " localRagdoll=" + std::to_string(localIsRagdolled ? 1 : 0) +
+            " refCount=" + std::to_string(nativeIndefiniteCount) +
+            " fallback=" + std::to_string(ragdollDecision.shouldForceStandUpFallback ? 1 : 0) +
+            " fsmExit=" + std::to_string(fsmExitOk ? 1 : 0);
+        AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
+    }
+    else
+    {
+        state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
+    }
+}
+
 void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
 {
     if (EnvFlagEnabled("COOP_DISABLE_REMOTE_ENEMY_SMOOTH_TICK") ||
@@ -10391,19 +10430,14 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
         // While a remote-driven enemy is exiting a stuck local explosive ragdoll
         // back to the authority's standing state, do not drag its root transform
         // every frame (moving the body prevents CryEngine's ragdoll rest timer
-        // from completing the native stand-up transition).
+        // from completing the native stand-up transition). Also drive the
+        // recovery timer here so forced stand-up finishes promptly even between
+        // enemy state packets.
         if (state.remoteRagdollRecoverySuppressDrag)
         {
-            bool stillRagdolled = false;
-            TryGuardedCall(
-                "enemy smooth tick IsRagdolled",
-                [npc]() { return npc->IsRagdolled(); },
-                stillRagdolled,
-                nullptr);
-            if (stillRagdolled)
+            SyncRemoteEnemyRagdollState(state, *entity, *npc, false, realTickSeconds);
+            if (state.remoteRagdollRecoverySuppressDrag)
                 continue;
-            state.remoteRagdollRecoverySuppressDrag = false;
-            state.remoteRagdollMismatchSeconds = 0.0f;
         }
 
         // A local focus menu may dilate unclaimed enemies, but a lease held
