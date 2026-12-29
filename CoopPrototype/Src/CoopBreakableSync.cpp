@@ -925,7 +925,7 @@ void ModMain::OnNativeBreakableGlassImpact(
     ++m_breakableGlassHookCalls;
     // A replay intentionally re-enters Vanilla's glass hook. It is an echo
     // suppression path, not a dropped local impact.
-    if (m_applyingRemoteAreaObjectEvent)
+    if (m_applyingRemoteAreaObjectEvent || !IsOnMainThread())
         return;
     if (m_saveLoadGuardActive || m_arkLevelTransitionLoadActive ||
         IsPostLoadNativeQuarantineActive() ||
@@ -938,6 +938,22 @@ void ModMain::OnNativeBreakableGlassImpact(
             "skip_guid_" + std::to_string(targetGuid) +
             "_side_" + std::to_string(glassSide) +
             "_slot_" + std::to_string(glassSlot);
+        return;
+    }
+
+    const float nowSeconds = gEnv && gEnv->pTimer ? gEnv->pTimer->GetAsyncCurTime() : 0.0f;
+    if (m_breakableGlassEchoTracker.ShouldSuppressLocalImpact(
+            targetGuid,
+            collision.pt.x,
+            collision.pt.y,
+            collision.pt.z,
+            collision.idmat[glassSide],
+            nowSeconds))
+    {
+        ++m_breakableGlassEventSkips;
+        m_lastBreakableGlassEvent =
+            "suppressed_echo_or_burst_guid_" + std::to_string(targetGuid) +
+            "_side_" + std::to_string(glassSide);
         return;
     }
 
@@ -994,6 +1010,13 @@ void ModMain::OnNativeBreakableGlassImpact(
     }
 
     ++m_breakableGlassEventsQueued;
+    m_breakableGlassEchoTracker.RecordLocalSent(
+        targetGuid,
+        collision.pt.x,
+        collision.pt.y,
+        collision.pt.z,
+        collision.idmat[glassSide],
+        nowSeconds);
     m_lastBreakableGlassEvent =
         "queued_guid_" + std::to_string(targetGuid) +
         "_side_" + std::to_string(glassSide) +
@@ -1011,10 +1034,113 @@ void ModMain::OnNativeBreakableGlassImpact(
             std::to_string(collision.pt.z);
 }
 
+void ModMain::ResetBreakableGlassSyncState()
+{
+    m_pendingRemoteBreakableGlassImpacts.Reset();
+    m_breakableGlassEchoTracker.Reset();
+    s_registeredBreakableGlass.clear();
+    s_nonBreakableGlassEntities.clear();
+}
+
+void ModMain::DrainPendingRemoteBreakableGlassImpacts()
+{
+    if (m_pendingRemoteBreakableGlassImpacts.Empty() ||
+        !IsOnMainThread() ||
+        m_saveLoadGuardActive ||
+        m_arkLevelTransitionLoadActive ||
+        !gEnv || !gEnv->pEntitySystem)
+    {
+        return;
+    }
+
+    std::vector<CoopProtocol::AreaObjectEventPacket> batch;
+    m_pendingRemoteBreakableGlassImpacts.DrainBatch(
+        batch,
+        CoopBreakableGlassPolicy::kMaxRemoteImpactsPerPhysicsTick);
+    if (batch.empty())
+        return;
+
+    struct ScopedRemoteAreaApply
+    {
+        bool& flag;
+        bool previous;
+        explicit ScopedRemoteAreaApply(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ScopedRemoteAreaApply() { flag = previous; }
+    } applyGuard(m_applyingRemoteAreaObjectEvent);
+
+    bool anyNeedsDeformUpdate = false;
+    for (const CoopProtocol::AreaObjectEventPacket& packet : batch)
+    {
+        bool needsDeform = false;
+        std::string detail;
+        ExecuteAreaObjectBreakableGlassImpactNow(packet, needsDeform, detail);
+        anyNeedsDeformUpdate = anyNeedsDeformUpdate || needsDeform;
+    }
+
+    if (anyNeedsDeformUpdate && gEnv && gEnv->pPhysicalWorld)
+    {
+        std::string reason;
+        CoopRuntimeGuards::TryGuardedVoidCall(
+            "breakable glass pre-physics UpdateDeformingEntities",
+            []() { gEnv->pPhysicalWorld->UpdateDeformingEntities(0.0f); },
+            &reason);
+    }
+}
+
 bool ModMain::ApplyAreaObjectBreakableGlassImpact(
     const CoopProtocol::AreaObjectEventPacket& packet,
     std::string& detail)
 {
+    if (packet.targetGuid == 0 ||
+        (packet.flags & ~(kBreakableGlassStaticTargetFlag | 1u)) != 0 ||
+        packet.targetClassHash != HashStoryString("BreakableGlass") ||
+        std::memchr(packet.textValue, '\0', sizeof(packet.textValue)) == nullptr ||
+        !gEnv || !gEnv->pEntitySystem)
+    {
+        ++m_breakableGlassEventSkips;
+        detail = "invalid_breakable_glass_payload";
+        return false;
+    }
+
+    const auto* terminator = static_cast<const char*>(
+        std::memchr(packet.textValue, '\0', sizeof(packet.textValue)));
+    const size_t encodedLength = static_cast<size_t>(terminator - packet.textValue);
+    BreakableGlassImpactWire wire = {};
+    if (!DecodeGlassPayload(std::string_view(packet.textValue, encodedLength), wire) ||
+        !std::isfinite(wire.point[0]) || !std::isfinite(wire.point[1]) ||
+        !std::isfinite(wire.point[2]) || !std::isfinite(wire.normal[0]) ||
+        !std::isfinite(wire.normal[1]) || !std::isfinite(wire.normal[2]))
+    {
+        ++m_breakableGlassEventSkips;
+        detail = "invalid_breakable_glass_impact_encoding";
+        return false;
+    }
+
+    const int glassSide = static_cast<int>(packet.flags & 1u);
+    m_breakableGlassEchoTracker.RecordRemoteApplied(
+        packet.targetGuid,
+        wire.point[0],
+        wire.point[1],
+        wire.point[2],
+        wire.materialId[glassSide],
+        gEnv && gEnv->pTimer ? gEnv->pTimer->GetAsyncCurTime() : 0.0f);
+
+    // Never deform static glass physics during MainUpdate while CryPhysics's
+    // asynchronous TimeStep thread is running; queue for synchronous
+    // UpdateBeforePhysics execution to prevent CPhysicalWorld spinlock deadlocks.
+    m_pendingRemoteBreakableGlassImpacts.Enqueue(packet.targetGuid, packet);
+    detail = "queued_pre_physics_breakable_glass_guid_" +
+        std::to_string(packet.targetGuid) +
+        "_pending_" + std::to_string(m_pendingRemoteBreakableGlassImpacts.Size());
+    return true;
+}
+
+bool ModMain::ExecuteAreaObjectBreakableGlassImpactNow(
+    const CoopProtocol::AreaObjectEventPacket& packet,
+    bool& outNeedsDeformUpdate,
+    std::string& detail)
+{
+    outNeedsDeformUpdate = false;
     if (packet.targetGuid == 0 ||
         (packet.flags & ~(kBreakableGlassStaticTargetFlag | 1u)) != 0 ||
         packet.targetClassHash != HashStoryString("BreakableGlass") ||
@@ -1220,8 +1346,9 @@ bool ModMain::ApplyAreaObjectBreakableGlassImpact(
     if (staticTarget && collision.iPrim[glassSide] < 0)
     {
         // Save-game break replay uses this exact path for authored glass whose
-        // break event has no source primitive. Replaying only the collision
-        // logger records the break but leaves the static render mesh intact.
+        // break event has no source primitive. Deform the physical entity here
+        // synchronously in UpdateBeforePhysics; the batch caller invokes
+        // UpdateDeformingEntities(0.0f) once after draining the frame's batch.
         if (!CoopRuntimeGuards::TryGuardedCall(
                 "breakable glass deform static mesh",
                 [&collision, targetPhysics]()
@@ -1234,14 +1361,6 @@ bool ModMain::ApplyAreaObjectBreakableGlassImpact(
                         1);
                 },
                 deformResult,
-                &reason) ||
-            !CoopRuntimeGuards::TryGuardedVoidCall(
-                "breakable glass update deforming meshes first pass",
-                []() { gEnv->pPhysicalWorld->UpdateDeformingEntities(0.0f); },
-                &reason) ||
-            !CoopRuntimeGuards::TryGuardedVoidCall(
-                "breakable glass update deforming meshes second pass",
-                []() { gEnv->pPhysicalWorld->UpdateDeformingEntities(0.0f); },
                 &reason))
         {
             ++m_breakableGlassEventSkips;
@@ -1250,6 +1369,7 @@ bool ModMain::ApplyAreaObjectBreakableGlassImpact(
                 BreakableStatusToken(reason);
             return false;
         }
+        outNeedsDeformUpdate = true;
     }
 
     ++m_breakableGlassEventsApplied;

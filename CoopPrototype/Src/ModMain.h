@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "CoopProtocol.h"
+#include "CoopBreakableGlassPolicy.h"
+#include "CoopEnemyRagdollPolicy.h"
+#include "CoopSaveTransferPolicy.h"
 #include "CoopLivePropInterpBuffer.h"
 #include "CoopRevivePolicy.h"
 #include "Coop3dNametagRenderer.h"
@@ -882,7 +885,7 @@ public:
 
     //! Called before physics is updated for the new frame, best point for queuing physics jobs.
     //! This is like FixedUpdate() in Unity (but not FPS-independent). Use gEnv->pTimer->GetFrameTime() for time delta.
-    virtual void UpdateBeforePhysics(unsigned updateFlags) override {}
+    virtual void UpdateBeforePhysics(unsigned updateFlags) override;
 
     //! Called after entities have been updated but before FlowSystem and FlashUI.
     //! This is the main update where most game logic is expected to occur.
@@ -1217,6 +1220,8 @@ private:
         EArkNpcMimicryReason localMimicryReason = EArkNpcMimicryReason::none;
         bool remoteMannequinCarryMovement = false;
         bool remoteAuthorityRagdollApplied = false;
+        float remoteRagdollMismatchSeconds = 0.0f;
+        bool remoteRagdollRecoverySuppressDrag = false;
         // Native actions may overlap on different Mannequin scopes. Keep one
         // lease per authority action sequence and retire only its matching
         // reliable Exit edge; replacing every action would change Vanilla
@@ -1383,6 +1388,7 @@ private:
         uint16_t semanticKind = 0;
         bool hasSemanticKey = false;
         float enqueuedTime = 0.0f;
+        float firstSendTime = -1000.0f;
         float lastSendTime = -1000.0f;
         std::string failurePrefix;
     };
@@ -1393,6 +1399,8 @@ private:
         uint32_t recvSequence = 0;
         uint32_t ackedSequence = 0;
         float lastPacketTime = -1.0f;
+        float smoothedRttSeconds = 0.0f;
+        bool hasRttSample = false;
         CoopReliableReorder::Buffer<CoopProtocol::ReliableEnvelopePacket> reorderedPackets;
     };
 
@@ -2222,6 +2230,12 @@ private:
     void InitBreakableSyncHooks();
     bool ApplyAreaObjectBreakableHealth(uint64_t targetGuid, uint16_t encodedHealth, std::string& detail);
     bool ApplyAreaObjectBreakableGlassImpact(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail);
+    bool ExecuteAreaObjectBreakableGlassImpactNow(
+        const CoopProtocol::AreaObjectEventPacket& packet,
+        bool& outNeedsDeformUpdate,
+        std::string& detail);
+    void DrainPendingRemoteBreakableGlassImpacts();
+    void ResetBreakableGlassSyncState();
     bool DebugSpawnBreakableSyncTarget(std::string& detail, bool scalable = false);
     bool DebugProbeBreakableSyncTarget(std::string& detail, uint64_t targetGuid = 0);
     bool DebugSetBreakableSyncTargetHealth(float health, std::string& detail, uint64_t targetGuid = 0);
@@ -2429,11 +2443,23 @@ private:
     bool TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet);
     void ResetWorldSyncControlState(const char* lastEvent);
     bool BeginHostSaveTransfer();
+    bool BeginHostSaveTransferForPeer(RemotePeerSession& peer);
     bool BeginHostManualLoadPreload(const std::string& savePath);
     bool RequestHostSaveTransferSnapshot();
     void TickSaveTransfer(float frameTime);
     bool StartHostSaveTransferFromFile(const std::string& sourcePath, uint32_t transferId);
+    bool StartHostPeerSaveTransferFromCachedPackage(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot);
+    bool BuildSaveTransferPacketForSlot(
+        CoopProtocol::SaveTransferPacket& packet,
+        CoopProtocol::SaveTransferCommand command,
+        const CoopSaveTransferPolicy::PeerSaveTransferSlot& slot);
     bool QueueNextHostSaveTransferPacket();
+    bool QueueNextHostSaveTransferPacketForSlot(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot);
+    bool IsEndpointDirectP2P(uint32_t address, uint16_t port) const;
+    size_t CountQueuedReliableForEndpoint(uint32_t address, uint16_t port) const;
+    bool AnyHostPeerSaveTransferSending() const;
+    bool AnyHostPeerSaveTransferWaitingForSnapshot() const;
+    void RefreshHostSaveTransferSummary();
     bool TryLoadReceivedHostSave();
     bool TryStartReceivedHostSaveAfterTransfers(const char* reason);
     void ResetSaveTransferState(const char* lastEvent);
@@ -5173,6 +5199,14 @@ private:
     bool m_saveTransferStarted = false;
     bool m_saveTransferComplete = false;
     bool m_saveTransferSnapshotPending = false;
+    std::unordered_map<uint64_t, CoopSaveTransferPolicy::PeerSaveTransferSlot> m_hostPeerSaveTransfers;
+    std::vector<uint8_t> m_hostPackagedSaveBytes;
+    std::string m_hostPackagedSavePath;
+    uint32_t m_hostPackagedSaveEpoch = 0;
+    uint32_t m_hostPackagedSaveChecksum = 0;
+    uint32_t m_hostPackagedSaveTransferId = 0;
+    CoopBreakableGlassPolicy::EchoTracker m_breakableGlassEchoTracker;
+    CoopBreakableGlassPolicy::DeferredRemoteImpactQueue<CoopProtocol::AreaObjectEventPacket> m_pendingRemoteBreakableGlassImpacts;
     bool m_playerStateTransferSending = false;
     bool m_playerStateTransferReceiving = false;
     bool m_playerStateTransferStarted = false;

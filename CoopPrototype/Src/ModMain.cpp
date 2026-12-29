@@ -28529,6 +28529,7 @@ void ModMain::ResetRuntimeWorldRefsForLoad(const char* reason)
     m_uiDebugStatus = "reset for load";
     m_postFxDebugStatus = "reset for load";
     m_runtimeExtractor.ResetRuntimeRefs(reason);
+    ResetBreakableGlassSyncState();
     m_lastRuntimeCleanupLevelName.clear();
     m_lastRuntimeCleanupRemoteUsername.clear();
     m_lastRuntimeCleanupRemoteAccountToken = 0;
@@ -38791,6 +38792,13 @@ void ModMain::OnArkSaveLoadSerializePersistentStateHook(
 //---------------------------------------------------------------------------------
 // Main Update Loop
 //---------------------------------------------------------------------------------
+void ModMain::UpdateBeforePhysics(unsigned updateFlags)
+{
+    (void)updateFlags;
+    m_mainThreadId.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
+    DrainPendingRemoteBreakableGlassImpacts();
+}
+
 void ModMain::MainUpdate(unsigned updateFlags)
 {
     m_mainThreadId.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
@@ -56411,6 +56419,12 @@ void ModMain::ResetSaveTransferState(const char* lastEvent)
     m_saveTransferStarted = false;
     m_saveTransferComplete = false;
     m_saveTransferSnapshotPending = false;
+    m_hostPeerSaveTransfers.clear();
+    m_hostPackagedSaveBytes.clear();
+    m_hostPackagedSavePath.clear();
+    m_hostPackagedSaveEpoch = 0;
+    m_hostPackagedSaveChecksum = 0;
+    m_hostPackagedSaveTransferId = 0;
     m_pendingHostWorldLoadAfterPlayerState = false;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
@@ -63346,6 +63360,25 @@ bool ModMain::BuildWorldSyncPacket(CoopProtocol::WorldSyncPacket& packet, CoopPr
         packet.flags |= CoopProtocol::kWorldSyncFlagHasSavePath;
         CopyFixedString(packet.savePath, sizeof(packet.savePath), m_lastSaveLoadPath);
     }
+    return true;
+}
+
+bool ModMain::BuildSaveTransferPacketForSlot(
+    CoopProtocol::SaveTransferPacket& packet,
+    CoopProtocol::SaveTransferCommand command,
+    const CoopSaveTransferPolicy::PeerSaveTransferSlot& slot)
+{
+    packet.magic = CoopProtocol::kPacketMagic;
+    packet.version = CoopProtocol::kProtocolVersion;
+    packet.type = static_cast<uint16_t>(CoopProtocol::PacketType::SaveTransfer);
+    packet.sequence = CoopSerialSequence::Advance(m_saveTransferSequence);
+    packet.command = static_cast<uint32_t>(command);
+    packet.transferId = slot.transferId;
+    packet.worldEpoch = slot.worldEpoch != 0 ? slot.worldEpoch : m_localWorldEpoch;
+    packet.totalBytes = slot.totalBytes;
+    packet.chunkCount = slot.chunkCount;
+    packet.checksum = slot.checksum;
+    CopyFixedString(packet.levelName, sizeof(packet.levelName), m_localLevelName);
     return true;
 }
 
@@ -75131,7 +75164,8 @@ bool ModMain::QueueReliablePayloadToEndpoint(
         }
     }
 
-    if (m_reliableSendQueue.size() >= kReliableMaxQueuedPackets)
+    const size_t endpointQueued = CountQueuedReliableForEndpoint(address, port);
+    if (!CoopSaveTransferPolicy::CanEnqueueReliableForEndpoint(endpointQueued, m_reliableSendQueue.size()))
     {
         ++m_reliableDroppedPackets;
         m_networkTelemetry.RecordReliableDrop();
@@ -75194,7 +75228,10 @@ bool ModMain::SendReliableEnvelopeNow(PendingReliablePacket& pending, bool resen
     if (!SendPacketTo(&packet, static_cast<int>(wireSize), pending.address, pending.port, pending.failurePrefix.c_str()))
         return false;
 
-    pending.lastSendTime = GetNowSeconds();
+    const float sendNow = GetNowSeconds();
+    if (pending.sendAttempts == 0)
+        pending.firstSendTime = sendNow;
+    pending.lastSendTime = sendNow;
     ++pending.sendAttempts;
     ++m_reliableSentPackets;
     if (resend)
@@ -75293,40 +75330,43 @@ void ModMain::TickReliableTransport(float frameTime)
     if (m_debugPauseReliableSends)
         return;
 
-    std::unordered_set<uint64_t> queuedEndpoints;
+    std::unordered_set<uint64_t> relayedEndpoints;
     for (const PendingReliablePacket& pending : m_reliableSendQueue)
-        queuedEndpoints.insert(MakeEndpointKey(pending.address, pending.port));
-    const int perEndpointSendBudget = std::max(
-        1,
-        kReliableMaxSendsPerFrame /
-            std::max(1, static_cast<int>(queuedEndpoints.size())));
+    {
+        if (!IsEndpointDirectP2P(pending.address, pending.port))
+            relayedEndpoints.insert(MakeEndpointKey(pending.address, pending.port));
+    }
+    const size_t activeRelayedCount = relayedEndpoints.size();
 
     std::unordered_map<uint64_t, size_t> endpointOrdinals;
     std::unordered_map<uint64_t, int> endpointSends;
-    int sendsThisFrame = 0;
+    int relayedSendsThisFrame = 0;
     for (PendingReliablePacket& pending : m_reliableSendQueue)
     {
-        if (sendsThisFrame >= kReliableMaxSendsPerFrame)
-            break;
         const uint64_t endpointKey = MakeEndpointKey(pending.address, pending.port);
+        const bool isDirect = IsEndpointDirectP2P(pending.address, pending.port);
+        if (!isDirect && relayedSendsThisFrame >= CoopSaveTransferPolicy::kTotalRelayedSendsPerFrame)
+            continue;
         size_t& endpointOrdinal = endpointOrdinals[endpointKey];
         if (endpointOrdinal++ >= kReliableSendWindow)
             continue;
-        if (endpointSends[endpointKey] >= perEndpointSendBudget)
+        const int endpointBudget =
+            CoopSaveTransferPolicy::ComputeEndpointSendBudgetPerFrame(isDirect, activeRelayedCount);
+        if (endpointSends[endpointKey] >= endpointBudget)
             continue;
+        const ReliableEndpointState& endpointState = m_reliableEndpointStates[endpointKey];
         const bool resend = pending.sendAttempts > 0;
-        const uint32_t backoffShift = pending.sendAttempts > 0
-            ? std::min<uint32_t>(pending.sendAttempts - 1, 4)
-            : 0;
-        const float resendDelay = std::min(
-            kReliableMaxResendSeconds,
-            kReliableResendSeconds * static_cast<float>(1u << backoffShift));
+        const float resendDelay = CoopSaveTransferPolicy::ComputeAdaptiveResendSeconds(
+            endpointState.smoothedRttSeconds,
+            endpointState.hasRttSample,
+            pending.sendAttempts);
         if (!resend || now - pending.lastSendTime >= resendDelay)
         {
             if (SendReliableEnvelopeNow(pending, resend))
             {
-                ++sendsThisFrame;
                 ++endpointSends[endpointKey];
+                if (!isDirect)
+                    ++relayedSendsThisFrame;
             }
         }
     }
@@ -75363,12 +75403,20 @@ void ModMain::HandleReliableAck(
         endpointState.ackedSequence = packet.ackSequence;
     m_reliableAckedSequence = endpointState.ackedSequence;
 
+    const float ackNow = GetNowSeconds();
     for (auto it = m_reliableSendQueue.begin(); it != m_reliableSendQueue.end();)
     {
         if (it->address == fromAddress &&
             it->port == fromPort &&
             CoopSerialSequence::IsAtOrBefore(it->sequence, packet.ackSequence))
         {
+            if (it->sendAttempts == 1 && it->firstSendTime > 0.0f)
+            {
+                CoopSaveTransferPolicy::UpdateSmoothedRtt(
+                    endpointState.smoothedRttSeconds,
+                    endpointState.hasRttSample,
+                    ackNow - it->firstSendTime);
+            }
             it = m_reliableSendQueue.erase(it);
         }
         else
@@ -77505,10 +77553,16 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
     // completion state is still owned by the account it targets. Do not let
     // a completed transfer for a departed peer block that account's next
     // ClientNeedsHostWorld request (or affect another connected peer).
-    if (m_networkMode == CoopNetworkMode::Host &&
-        m_saveTransferAccountToken == accountToken)
+    if (m_networkMode == CoopNetworkMode::Host)
     {
-        ResetSaveTransferState("remote peer removed; save transfer reset");
+        m_hostPeerSaveTransfers.erase(accountToken);
+        if (m_saveTransferAccountToken == accountToken)
+        {
+            if (m_hostPeerSaveTransfers.empty() && !m_saveTransferSnapshotPending)
+                ResetSaveTransferState("remote peer removed; save transfer reset");
+            else
+                RefreshHostSaveTransferSummary();
+        }
     }
 
     std::vector<EntityId> reclaimedTurretEntities;
@@ -81735,8 +81789,106 @@ bool ModMain::IsHostWorldReadyForSaveTransfer() const
         !m_pendingPostLoadResync;
 }
 
+bool ModMain::IsEndpointDirectP2P(uint32_t address, uint16_t port) const
+{
+    if (!CoopNetTransport::IsVirtualEndpoint(address, port))
+        return true;
+    const uint16_t peerId = CoopNetTransport::PeerIdFromVirtualPort(port);
+    return m_coopNetSession.IsOpen() &&
+        m_coopNetSession.GetPeerState(peerId) == COOPNET_STATE_DIRECT_P2P;
+}
+
+size_t ModMain::CountQueuedReliableForEndpoint(uint32_t address, uint16_t port) const
+{
+    size_t count = 0;
+    for (const PendingReliablePacket& pending : m_reliableSendQueue)
+    {
+        if (pending.address == address && pending.port == port)
+            ++count;
+    }
+    return count;
+}
+
+bool ModMain::AnyHostPeerSaveTransferSending() const
+{
+    for (const auto& entry : m_hostPeerSaveTransfers)
+    {
+        if (entry.second.sending)
+            return true;
+    }
+    return false;
+}
+
+bool ModMain::AnyHostPeerSaveTransferWaitingForSnapshot() const
+{
+    for (const auto& entry : m_hostPeerSaveTransfers)
+    {
+        if (entry.second.waitingForSnapshot)
+            return true;
+    }
+    return false;
+}
+
+void ModMain::RefreshHostSaveTransferSummary()
+{
+    const CoopSaveTransferPolicy::PeerSaveTransferSlot* summarySlot = nullptr;
+    if (m_activeRemotePeerToken != 0)
+    {
+        if (const auto it = m_hostPeerSaveTransfers.find(m_activeRemotePeerToken);
+            it != m_hostPeerSaveTransfers.end())
+        {
+            summarySlot = &it->second;
+        }
+    }
+    if (!summarySlot)
+    {
+        for (const auto& entry : m_hostPeerSaveTransfers)
+        {
+            if (entry.second.sending)
+            {
+                summarySlot = &entry.second;
+                break;
+            }
+        }
+    }
+    if (!summarySlot && !m_hostPeerSaveTransfers.empty())
+        summarySlot = &m_hostPeerSaveTransfers.begin()->second;
+
+    m_saveTransferSending = AnyHostPeerSaveTransferSending();
+    if (summarySlot)
+    {
+        m_saveTransferAccountToken = summarySlot->accountToken;
+        m_saveTransferAddress = summarySlot->address;
+        m_saveTransferPort = summarySlot->port;
+        m_saveTransferId = summarySlot->transferId;
+        m_saveTransferWorldEpoch = summarySlot->worldEpoch;
+        m_saveTransferTotalBytes = summarySlot->totalBytes;
+        m_saveTransferChunkCount = summarySlot->chunkCount;
+        m_saveTransferNextChunk = summarySlot->nextChunk;
+        m_saveTransferChecksum = summarySlot->checksum;
+        m_saveTransferStarted = summarySlot->started;
+        m_saveTransferComplete = summarySlot->complete;
+    }
+    else if (!m_saveTransferSnapshotPending)
+    {
+        m_saveTransferStarted = false;
+        m_saveTransferComplete = false;
+    }
+}
+
 bool ModMain::HasCompletedSaveTransferForCurrentEpoch(uint64_t accountToken) const
 {
+    if (accountToken != 0)
+    {
+        if (const auto it = m_hostPeerSaveTransfers.find(accountToken);
+            it != m_hostPeerSaveTransfers.end())
+        {
+            return it->second.started &&
+                it->second.complete &&
+                it->second.worldEpoch != 0 &&
+                it->second.worldEpoch == m_localWorldEpoch;
+        }
+    }
     return m_saveTransferStarted &&
         m_saveTransferComplete &&
         m_saveTransferWorldEpoch != 0 &&
@@ -81756,16 +81908,22 @@ void ModMain::SendHostWorldOffer(bool loadCommand)
         return;
     }
 
-    if (loadCommand &&
-        (m_saveTransferSending || m_saveTransferSnapshotPending || m_hostInternalSnapshotSaveActive))
+    const uint64_t targetToken = GetRemoteAccountToken();
+    if (loadCommand && targetToken != 0)
     {
-        m_lastWorldSyncEvent = "host load command suppressed; save transfer busy";
-        LogCoop(m_lastWorldSyncEvent);
-        return;
+        if (const auto it = m_hostPeerSaveTransfers.find(targetToken);
+            it != m_hostPeerSaveTransfers.end() &&
+            (it->second.sending || it->second.waitingForSnapshot) &&
+            it->second.worldEpoch == m_localWorldEpoch)
+        {
+            m_lastWorldSyncEvent = "host load command suppressed; peer save transfer busy";
+            LogCoop(m_lastWorldSyncEvent);
+            return;
+        }
     }
 
     if (loadCommand &&
-        HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) &&
+        HasCompletedSaveTransferForCurrentEpoch(targetToken) &&
         !m_sessionGameplayReady &&
         !m_pendingHostSaveLoadBroadcastAfterLoad)
     {
@@ -82157,15 +82315,33 @@ bool ModMain::BeginHostManualLoadPreload(const std::string& savePath)
     if (targetWorldEpoch == 0)
         targetWorldEpoch = 1;
 
+    m_hostPeerSaveTransfers.clear();
+    size_t attachedPeers = 0;
+    for (auto& entry : m_remotePeers)
+    {
+        RemotePeerSession& peer = entry.second;
+        if (peer.address == 0 || peer.port == 0 || peer.accountToken == 0)
+            continue;
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+        slot = {};
+        slot.accountToken = peer.accountToken;
+        slot.address = peer.address;
+        slot.port = peer.port;
+        slot.transferId = transferId;
+        slot.worldEpoch = targetWorldEpoch;
+        slot.waitingForSnapshot = true;
+        slot.started = true;
+        ++attachedPeers;
+    }
+
     m_saveTransferAddress = m_remoteAddress;
     m_saveTransferPort = m_remotePort;
     m_saveTransferAccountToken = GetRemoteAccountToken();
     m_saveTransferWorldEpoch = targetWorldEpoch;
-    if (m_saveTransferAddress == 0 ||
-        m_saveTransferPort == 0 ||
-        m_saveTransferAccountToken == 0 ||
+    if (attachedPeers == 0 ||
         !StartHostSaveTransferFromFile(resolvedPath, transferId))
     {
+        m_hostPeerSaveTransfers.clear();
         m_saveTransferWorldEpoch = 0;
         LogCoop("peer preload at native host load start unavailable; keeping post-load fallback");
         return false;
@@ -82187,19 +82363,23 @@ bool ModMain::BeginHostManualLoadPreload(const std::string& savePath)
     return true;
 }
 
-bool ModMain::BeginHostSaveTransfer()
+bool ModMain::BeginHostSaveTransferForPeer(RemotePeerSession& peer)
 {
-    if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket || !m_hasRemoteEndpoint)
-        return false;
-
-    if (m_saveTransferSending || m_saveTransferSnapshotPending || m_hostInternalSnapshotSaveActive)
+    if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket ||
+        peer.address == 0 || peer.port == 0 || peer.accountToken == 0)
     {
-        m_lastSaveTransferEvent = "host save transfer already active";
-        LogCoop(m_lastSaveTransferEvent);
+        return false;
+    }
+
+    const auto existingIt = m_hostPeerSaveTransfers.find(peer.accountToken);
+    if (existingIt != m_hostPeerSaveTransfers.end() &&
+        existingIt->second.worldEpoch == m_localWorldEpoch &&
+        (existingIt->second.sending || existingIt->second.waitingForSnapshot))
+    {
+        m_lastSaveTransferEvent = "host save transfer already active for peer";
         return true;
     }
 
-    const uint32_t nextTransferId = m_saveTransferId == std::numeric_limits<uint32_t>::max() ? 1u : m_saveTransferId + 1u;
     if (!IsHostWorldReadyForSaveTransfer() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
     {
         m_lastSaveTransferEvent = "waiting for host gameplay before live snapshot";
@@ -82207,15 +82387,73 @@ bool ModMain::BeginHostSaveTransfer()
         return false;
     }
 
-    const char* snapshotName = "CoopHostSnapshot";
-    m_saveTransferAddress = m_remoteAddress;
-    m_saveTransferPort = m_remotePort;
-    m_saveTransferAccountToken = GetRemoteAccountToken();
-    if (m_saveTransferAddress == 0 || m_saveTransferPort == 0 || m_saveTransferAccountToken == 0)
+    // If a live snapshot for the current world epoch is already in progress,
+    // attach this peer to the same snapshot instead of stalling or dropping it.
+    if (m_saveTransferSnapshotPending || m_hostInternalSnapshotSaveActive)
     {
-        m_lastSaveTransferEvent = "host save transfer missing target peer";
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+        slot = {};
+        slot.accountToken = peer.accountToken;
+        slot.address = peer.address;
+        slot.port = peer.port;
+        slot.transferId = m_saveTransferId == 0 ? 1u : m_saveTransferId;
+        slot.worldEpoch = m_localWorldEpoch;
+        slot.waitingForSnapshot = true;
+        slot.started = true;
+        m_lastSaveTransferEvent = "attached peer to pending host live snapshot";
+        LogCoop(m_lastSaveTransferEvent + " token=" + Hex64(peer.accountToken));
+        RefreshHostSaveTransferSummary();
+        return true;
+    }
+
+    // If another peer is already streaming a fresh packaged snapshot for this
+    // exact world epoch, immediately start streaming the cached package to this
+    // peer in parallel with zero wait.
+    if (AnyHostPeerSaveTransferSending() &&
+        !m_hostPackagedSaveBytes.empty() &&
+        m_hostPackagedSaveEpoch == m_localWorldEpoch &&
+        m_hostPackagedSaveTransferId != 0)
+    {
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+        slot = {};
+        slot.accountToken = peer.accountToken;
+        slot.address = peer.address;
+        slot.port = peer.port;
+        slot.transferId = m_hostPackagedSaveTransferId;
+        slot.worldEpoch = m_hostPackagedSaveEpoch;
+        slot.sourcePath = m_hostPackagedSavePath;
+        slot.totalBytes = static_cast<uint32_t>(m_hostPackagedSaveBytes.size());
+        slot.chunkCount = (slot.totalBytes + static_cast<uint32_t>(CoopProtocol::kSaveTransferDataSize) - 1u) /
+            static_cast<uint32_t>(CoopProtocol::kSaveTransferDataSize);
+        slot.checksum = m_hostPackagedSaveChecksum;
+        slot.started = true;
+        if (StartHostPeerSaveTransferFromCachedPackage(slot))
+        {
+            m_lastSaveTransferEvent = "started parallel peer host save transfer";
+            LogCoop(m_lastSaveTransferEvent + " token=" + Hex64(peer.accountToken) +
+                " active=" + std::to_string(m_hostPeerSaveTransfers.size()));
+            RefreshHostSaveTransferSummary();
+            return true;
+        }
+        m_hostPeerSaveTransfers.erase(peer.accountToken);
         return false;
     }
+
+    const uint32_t nextTransferId = m_saveTransferId == std::numeric_limits<uint32_t>::max() ? 1u : m_saveTransferId + 1u;
+    CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+    slot = {};
+    slot.accountToken = peer.accountToken;
+    slot.address = peer.address;
+    slot.port = peer.port;
+    slot.transferId = nextTransferId;
+    slot.worldEpoch = m_localWorldEpoch;
+    slot.waitingForSnapshot = true;
+    slot.started = true;
+
+    const char* snapshotName = "CoopHostSnapshot";
+    m_saveTransferAddress = peer.address;
+    m_saveTransferPort = peer.port;
+    m_saveTransferAccountToken = peer.accountToken;
     m_saveTransferId = nextTransferId;
     m_saveTransferWorldEpoch = m_localWorldEpoch;
     m_saveTransferSourcePath = snapshotName;
@@ -82229,8 +82467,24 @@ bool ModMain::BeginHostSaveTransfer()
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
     m_saveTransferComplete = false;
-    m_saveTransferSending = false;
+    m_saveTransferSending = AnyHostPeerSaveTransferSending();
     return RequestHostSaveTransferSnapshot();
+}
+
+bool ModMain::BeginHostSaveTransfer()
+{
+    if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket || !m_hasRemoteEndpoint)
+        return false;
+
+    const uint64_t token = GetRemoteAccountToken();
+    if (token != 0)
+    {
+        if (auto it = m_remotePeers.find(token); it != m_remotePeers.end())
+            return BeginHostSaveTransferForPeer(it->second);
+    }
+
+    m_lastSaveTransferEvent = "host save transfer missing target peer";
+    return false;
 }
 
 bool ModMain::RequestHostSaveTransferSnapshot()
@@ -82389,9 +82643,25 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
         return false;
     }
 
+    std::vector<uint8_t> packagedBytes(fileSize);
+    {
+        std::ifstream packageStream(CoopFilesystem::FromUtf8(transferSourcePath), std::ios::binary);
+        if (!packageStream || !packageStream.read(reinterpret_cast<char*>(packagedBytes.data()), static_cast<std::streamsize>(fileSize)))
+        {
+            m_lastSaveTransferEvent = "host save package read failed";
+            return false;
+        }
+    }
+
     m_saveTransferId = transferId;
     if (m_saveTransferWorldEpoch == 0)
         m_saveTransferWorldEpoch = m_localWorldEpoch;
+
+    m_hostPackagedSaveBytes = std::move(packagedBytes);
+    m_hostPackagedSavePath = transferSourcePath;
+    m_hostPackagedSaveEpoch = m_saveTransferWorldEpoch;
+    m_hostPackagedSaveChecksum = checksum;
+    m_hostPackagedSaveTransferId = transferId;
 
     m_saveTransferSourcePath = transferSourcePath;
     m_saveTransferReceivePath.clear();
@@ -82402,7 +82672,6 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_saveTransferReceivedChunks = 0;
     m_saveTransferChecksum = checksum;
     m_saveTransferRunningChecksum = kFnv1aOffsetBasis;
-    m_saveTransferSending = true;
     m_saveTransferReceiving = false;
     m_saveTransferSnapshotPending = false;
     m_hostInternalSnapshotWriteCompleteReceived = false;
@@ -82412,83 +82681,159 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
-    m_saveTransferStarted = true;
-    m_saveTransferComplete = false;
-    m_lastSaveTransferEvent = "started host save slot transfer: " + packageSummary;
-    LogCoop(m_lastSaveTransferEvent + ": " + transferSourcePath);
 
-    CoopProtocol::SaveTransferPacket startPacket = {};
-    if (!BuildSaveTransferPacket(startPacket, CoopProtocol::SaveTransferCommand::Start, m_saveTransferId))
+    // Ensure at least the primary target peer has a waiting slot.
+    if (!AnyHostPeerSaveTransferWaitingForSnapshot() &&
+        m_saveTransferAccountToken != 0 &&
+        m_saveTransferAddress != 0 &&
+        m_saveTransferPort != 0)
+    {
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& fallbackSlot = m_hostPeerSaveTransfers[m_saveTransferAccountToken];
+        fallbackSlot = {};
+        fallbackSlot.accountToken = m_saveTransferAccountToken;
+        fallbackSlot.address = m_saveTransferAddress;
+        fallbackSlot.port = m_saveTransferPort;
+        fallbackSlot.waitingForSnapshot = true;
+    }
+
+    size_t startedPeers = 0;
+    for (auto& entry : m_hostPeerSaveTransfers)
+    {
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = entry.second;
+        if (!slot.waitingForSnapshot)
+            continue;
+        slot.waitingForSnapshot = false;
+        slot.transferId = transferId;
+        slot.worldEpoch = m_saveTransferWorldEpoch;
+        slot.sourcePath = transferSourcePath;
+        slot.totalBytes = fileSize;
+        slot.chunkCount = m_saveTransferChunkCount;
+        slot.nextChunk = 0;
+        slot.checksum = checksum;
+        slot.started = true;
+        slot.complete = false;
+        if (StartHostPeerSaveTransferFromCachedPackage(slot))
+            ++startedPeers;
+    }
+
+    RefreshHostSaveTransferSummary();
+    m_lastSaveTransferEvent = "started host save slot transfer: " + packageSummary +
+        " peers=" + std::to_string(startedPeers);
+    LogCoop(m_lastSaveTransferEvent + ": " + transferSourcePath);
+    return startedPeers > 0;
+}
+
+bool ModMain::StartHostPeerSaveTransferFromCachedPackage(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot)
+{
+    if (slot.address == 0 || slot.port == 0 || slot.totalBytes == 0 || slot.chunkCount == 0)
         return false;
 
-    return SendSaveTransferTo(startPacket, m_saveTransferAddress, m_saveTransferPort, "save transfer start send failed");
+    slot.nextChunk = 0;
+    slot.sending = true;
+    slot.started = true;
+    slot.complete = false;
+
+    CoopProtocol::SaveTransferPacket startPacket = {};
+    if (!BuildSaveTransferPacketForSlot(startPacket, CoopProtocol::SaveTransferCommand::Start, slot))
+    {
+        slot.sending = false;
+        return false;
+    }
+
+    if (!SendSaveTransferTo(startPacket, slot.address, slot.port, "save transfer start send failed"))
+    {
+        slot.sending = false;
+        return false;
+    }
+    return true;
+}
+
+bool ModMain::QueueNextHostSaveTransferPacketForSlot(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot)
+{
+    if (!slot.sending || m_networkMode != CoopNetworkMode::Host ||
+        slot.address == 0 || slot.port == 0)
+        return false;
+
+    if (slot.nextChunk >= slot.chunkCount)
+    {
+        if (slot.complete)
+            return false;
+
+        CoopProtocol::SaveTransferPacket completePacket = {};
+        if (!BuildSaveTransferPacketForSlot(completePacket, CoopProtocol::SaveTransferCommand::Complete, slot))
+            return false;
+
+        if (!SendSaveTransferTo(completePacket, slot.address, slot.port, "save transfer complete send failed"))
+            return false;
+
+        slot.sending = false;
+        slot.complete = true;
+        m_lastSaveTransferEvent = "queued host save transfer complete";
+        RefreshHostSaveTransferSummary();
+        return true;
+    }
+
+    const size_t offset = static_cast<size_t>(slot.nextChunk) * CoopProtocol::kSaveTransferDataSize;
+    CoopProtocol::SaveTransferPacket chunkPacket = {};
+    if (!BuildSaveTransferPacketForSlot(chunkPacket, CoopProtocol::SaveTransferCommand::Chunk, slot))
+        return false;
+
+    chunkPacket.chunkIndex = slot.nextChunk;
+    size_t count = 0;
+    if (slot.sourcePath == m_hostPackagedSavePath && offset < m_hostPackagedSaveBytes.size())
+    {
+        count = std::min(CoopProtocol::kSaveTransferDataSize, m_hostPackagedSaveBytes.size() - offset);
+        std::memcpy(chunkPacket.data, m_hostPackagedSaveBytes.data() + offset, count);
+    }
+    else
+    {
+        std::ifstream stream(CoopFilesystem::FromUtf8(slot.sourcePath), std::ios::binary);
+        if (!stream)
+        {
+            m_lastSaveTransferEvent = "host save chunk open failed";
+            slot.sending = false;
+            RefreshHostSaveTransferSummary();
+            return false;
+        }
+        stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!stream)
+        {
+            m_lastSaveTransferEvent = "host save chunk seek failed";
+            slot.sending = false;
+            RefreshHostSaveTransferSummary();
+            return false;
+        }
+        stream.read(reinterpret_cast<char*>(chunkPacket.data), static_cast<std::streamsize>(CoopProtocol::kSaveTransferDataSize));
+        const std::streamsize readCount = stream.gcount();
+        if (readCount <= 0)
+        {
+            m_lastSaveTransferEvent = "host save chunk read failed";
+            slot.sending = false;
+            RefreshHostSaveTransferSummary();
+            return false;
+        }
+        count = static_cast<size_t>(readCount);
+    }
+
+    chunkPacket.chunkBytes = static_cast<uint16_t>(count);
+    if (!SendSaveTransferTo(chunkPacket, slot.address, slot.port, "save transfer chunk send failed"))
+        return false;
+
+    ++slot.nextChunk;
+    if ((slot.nextChunk % 64u) == 0 || slot.nextChunk == slot.chunkCount)
+        m_lastSaveTransferEvent = "queued save chunk " + std::to_string(slot.nextChunk) + "/" + std::to_string(slot.chunkCount);
+    RefreshHostSaveTransferSummary();
+    return true;
 }
 
 bool ModMain::QueueNextHostSaveTransferPacket()
 {
-    if (!m_saveTransferSending || m_networkMode != CoopNetworkMode::Host ||
-        m_saveTransferAddress == 0 || m_saveTransferPort == 0)
-        return false;
-
-    if (m_saveTransferNextChunk >= m_saveTransferChunkCount)
+    for (auto& entry : m_hostPeerSaveTransfers)
     {
-        if (m_saveTransferComplete)
-            return false;
-
-        CoopProtocol::SaveTransferPacket completePacket = {};
-        if (!BuildSaveTransferPacket(completePacket, CoopProtocol::SaveTransferCommand::Complete, m_saveTransferId))
-            return false;
-
-        if (!SendSaveTransferTo(completePacket, m_saveTransferAddress, m_saveTransferPort, "save transfer complete send failed"))
-            return false;
-
-        m_saveTransferSending = false;
-        m_saveTransferComplete = true;
-        m_lastSaveTransferEvent = "queued host save transfer complete";
-        return true;
+        if (entry.second.sending)
+            return QueueNextHostSaveTransferPacketForSlot(entry.second);
     }
-
-    std::ifstream stream(CoopFilesystem::FromUtf8(m_saveTransferSourcePath), std::ios::binary);
-    if (!stream)
-    {
-        m_lastSaveTransferEvent = "host save chunk open failed";
-        m_saveTransferSending = false;
-        return false;
-    }
-
-    const uint32_t chunkIndex = m_saveTransferNextChunk;
-    const std::streamoff offset = static_cast<std::streamoff>(chunkIndex) *
-        static_cast<std::streamoff>(CoopProtocol::kSaveTransferDataSize);
-    stream.seekg(offset, std::ios::beg);
-    if (!stream)
-    {
-        m_lastSaveTransferEvent = "host save chunk seek failed";
-        m_saveTransferSending = false;
-        return false;
-    }
-
-    CoopProtocol::SaveTransferPacket chunkPacket = {};
-    if (!BuildSaveTransferPacket(chunkPacket, CoopProtocol::SaveTransferCommand::Chunk, m_saveTransferId))
-        return false;
-
-    chunkPacket.chunkIndex = chunkIndex;
-    stream.read(reinterpret_cast<char*>(chunkPacket.data), static_cast<std::streamsize>(CoopProtocol::kSaveTransferDataSize));
-    const std::streamsize count = stream.gcount();
-    if (count <= 0)
-    {
-        m_lastSaveTransferEvent = "host save chunk read failed";
-        m_saveTransferSending = false;
-        return false;
-    }
-
-    chunkPacket.chunkBytes = static_cast<uint16_t>(count);
-    if (!SendSaveTransferTo(chunkPacket, m_saveTransferAddress, m_saveTransferPort, "save transfer chunk send failed"))
-        return false;
-
-    ++m_saveTransferNextChunk;
-    if ((m_saveTransferNextChunk % 64u) == 0 || m_saveTransferNextChunk == m_saveTransferChunkCount)
-        m_lastSaveTransferEvent = "queued save chunk " + std::to_string(m_saveTransferNextChunk) + "/" + std::to_string(m_saveTransferChunkCount);
-    return true;
+    return false;
 }
 
 void ModMain::TickSaveTransfer(float frameTime)
@@ -82595,14 +82940,46 @@ void ModMain::TickSaveTransfer(float frameTime)
         return;
     }
 
-    if (!m_saveTransferSending)
-        return;
-
-    while (m_reliableSendQueue.size() < kSaveTransferQueueLowWater)
+    if (!AnyHostPeerSaveTransferSending())
     {
-        if (!QueueNextHostSaveTransferPacket())
-            break;
+        RefreshHostSaveTransferSummary();
+        return;
     }
+
+    size_t activeRelayedTransfers = 0;
+    for (const auto& entry : m_hostPeerSaveTransfers)
+    {
+        if (entry.second.sending && !IsEndpointDirectP2P(entry.second.address, entry.second.port))
+            ++activeRelayedTransfers;
+    }
+
+    // Stream chunks fairly across every active downloading peer in parallel.
+    // Direct P2P/LAN peers stay unthrottled (96-packet pipeline each); relayed
+    // peers share a fair bounded pipeline budget.
+    bool queuedAny = true;
+    int rounds = 0;
+    constexpr int kMaxRoundsPerTick = 32;
+    while (queuedAny && rounds < kMaxRoundsPerTick)
+    {
+        queuedAny = false;
+        ++rounds;
+        for (auto& entry : m_hostPeerSaveTransfers)
+        {
+            CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = entry.second;
+            if (!slot.sending)
+                continue;
+            const bool isDirect = IsEndpointDirectP2P(slot.address, slot.port);
+            const size_t lowWater = CoopSaveTransferPolicy::ComputeSaveTransferQueueLowWater(
+                isDirect,
+                activeRelayedTransfers);
+            if (CountQueuedReliableForEndpoint(slot.address, slot.port) < lowWater)
+            {
+                if (QueueNextHostSaveTransferPacketForSlot(slot))
+                    queuedAny = true;
+            }
+        }
+    }
+    RefreshHostSaveTransferSummary();
 }
 
 bool ModMain::TryLoadReceivedHostSave()
@@ -88019,9 +88396,13 @@ void ModMain::HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet)
     if (command == CoopProtocol::WorldSyncCommand::ClientNeedsHostWorld)
     {
         m_lastWorldSyncEvent = "client requested host world";
-        if (m_saveTransferSending ||
-            m_saveTransferSnapshotPending ||
-            (HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) &&
+        const uint64_t requesterToken = sourcePeer ? sourcePeer->accountToken : m_activeRemotePeerToken;
+        const auto slotIt = requesterToken != 0 ? m_hostPeerSaveTransfers.find(requesterToken) : m_hostPeerSaveTransfers.end();
+        const bool requesterBusy = slotIt != m_hostPeerSaveTransfers.end() &&
+            slotIt->second.worldEpoch == m_localWorldEpoch &&
+            (slotIt->second.sending || slotIt->second.waitingForSnapshot);
+        if (requesterBusy ||
+            (HasCompletedSaveTransferForCurrentEpoch(requesterToken) &&
                 sourcePeer && !sourcePeer->sessionReady))
             return;
 
