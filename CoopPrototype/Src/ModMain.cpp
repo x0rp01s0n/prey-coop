@@ -8955,6 +8955,10 @@ static auto s_hookArkNpcOnAnimatedMovementStopSemantic = ArkNpc::FOnAnimatedMove
 static auto s_hookArkNpcShiftTelegraphSemantic = ArkNpc::FShiftTelegraph.MakeHook();
 static auto s_hookArkNpcShiftBeginSemantic = ArkNpc::FShiftBegin.MakeHook();
 static auto s_hookArkNpcShiftEndSemantic = ArkNpc::FShiftEnd.MakeHook();
+static PreyFunction<int(void*)> s_funcActionMovementEvaluateState(0x10A2C60);
+static auto s_hookActionMovementEvaluateState = s_funcActionMovementEvaluateState.MakeHook();
+static PreyFunction<void(void*)> s_funcAnimatedCharacterUpdateMotionParams(0x5011F0);
+static auto s_hookAnimatedCharacterUpdateMotionParams = s_funcAnimatedCharacterUpdateMotionParams.MakeHook();
 static auto s_hookArkNpcMimicEntitySemantic = ArkNpc::FMimicEntity.MakeHook();
 static auto s_hookArkNpcMimicAndReplaceEntitySemantic = ArkNpc::FMimicAndReplaceEntity.MakeHook();
 static auto s_hookArkNpcEndMimicrySemantic = ArkNpc::FEndMimicry.MakeHook();
@@ -16797,8 +16801,104 @@ static void ArkNpc_OnAnimatedMovementStop_SemanticTrace_Hook(ArkNpc* npc)
     s_hookArkNpcOnAnimatedMovementStopSemantic.InvokeOrig(npc);
 }
 
+static int ActionMovement_EvaluateMovementState_Hook(void* action)
+{
+    const int origState = s_hookActionMovementEvaluateState.InvokeOrig(action);
+    if (!action || !gMod)
+        return origState;
+
+    EntityId entityId = INVALID_ENTITYID;
+    CoopRuntimeGuards::TryGuardedVoidCall(
+        "CActionMovement EvaluateMovementState read entityId",
+        [action, &entityId]()
+        {
+            uintptr_t rootScopeAddr = 0;
+            std::memcpy(&rootScopeAddr, reinterpret_cast<const uint8_t*>(action) + 0x30, sizeof(rootScopeAddr));
+            if (rootScopeAddr <= 0x10000)
+                return;
+            void* const* scopeVtable = nullptr;
+            std::memcpy(&scopeVtable, reinterpret_cast<const void*>(rootScopeAddr), sizeof(scopeVtable));
+            if (!scopeVtable)
+                return;
+            void* getEntityIdRaw = nullptr;
+            std::memcpy(&getEntityIdRaw, &scopeVtable[9], sizeof(getEntityIdRaw)); // +0x48 GetEntityId()
+            if (!getEntityIdRaw)
+                return;
+            using GetEntityIdFn = EntityId (*)(void*);
+            entityId = reinterpret_cast<GetEntityIdFn>(getEntityIdRaw)(reinterpret_cast<void*>(rootScopeAddr));
+        },
+        nullptr);
+    if (entityId == INVALID_ENTITYID)
+        return origState;
+
+    return gMod->EvaluateRemoteEnemyMovementActionState(entityId, origState);
+}
+
+static void AnimatedCharacter_UpdateMotionParameters_Hook(void* animatedCharacter)
+{
+    if (!animatedCharacter || !gMod)
+    {
+        s_hookAnimatedCharacterUpdateMotionParams.InvokeOrig(animatedCharacter);
+        return;
+    }
+
+    IEntity* entity = nullptr;
+    double curFrameTime = 0.0;
+    uint8_t savedHasValid = 0;
+    float savedLocalLoc[7] = {};
+    bool readOk = false;
+    CoopRuntimeGuards::TryGuardedVoidCall(
+        "CAnimatedCharacter UpdateMotionParameters inspect",
+        [animatedCharacter, &entity, &curFrameTime, &savedHasValid, &savedLocalLoc, &readOk]()
+        {
+            auto* base = reinterpret_cast<const uint8_t*>(animatedCharacter);
+            std::memcpy(&entity, base + 0x38, sizeof(entity));
+            std::memcpy(&curFrameTime, base + 0x1d0, sizeof(curFrameTime));
+            std::memcpy(&savedHasValid, base + 0x5d8, sizeof(savedHasValid));
+            std::memcpy(savedLocalLoc, base + 0x298, sizeof(savedLocalLoc));
+            readOk = (entity != nullptr);
+        },
+        nullptr);
+
+    float localDx = 0.0f;
+    float localDy = 0.0f;
+    const float frameTime = std::clamp(static_cast<float>(curFrameTime), 0.001f, 0.1f);
+    if (readOk && gMod->TryPrepareRemoteEnemyMotionParams(entity, frameTime, localDx, localDy))
+    {
+        const float syntheticLoc[7] = {0.0f, 0.0f, 0.0f, 1.0f, localDx, localDy, 0.0f};
+        const uint8_t forceValid = 1;
+        CoopRuntimeGuards::TryGuardedVoidCall(
+            "CAnimatedCharacter UpdateMotionParameters inject remote motion",
+            [animatedCharacter, &syntheticLoc, forceValid]()
+            {
+                auto* base = reinterpret_cast<uint8_t*>(animatedCharacter);
+                std::memcpy(base + 0x298, syntheticLoc, sizeof(syntheticLoc));
+                std::memcpy(base + 0x5d8, &forceValid, sizeof(forceValid));
+            },
+            nullptr);
+        s_hookAnimatedCharacterUpdateMotionParams.InvokeOrig(animatedCharacter);
+        CoopRuntimeGuards::TryGuardedVoidCall(
+            "CAnimatedCharacter UpdateMotionParameters restore",
+            [animatedCharacter, &savedLocalLoc, savedHasValid]()
+            {
+                auto* base = reinterpret_cast<uint8_t*>(animatedCharacter);
+                std::memcpy(base + 0x298, savedLocalLoc, sizeof(savedLocalLoc));
+                std::memcpy(base + 0x5d8, &savedHasValid, sizeof(savedHasValid));
+            },
+            nullptr);
+        return;
+    }
+
+    s_hookAnimatedCharacterUpdateMotionParams.InvokeOrig(animatedCharacter);
+}
+
 static void ArkNpc_ShiftTelegraph_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::ShiftType shiftType)
 {
+    if (gMod && gMod->IsApplyingRemoteEnemyAbilityFxEvent())
+    {
+        s_hookArkNpcShiftTelegraphSemantic.InvokeOrig(npc, shiftType);
+        return;
+    }
     if (gMod && gMod->ShouldBlockRemoteDrivenEnemyIntent(
             npc,
             "ArkNpc::ShiftTelegraph",
@@ -16812,12 +16912,20 @@ static void ArkNpc_ShiftTelegraph_SemanticTrace_Hook(ArkNpc* npc, MovementStyle:
     }
 
     if (gMod)
+    {
         gMod->RecordNpcSemanticTrace("ArkNpc::ShiftTelegraph", npc, 0, INVALID_ENTITYID, static_cast<uint32_t>(shiftType), nullptr);
+        gMod->QueueLocalEnemyShiftEventForHook(npc, static_cast<int>(shiftType), CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph);
+    }
     s_hookArkNpcShiftTelegraphSemantic.InvokeOrig(npc, shiftType);
 }
 
 static void ArkNpc_ShiftBegin_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::ShiftType shiftType)
 {
+    if (gMod && gMod->IsApplyingRemoteEnemyAbilityFxEvent())
+    {
+        s_hookArkNpcShiftBeginSemantic.InvokeOrig(npc, shiftType);
+        return;
+    }
     if (gMod && gMod->ShouldBlockRemoteDrivenEnemyIntent(
             npc,
             "ArkNpc::ShiftBegin",
@@ -16832,14 +16940,37 @@ static void ArkNpc_ShiftBegin_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::Shi
 
     s_hookArkNpcShiftBeginSemantic.InvokeOrig(npc, shiftType);
     if (gMod)
+    {
         gMod->RecordNpcSemanticTrace("ArkNpc::ShiftBegin:after", npc, 0, INVALID_ENTITYID, static_cast<uint32_t>(shiftType), nullptr);
+        gMod->QueueLocalEnemyShiftEventForHook(npc, static_cast<int>(shiftType), CoopProtocol::kEnemyAbilityFxPhantomShiftBegin);
+    }
 }
 
 static void ArkNpc_ShiftEnd_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::ShiftType shiftType)
 {
+    if (gMod && gMod->IsApplyingRemoteEnemyAbilityFxEvent())
+    {
+        s_hookArkNpcShiftEndSemantic.InvokeOrig(npc, shiftType);
+        return;
+    }
+    if (gMod && gMod->ShouldBlockRemoteDrivenEnemyIntent(
+            npc,
+            "ArkNpc::ShiftEnd",
+            0,
+            INVALID_ENTITYID,
+            CoopProtocol::kEnemyLocomotionFlagDashing |
+                CoopProtocol::kEnemyLocomotionFlagShifting |
+                CoopProtocol::kEnemyLocomotionFlagMannequinDriven))
+    {
+        return;
+    }
+
     s_hookArkNpcShiftEndSemantic.InvokeOrig(npc, shiftType);
     if (gMod)
+    {
         gMod->RecordNpcSemanticTrace("ArkNpc::ShiftEnd:after", npc, 0, INVALID_ENTITYID, static_cast<uint32_t>(shiftType), nullptr);
+        gMod->QueueLocalEnemyShiftEventForHook(npc, static_cast<int>(shiftType), CoopProtocol::kEnemyAbilityFxPhantomShiftEnd);
+    }
 }
 
 static thread_local unsigned s_npcMimicRequestDepth = 0;
@@ -34989,6 +35120,8 @@ void ModMain::InitHooks()
         s_hookArkNpcShiftTelegraphSemantic.SetHookFunc(&ArkNpc_ShiftTelegraph_SemanticTrace_Hook);
         s_hookArkNpcShiftBeginSemantic.SetHookFunc(&ArkNpc_ShiftBegin_SemanticTrace_Hook);
         s_hookArkNpcShiftEndSemantic.SetHookFunc(&ArkNpc_ShiftEnd_SemanticTrace_Hook);
+        s_hookActionMovementEvaluateState.SetHookFunc(&ActionMovement_EvaluateMovementState_Hook);
+        s_hookAnimatedCharacterUpdateMotionParams.SetHookFunc(&AnimatedCharacter_UpdateMotionParameters_Hook);
         s_hookArkNpcMimicEntitySemantic.SetHookFunc(&ArkNpc_MimicEntity_SemanticTrace_Hook);
         s_hookArkNpcMimicAndReplaceEntitySemantic.SetHookFunc(&ArkNpc_MimicAndReplaceEntity_SemanticTrace_Hook);
         s_hookArkNpcEndMimicrySemantic.SetHookFunc(&ArkNpc_EndMimicry_SemanticTrace_Hook);
@@ -41808,6 +41941,10 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << "/" << m_remoteEnemyAuthorityRagdollClears
         << "/" << m_remoteEnemyAuthorityRagdollFailures
         << " enemyRagdollGateLast=" << StatusToken(m_lastRemoteEnemyRagdollEvent)
+        << " enemyWalkMix=" << m_enemyWalkMixMoveOverrides
+        << "/" << m_enemyWalkMixIdleOverrides
+        << "/" << m_enemyWalkMixMotionParamOverrides
+        << "/" << m_enemyNativeShiftFxApplies
         << " poseAction=" << StatusToken(m_lastPoseActionEvent)
         << " fx=" << m_proxyWeaponMuzzleEffectTriggers
         << "/" << m_proxyWeaponMuzzleEffectClears
@@ -43848,6 +43985,11 @@ bool ModMain::DebugExportEnemyRegistryJsonl(std::string& detail)
                 << ",\"remoteLegBlendAngle\":" << authorityState->remoteLegBlendAngle
                 << ",\"remoteLegBlendOwned\":"
                 << (authorityState->remoteLegBlendOwned ? "true" : "false")
+                << ",\"walkActive\":"
+                << (authorityState->remoteWalkMix.walkActive ? "true" : "false")
+                << ",\"walkSpeed\":" << authorityState->remoteWalkMix.smoothedSpeed
+                << ",\"walkLocalX\":" << authorityState->remoteWalkMix.localVelX
+                << ",\"walkLocalY\":" << authorityState->remoteWalkMix.localVelY
                 << ",\"remoteVisualMotionFlags\":" << authorityState->remoteVisualMotionFlags
                 << ",\"remoteVisualMotionSeconds\":" << authorityState->remoteVisualMotionSeconds
                 << ",\"remoteVisualSpeed\":" << authorityState->remoteVisualSpeed
@@ -78196,7 +78338,10 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
 
             const bool npcMimicryEvent =
                 packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryBegin ||
-                packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd;
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd ||
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph ||
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftBegin ||
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftEnd;
             if (m_networkMode == CoopNetworkMode::Host && npcMimicryEvent)
             {
                 const EnemyAuthorityState* authorityState = FindEnemyAuthorityByNetId(packet.enemyNetId);
@@ -81600,7 +81745,10 @@ void ModMain::HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventP
 
     const bool npcMimicryEvent =
         packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryBegin ||
-        packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd;
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd ||
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph ||
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftBegin ||
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftEnd;
     if (npcMimicryEvent)
     {
         const bool sourceMatchesPacket =

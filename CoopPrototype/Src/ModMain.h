@@ -15,6 +15,7 @@
 #include "CoopProtocol.h"
 #include "CoopBreakableGlassPolicy.h"
 #include "CoopEnemyRagdollPolicy.h"
+#include "CoopEnemyWalkMixPolicy.h"
 #include "CoopSaveTransferPolicy.h"
 #include "CoopLivePropInterpBuffer.h"
 #include "CoopRevivePolicy.h"
@@ -372,6 +373,16 @@ public:
         bool begin,
         EArkNpcMimicryReason mimicryReason,
         bool ignorePsi);
+    void QueueLocalEnemyShiftEventForHook(
+        ArkNpc* npc,
+        int shiftType,
+        uint16_t abilityKind);
+    int EvaluateRemoteEnemyMovementActionState(EntityId entityId, int origState);
+    bool TryPrepareRemoteEnemyMotionParams(
+        IEntity* entity,
+        float frameTime,
+        float& outLocalDx,
+        float& outLocalDy);
     bool IsApplyingRemoteEnemyAbilityFxEvent() const { return m_applyingRemoteEnemyAbilityFxEvent; }
     void RegisterOperatorLaserHelperForHook(
         ArkOperatorLaserHelper* helper,
@@ -1222,6 +1233,8 @@ private:
         bool remoteAuthorityRagdollApplied = false;
         float remoteRagdollMismatchSeconds = 0.0f;
         bool remoteRagdollRecoverySuppressDrag = false;
+        CoopEnemyWalkMixPolicy::RemoteWalkMixState remoteWalkMix;
+        uint32_t localShiftEventSequence = 0;
         // Native actions may overlap on different Mannequin scopes. Keep one
         // lease per authority action sequence and retire only its matching
         // reliable Exit edge; replacing every action would change Vanilla
@@ -3949,6 +3962,10 @@ private:
     uint32_t m_remoteEnemyAuthorityRagdollClears = 0;
     uint32_t m_remoteEnemyAuthorityRagdollFailures = 0;
     std::string m_lastRemoteEnemyRagdollEvent = "-";
+    uint32_t m_enemyWalkMixMoveOverrides = 0;
+    uint32_t m_enemyWalkMixIdleOverrides = 0;
+    uint32_t m_enemyWalkMixMotionParamOverrides = 0;
+    uint32_t m_enemyNativeShiftFxApplies = 0;
     uint32_t m_animationTestProxySpawns = 0;
     uint32_t m_animationTestProxyPlays = 0;
     uint32_t m_animationTestProxyFailures = 0;
