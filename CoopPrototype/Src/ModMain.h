@@ -3838,6 +3838,7 @@ private:
     bool m_applyingRemoteEnemyProjectileEvent = false;
     bool m_applyingRemoteEnemyAbilityFxEvent = false;
     bool m_applyingRemoteEnemyDeathCommit = false;
+    bool m_applyingRemoteAuthorityRagdoll = false;
     EntityId m_remoteNpcConsciousnessEntity = INVALID_ENTITYID;
     uint32_t m_remoteCystoidNestTriggerDepth = 0;
     std::vector<NetworkOriginatedCystoidNestZone> m_networkOriginatedCystoidNestZones;

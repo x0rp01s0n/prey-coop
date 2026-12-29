@@ -3695,10 +3695,29 @@ bool ModMain::ShouldBlockRemoteEnemyMannequinActionStart(
                 snapshot.base == entry.second.lease.get();
         });
     const std::string lowerFragmentForRecovery = ToLowerAsciiAnimation(fragmentNameWithKind);
+    bool npcInNativeRagdollFsm = false;
+    if (!npcDead && state->remoteRagdollRecoverySuppressDrag)
+    {
+        TryGuardedVoidCall(
+            "remote enemy mannequin gate inspect ragdoll fsm",
+            [npc, &npcInNativeRagdollFsm]()
+            {
+                uintptr_t fsmAddr = 0;
+                std::memcpy(&fsmAddr, reinterpret_cast<const uint8_t*>(npc) + 0x1000, sizeof(fsmAddr));
+                if (fsmAddr > 0x10000)
+                {
+                    int32_t fsmState = 0;
+                    std::memcpy(&fsmState, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x20, sizeof(fsmState));
+                    npcInNativeRagdollFsm = (fsmState == 0x19);
+                }
+            },
+            nullptr);
+    }
     const bool recoveryStandUpAction =
         !npcDead &&
         state->remoteRagdollRecoverySuppressDrag &&
-        (ContainsToken(lowerFragmentForRecovery, "standup") ||
+        (npcInNativeRagdollFsm ||
+            ContainsToken(lowerFragmentForRecovery, "standup") ||
             ContainsToken(lowerFragmentForRecovery, "getup") ||
             ContainsToken(lowerFragmentForRecovery, "blendragdoll") ||
             ContainsToken(lowerFragmentForRecovery, "ragdoll") ||

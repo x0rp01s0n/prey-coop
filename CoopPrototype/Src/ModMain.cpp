@@ -56225,6 +56225,59 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             }
         }
     }
+    else if (command == "coop_enemy_ragdoll_trigger")
+    {
+        uint64_t enemyNetId = 0;
+        float durationSeconds = 2.0f;
+        if (args.size() >= 2)
+            TryParseFloat(args[1], durationSeconds);
+        durationSeconds = std::clamp(durationSeconds, 0.25f, 8.0f);
+        if (args.empty() || !TryParseUint64(args[0], enemyNetId) || enemyNetId == 0)
+        {
+            ok = false;
+            action = "enemy_ragdoll_trigger_bad_net";
+            commandDetail = "expected enemy net id";
+        }
+        else
+        {
+            EnemyAuthorityState* state = FindEnemyAuthorityByNetId(enemyNetId);
+            IEntity* entity = state && gEnv && gEnv->pEntitySystem
+                ? gEnv->pEntitySystem->GetEntity(state->entityId)
+                : nullptr;
+            ArkNpc* npc = entity ? EntityUtils::GetArkNpc(entity) : nullptr;
+            if (!state || !entity || !npc)
+            {
+                ok = false;
+                action = "enemy_ragdoll_trigger_missing";
+                commandDetail = "net=" + std::to_string(enemyNetId);
+            }
+            else
+            {
+                bool nativeResult = false;
+                const ArkInterval<float> interval{durationSeconds, durationSeconds};
+                TryGuardedCall(
+                    "enemy ragdoll trigger native Ragdoll",
+                    [npc, interval]() { return npc->Ragdoll(interval); },
+                    nativeResult,
+                    nullptr);
+                bool afterRagdoll = false;
+                TryGuardedCall(
+                    "enemy ragdoll trigger IsRagdolled",
+                    [npc]() { return npc->IsRagdolled(); },
+                    afterRagdoll,
+                    nullptr);
+                ok = nativeResult || afterRagdoll;
+                action = ok ? "enemy_ragdoll_trigger" : "enemy_ragdoll_trigger_failed";
+                commandDetail =
+                    "net=" + std::to_string(enemyNetId) +
+                    " entity=" + std::to_string(entity->GetId()) +
+                    " sec=" + std::to_string(durationSeconds) +
+                    " nativeResult=" + std::to_string(nativeResult ? 1 : 0) +
+                    " after=" + std::to_string(afterRagdoll ? 1 : 0);
+                m_networkStatus = action + " " + commandDetail;
+            }
+        }
+    }
     else if (command == "coop_anim_proxy_spawn" ||
         command == "coop_anim_proxy_archetype" ||
         command == "coop_anim_proxy_remove" ||
