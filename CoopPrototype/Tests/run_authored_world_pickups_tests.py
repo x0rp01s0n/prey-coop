@@ -51,7 +51,7 @@ int main()
 )XML";
 
     const auto entries = ParseMissionXml(xml);
-    assert(entries.size() == 4);
+    assert(entries.size() == 5);
 
     assert(entries[0].entityGuid == 0x430BC666D891CF66ULL);
     assert(entries[0].isWeapon && !entries[0].isPsychoscope && !entries[0].isNeuromod && entries[0].hiddenInNodes);
@@ -67,8 +67,12 @@ int main()
     assert(entries[2].isPsychoscope && !entries[2].isWeapon && !entries[2].isNeuromod && entries[2].hiddenInNodes);
 
     assert(entries[3].entityGuid == 0x4AE4220F0E742133ULL);
-    assert(entries[3].isNeuromod && !entries[3].isWeapon && !entries[3].isPsychoscope && !entries[3].hiddenInNodes);
+    assert(entries[3].isNeuromod && !entries[3].isNeuromodCalibration && !entries[3].isWeapon && !entries[3].isPsychoscope && !entries[3].hiddenInNodes);
     assert(Near(entries[3].rotZ, 0.88701081f));
+
+    assert(entries[4].entityGuid == 0x4885543E37BBC223ULL);
+    assert(entries[4].isNeuromod && entries[4].isNeuromodCalibration && entries[4].entityClass == "ArkFruitTree");
+    assert(entries[4].archetype == "ArkPickups.Player.Neuromod_Calibration");
 
     return 0;
 }

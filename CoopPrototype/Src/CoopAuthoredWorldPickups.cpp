@@ -191,12 +191,17 @@ std::vector<Entry> ParseMissionXml(std::string_view xml)
 
         const bool isWeapon = IsWhitelistedWeaponClass(entityClass);
         const bool isPsychoscope = entityClass == "ArkPsychoscope";
-        const bool isNeuromod = entityClass == "ArkNeuroMod";
+        const bool isNeuromodCalibration =
+            entityClass == "ArkFruitTree" &&
+            (tag.find("ArkPickups.Player.Neuromod_Calibration") != std::string_view::npos);
+        const bool isNeuromod = entityClass == "ArkNeuroMod" || isNeuromodCalibration;
         if (!isWeapon && !isPsychoscope && !isNeuromod)
             continue;
 
         std::string_view archetype;
         if (!ExtractAttribute(tag, "Archetype", archetype) || archetype.rfind("ArkPickups.", 0) != 0)
+            continue;
+        if (isNeuromodCalibration && archetype != "ArkPickups.Player.Neuromod_Calibration")
             continue;
 
         std::string_view hiddenInGame;
@@ -258,6 +263,7 @@ std::vector<Entry> ParseMissionXml(std::string_view xml)
         entry.isWeapon = isWeapon;
         entry.isPsychoscope = isPsychoscope;
         entry.isNeuromod = isNeuromod;
+        entry.isNeuromodCalibration = isNeuromodCalibration;
         entry.hiddenInNodes = isHiddenInNodes;
         entries.push_back(std::move(entry));
     }

@@ -80290,7 +80290,57 @@ void ModMain::RespawnMissingAuthoredWorldPickupsForClient(const char* reason)
             existingId,
             nullptr);
         IEntity* existing = existingId != INVALID_ENTITYID ? gEnv->pEntitySystem->GetEntity(existingId) : nullptr;
-        if (existing)
+        if (entry.isNeuromodCalibration)
+        {
+            const Vec3 anchorPos = existing ? existing->GetWorldPos() : Vec3(entry.posX, entry.posY, entry.posZ);
+            bool hasVisibleCalibrationNeuromod = false;
+            IEntityIt* rawIter = nullptr;
+            if (TryGuardedCall(
+                    "authored pickups calibration GetEntityIterator",
+                    []() { return gEnv->pEntitySystem->GetEntityIterator(); },
+                    rawIter,
+                    nullptr) &&
+                rawIter)
+            {
+                IEntityItPtr iter = rawIter;
+                TryGuardedVoidCall("authored pickups calibration MoveFirst", [&iter]() { iter->MoveFirst(); }, nullptr);
+                while (true)
+                {
+                    bool atEnd = false;
+                    if (!TryGuardedCall("authored pickups calibration IsEnd", [&iter]() { return iter->IsEnd(); }, atEnd, nullptr) || atEnd)
+                        break;
+                    IEntity* candidate = nullptr;
+                    if (!TryGuardedCall("authored pickups calibration Next", [&iter]() { return iter->Next(); }, candidate, nullptr) || !candidate)
+                        break;
+                    IEntityClass* cls = candidate->GetClass();
+                    const char* clsName = cls ? cls->GetName() : nullptr;
+                    if (!clsName || std::strcmp(clsName, "ArkNeuroMod") != 0)
+                        continue;
+                    bool candHidden = false;
+                    bool candGarbage = false;
+                    unsigned candOwner = 0;
+                    TryGuardedCall("authored pickups calibration cand IsHidden", [candidate]() { return candidate->IsHidden(); }, candHidden, nullptr);
+                    TryGuardedCall("authored pickups calibration cand IsGarbage", [candidate]() { return candidate->IsGarbage(); }, candGarbage, nullptr);
+                    if (candHidden || candGarbage)
+                        continue;
+                    if (CArkItem* candItem = CArkItem::GetItemFromEntityId(candidate->GetId()))
+                        TryGuardedCall("authored pickups calibration cand GetOwnerId", [candItem]() { return candItem->GetOwnerId(); }, candOwner, nullptr);
+                    if (candOwner != 0)
+                        continue;
+                    if ((candidate->GetWorldPos() - anchorPos).GetLengthSquared() <= 2.25f)
+                    {
+                        hasVisibleCalibrationNeuromod = true;
+                        break;
+                    }
+                }
+            }
+            if (hasVisibleCalibrationNeuromod)
+            {
+                ++alreadyPresent;
+                continue;
+            }
+        }
+        else if (existing)
         {
             bool isHidden = false;
             bool isGarbage = false;
@@ -80326,7 +80376,7 @@ void ModMain::RespawnMissingAuthoredWorldPickupsForClient(const char* reason)
 
             const bool missingFromWorld =
                 !inLocalInventory &&
-                (isGarbage || ownerId != 0);
+                (isGarbage || ownerId != 0 || isHidden);
             if (!missingFromWorld)
             {
                 ++alreadyPresent;
@@ -80334,10 +80384,13 @@ void ModMain::RespawnMissingAuthoredWorldPickupsForClient(const char* reason)
             }
         }
 
+        const char* spawnArchetypeName = entry.isNeuromodCalibration
+            ? "ArkPickups.Player.Neuromod"
+            : entry.archetype.c_str();
         IEntityArchetype* archetype = nullptr;
         TryGuardedCall(
             "authored pickups LoadEntityArchetype",
-            [&entry]() { return gEnv->pEntitySystem->LoadEntityArchetype(entry.archetype.c_str()); },
+            [spawnArchetypeName]() { return gEnv->pEntitySystem->LoadEntityArchetype(spawnArchetypeName); },
             archetype,
             nullptr);
         if (!archetype)
@@ -80349,7 +80402,9 @@ void ModMain::RespawnMissingAuthoredWorldPickupsForClient(const char* reason)
         SEntitySpawnParams params;
         std::string spawnName = "CoopPersonalRespawn_" + std::to_string(entry.entityGuid);
         params.sName = spawnName.c_str();
-        params.vPosition = Vec3(entry.posX, entry.posY, entry.posZ);
+        params.vPosition = entry.isNeuromodCalibration
+            ? ((existing ? existing->GetWorldPos() : Vec3(entry.posX, entry.posY, entry.posZ)) + Vec3(0.0f, 0.0f, 0.25f))
+            : Vec3(entry.posX, entry.posY, entry.posZ);
         params.qRotation = Quat(entry.rotW, entry.rotX, entry.rotY, entry.rotZ);
         params.nFlags = ENTITY_FLAG_NO_SAVE;
 

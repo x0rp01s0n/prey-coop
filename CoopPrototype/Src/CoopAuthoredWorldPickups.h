@@ -23,6 +23,7 @@ struct Entry
     bool isWeapon = false;
     bool isPsychoscope = false;
     bool isNeuromod = false;
+    bool isNeuromodCalibration = false;
     bool hiddenInNodes = false;
 };
 
