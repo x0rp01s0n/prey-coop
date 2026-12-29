@@ -1312,19 +1312,6 @@ ArkSpeakerBase* ModMain::ResolveDialogueSpeaker(
                         nullptr);
                 }
 
-                if (!extension)
-                {
-                    TryGuardedCall(
-                        "dialogue resolve QueryExtension name",
-                        [gameObject, extensionName]()
-                        {
-                            return gameObject->QueryExtension(
-                                extensionName);
-                        },
-                        extension,
-                        nullptr);
-                }
-
                 if (extension)
                     break;
             }

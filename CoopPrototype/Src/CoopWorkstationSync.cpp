@@ -137,16 +137,6 @@ ArkWorkstationScreen* GetWorkstationExtension(IEntity* entity)
         return static_cast<ArkWorkstationScreen*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "workstation view QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkWorkstationScreen"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkWorkstationScreen*>(extension);
-    }
     return nullptr;
 }
 

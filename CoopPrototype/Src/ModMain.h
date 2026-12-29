@@ -336,6 +336,12 @@ public:
         const void* manager,
         const void* npc,
         const char* reason);
+    void RecordArkHashMapNullBucketCheck();
+    void RecordSkippedArkHashMapNullBucket(
+        const void* mapPtr,
+        uint64_t key,
+        const void* arg3,
+        const char* reason);
     bool IsPostLoadNativeQuarantineActive() const;
     bool ShouldBypassArkNpcAbilityPerformHook() const;
     bool IsRuntimeTransitionCleanupPrepared() const { return m_runtimeTransitionCleanupPrepared; }
@@ -4076,6 +4082,8 @@ private:
     uint32_t m_runtimeTransitionCleanupFailures = 0;
     uint32_t m_arkNpcAbilityOwnerRemovalGuardChecks = 0;
     uint32_t m_arkNpcAbilityOwnerRemovalGuardSkips = 0;
+    uint32_t m_arkHashMapNullBucketGuardChecks = 0;
+    uint32_t m_arkHashMapNullBucketGuardSkips = 0;
     uint32_t m_transitionVisualUnregisterSkips = 0;
     std::unordered_set<EntityId> m_quarantinedSavedCoopRuntimeEntityIds;
     std::unordered_set<EntityId> m_transitionRuntimeProxyEntityIds;

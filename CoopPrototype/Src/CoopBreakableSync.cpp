@@ -479,17 +479,6 @@ CArkBreakable* GetBreakableExtension(IEntity& entity, std::string* outReason)
         {
             return static_cast<CArkBreakable*>(extension);
         }
-
-        extension = nullptr;
-        if (CoopRuntimeGuards::TryGuardedCall(
-                "breakable QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<CArkBreakable*>(extension);
-        }
     }
 
     reason = "missing_breakable_extension";

@@ -7661,76 +7661,77 @@ const char* SerializationTargetName(int target)
     }
 }
 
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)> s_funcIsVisualPerceiverRegistered(0x1533450);
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)> s_funcIsComplexVisualPerceivableRegistered(0x13E7D10);
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)> s_funcIsSimpleVisualPerceivableRegistered(0x1533500);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, const ArkComplexVisualPerceivable&)> s_funcRegisterComplexVisualPerceivable(0x15362B0);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)> s_funcUnregisterComplexVisualPerceivable(0x1536D20);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)> s_funcUnregisterSimpleVisualPerceivable(0x1537330);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)> s_funcUnregisterVisualPerceiver(0x1536E70);
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned, unsigned)> s_funcVisualPerceiverCanSeeComplexPerceivable(0x1535CD0);
+static PreyFunction<void(ArkVisualPerceptionManager* const)> s_funcArkVisualPerceptionManagerOnLevelLoadStart(0x1534BF0);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, unsigned, bool)> s_funcSetAcuteVision(0x1536A60);
+static PreyFunction<void(ArkLooseEffect* const)> s_funcArkLooseEffectCtor(0x11576A0);
+
 bool IsVisualPerceiverRegistered(const ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)>(0x1533450);
-    return manager && func(manager, entityId);
+    return manager && s_funcIsVisualPerceiverRegistered(manager, entityId);
 }
 
 bool IsComplexVisualPerceivableRegistered(const ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)>(0x13E7D10);
-    return manager && func(manager, entityId);
+    return manager && s_funcIsComplexVisualPerceivableRegistered(manager, entityId);
 }
 
 bool IsSimpleVisualPerceivableRegistered(const ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)>(0x1533500);
-    return manager && func(manager, entityId);
+    return manager && s_funcIsSimpleVisualPerceivableRegistered(manager, entityId);
 }
 
 void RegisterComplexVisualPerceivable(ArkVisualPerceptionManager* manager, EntityId entityId, const ArkComplexVisualPerceivable& perceivable)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, const ArkComplexVisualPerceivable&)>(0x15362B0);
     if (manager)
-        func(manager, entityId, perceivable);
+        s_funcRegisterComplexVisualPerceivable(manager, entityId, perceivable);
 }
 
 void UnregisterComplexVisualPerceivable(ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)>(0x1536D20);
     if (manager)
-        func(manager, entityId);
+        s_funcUnregisterComplexVisualPerceivable(manager, entityId);
 }
 
 void UnregisterSimpleVisualPerceivable(ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)>(0x1537330);
     if (manager)
-        func(manager, entityId);
+        s_funcUnregisterSimpleVisualPerceivable(manager, entityId);
 }
 
 void UnregisterVisualPerceiver(ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)>(0x1536E70);
     if (manager)
-        func(manager, entityId);
+        s_funcUnregisterVisualPerceiver(manager, entityId);
 }
 
 bool VisualPerceiverCanSeeComplexPerceivable(const ArkVisualPerceptionManager* manager, EntityId perceiverId, EntityId perceivableId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned, unsigned)>(0x1535CD0);
-    return manager && func(manager, perceiverId, perceivableId);
+    return manager && s_funcVisualPerceiverCanSeeComplexPerceivable(manager, perceiverId, perceivableId);
 }
 
 void ArkVisualPerceptionManagerOnLevelLoadStart(ArkVisualPerceptionManager* manager)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const)>(0x1534BF0);
     if (manager)
-        func(manager);
+        s_funcArkVisualPerceptionManagerOnLevelLoadStart(manager);
 }
 
 void SetAcuteVision(ArkVisualPerceptionManager* manager, EntityId perceiverId, EntityId perceivableId, bool enabled)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, unsigned, bool)>(0x1536A60);
     if (manager)
-        func(manager, perceiverId, perceivableId, enabled);
+        s_funcSetAcuteVision(manager, perceiverId, perceivableId, enabled);
 }
 }
 
 ManagedArkLooseEffect::ManagedArkLooseEffect()
 {
-    static PreyFunction<void(ArkLooseEffect* const)> s_funcArkLooseEffectCtor(0x11576A0);
     m_storage = std::malloc(sizeof(ArkLooseEffect));
     if (m_storage)
     {
@@ -9034,7 +9035,6 @@ static auto s_hookArkNpcFacingDesireManagerRefresh = ArkNpcFacingDesireManager::
 static auto s_hookArkNpcFacingDesireManagerMakeBodyTargetRequest = ArkNpcFacingDesireManager::FMakeBodyTargetRequest.MakeHook();
 static auto s_hookArkNpcFacingDesireManagerResolveBodyTargetRequest = ArkNpcFacingDesireManager::FResolveBodyTargetRequest.MakeHook();
 static auto s_hookArkNpcLookAroundControlUpdate = CArkNpcLookAroundControl::FUpdate.MakeHook();
-static auto s_hookArkNpcLookAroundControlShutDown = CArkNpcLookAroundControl::FShutDown.MakeHook();
 static auto s_hookCEntitySystemOnEntityEvent = CEntitySystem::FOnEntityEvent.MakeHook();
 static auto s_hookCEntitySystemRemoveEntity = CEntitySystem::FRemoveEntity.MakeHook();
 static auto s_hookCEntitySystemDeleteEntity = CEntitySystem::FDeleteEntity.MakeHook();
@@ -9047,6 +9047,12 @@ static auto s_hookArkNpcAbilityManagerRemoveAbility = s_funcArkNpcAbilityManager
 static PreyFunction<void*(void* const, ArkNpc*)> s_funcArkNpcAbilityManagerFindRegisteredNpc(0x12E2B60);
 static PreyFunction<void(void* const, ArkNpc*)> s_funcArkNpcAbilityManagerUnregisterNpc(0x12E28E0);
 static auto s_hookArkNpcAbilityManagerUnregisterNpc = s_funcArkNpcAbilityManagerUnregisterNpc.MakeHook();
+// Native EndMimicry -> OnMimicryEnd -> 0x12DA8E0 removes an entry and then calls
+// 0x12DA850 which re-queries 0x12D8930 (FNV-1a bucket lookup) and dereferences
+// rax+0x18 without checking for null. Guard the lookup before entering 0x12DA850.
+static PreyFunction<void*(void* const, uint64_t)> s_funcArkHashMapFindBucket_12D8930(0x12D8930);
+static PreyFunction<void(void* const, uint64_t, void* const)> s_funcArkHashMapPostUpdate_12DA850(0x12DA850);
+static auto s_hookArkHashMapPostUpdate_12DA850 = s_funcArkHashMapPostUpdate_12DA850.MakeHook();
 static PreyFunction<void(void* const, void* const)> s_funcArkNpcBodyStateStoreAction(0x1213670);
 static auto s_hookArkNpcBodyStateStoreAction = s_funcArkNpcBodyStateStoreAction.MakeHook();
 static PreyFunction<void*(void* const, void* const, int, int, void* const, int, int, int)> s_funcArkNpcAnimActionBaseConstruct(0x11E2E30);
@@ -9528,15 +9534,6 @@ static ArkInventory* GetArkInventoryExtensionFromEntity(IEntity* entity)
         return static_cast<ArkInventory*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "inventory extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkInventory"); },
-            extension,
-            &reason) && extension)
-    {
-        return static_cast<ArkInventory*>(extension);
-    }
     return nullptr;
 }
 
@@ -9584,24 +9581,6 @@ static void* GetArkInteractiveObjectExtensionFromEntity(IEntity* entity)
         return extension;
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "interactive object extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkInteractiveObject"); },
-            extension,
-            &reason) && extension)
-    {
-        if (CoopPtrHygiene::Enabled())
-        {
-            char extra[96];
-            std::snprintf(extra, sizeof(extra), "gameObject=0x%016llX",
-                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(gameObject)));
-            CoopPtrHygiene::LogPtrWith("interactive_ext", extension, extra);
-            CoopPtrHygiene::CheckAbove32("interactive_ext", extension);
-            CoopPtrHygiene::CheckAbove32("interactive_ext_gameobject", gameObject);
-        }
-        return extension;
-    }
     return nullptr;
 }
 
@@ -9755,14 +9734,7 @@ static ArkLeakable* GetArkLeakableExtensionFromEntity(IEntity* entity)
     {
         return static_cast<ArkLeakable*>(extension);
     }
-    extension = nullptr;
-    return TryGuardedCall(
-            "leakable extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkLeakable"); },
-            extension,
-            &reason) && extension
-        ? static_cast<ArkLeakable*>(extension)
-        : nullptr;
+    return nullptr;
 }
 
 static ArkApexTentacleSpawner* GetArkApexTentacleSpawnerExtensionFromEntity(IEntity* entity)
@@ -9801,14 +9773,7 @@ static ArkApexTentacleSpawner* GetArkApexTentacleSpawnerExtensionFromEntity(IEnt
         return static_cast<ArkApexTentacleSpawner*>(extension);
     }
 
-    extension = nullptr;
-    return TryGuardedCall(
-            "apex spawner extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkApexTentacleSpawner"); },
-            extension,
-            &reason) && extension
-        ? static_cast<ArkApexTentacleSpawner*>(extension)
-        : nullptr;
+    return nullptr;
 }
 
 static ArkCargoContainer* GetArkCargoContainerExtensionFromEntity(IEntity* entity)
@@ -9846,17 +9811,6 @@ static ArkCargoContainer* GetArkCargoContainerExtensionFromEntity(IEntity* entit
             TryGuardedCall(
                 "cargo container extension QueryExtension id",
                 [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkCargoContainer*>(extension);
-        }
-
-        extension = nullptr;
-        if (TryGuardedCall(
-                "cargo container extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
                 extension,
                 &reason) &&
             extension)
@@ -9906,14 +9860,7 @@ static ArkDockingStation* GetArkDockingStationExtensionFromEntity(IEntity* entit
         return static_cast<ArkDockingStation*>(extension);
     }
 
-    extension = nullptr;
-    return TryGuardedCall(
-            "docking station extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkDockingStation"); },
-            extension,
-            &reason) && extension
-        ? static_cast<ArkDockingStation*>(extension)
-        : nullptr;
+    return nullptr;
 }
 
 static EntityId ResolveAuthoredCargoDockingStationId(IEntity* cargoEntity, std::string* outReason = nullptr)
@@ -10045,15 +9992,7 @@ static void* GetArkRotatorExtensionFromEntity(IEntity* entity)
         return extension;
     }
 
-    extension = nullptr;
-    return TryGuardedCall(
-            "rotator extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkRotator"); },
-            extension,
-            &reason) &&
-            extension
-        ? extension
-        : nullptr;
+    return nullptr;
 }
 
 static bool TryReadArkRotatorActive(
@@ -10325,16 +10264,6 @@ static ArkCystoid* GetArkCystoidExtensionFromEntity(IEntity* entity)
             return static_cast<ArkCystoid*>(extension);
         }
 
-        extension = nullptr;
-        if (TryGuardedCall(
-                "cystoid extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkCystoid*>(extension);
-        }
         return nullptr;
     };
 
@@ -10390,17 +10319,6 @@ static ArkCystoidNest* GetArkCystoidNestExtensionFromEntity(IEntity* entity)
         return static_cast<ArkCystoidNest*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "cystoid nest extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkCystoidNest"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkCystoidNest*>(extension);
-    }
-
     return nullptr;
 }
 
@@ -10436,17 +10354,6 @@ static ArkDoor* GetArkDoorExtensionFromEntity(IEntity* entity)
         TryGuardedCall(
             "door extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkDoor*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "door extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkDoor"); },
             extension,
             &reason) &&
         extension)
@@ -10669,17 +10576,6 @@ static ArkKeypad* GetArkKeypadExtensionFromEntity(IEntity* entity)
         TryGuardedCall(
             "keypad extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkKeypad*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "keypad extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKeypad"); },
             extension,
             &reason) &&
         extension)
@@ -10922,17 +10818,6 @@ static ArkKeycardReader* GetArkKeycardReaderExtensionFromEntity(IEntity* entity)
         return static_cast<ArkKeycardReader*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "keycard reader extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKeycardReader"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkKeycardReader*>(extension);
-    }
-
     // CryAction registers the concrete transition-door extension rather than
     // a second base-class extension. It is still an ArkKeycardReader in C++,
     // so resolve that exact derived class without opening a generic cast path.
@@ -10947,9 +10832,16 @@ static ArkKeycardReader* GetArkKeycardReaderExtensionFromEntity(IEntity* entity)
     }
 
     extension = nullptr;
+    extensionId = 0;
     if (TryGuardedCall(
-            "level transition keycard reader QueryExtension",
-            [gameObject]() { return gameObject->QueryExtension("ArkLevelTransitionDoor"); },
+            "level transition keycard reader GetExtensionId",
+            [gameObject]() { return gameObject->GetExtensionId("ArkLevelTransitionDoor"); },
+            extensionId,
+            &reason) &&
+        extensionId != 0 &&
+        TryGuardedCall(
+            "level transition keycard reader QueryExtension id",
+            [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
             extension,
             &reason) &&
         extension)
@@ -11208,17 +11100,6 @@ static ArkInteractiveScreen* GetArkInteractiveScreenExtensionFromEntity(IEntity*
         return static_cast<ArkInteractiveScreen*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "interactive screen extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkInteractiveScreen"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkInteractiveScreen*>(extension);
-    }
-
     // Script-derived kiosks register the concrete ArkKiosk extension, not the
     // ArkInteractiveScreen base extension name.
     extension = nullptr;
@@ -11232,17 +11113,6 @@ static ArkInteractiveScreen* GetArkInteractiveScreenExtensionFromEntity(IEntity*
         TryGuardedCall(
             "interactive screen extension QueryExtension ArkKiosk id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkInteractiveScreen*>(static_cast<ArkKiosk*>(extension));
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "interactive screen extension QueryExtension ArkKiosk name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKiosk"); },
             extension,
             &reason) &&
         extension)
@@ -11277,17 +11147,6 @@ static ArkInteractiveScreen* GetArkInteractiveScreenExtensionFromEntity(IEntity*
             TryGuardedCall(
                 "interactive screen extension QueryExtension ArkOxygenRefillStation id",
                 [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkInteractiveScreen*>(static_cast<ArkKiosk*>(extension));
-        }
-
-        extension = nullptr;
-        if (TryGuardedCall(
-                "interactive screen extension QueryExtension ArkOxygenRefillStation name",
-                [gameObject]() { return gameObject->QueryExtension("ArkOxygenRefillStation"); },
                 extension,
                 &reason) &&
             extension)
@@ -11558,17 +11417,6 @@ ArkInteractiveMachine* ModMain::GetArkInteractiveMachineExtensionFromEntity(IEnt
             TryGuardedCall(
                 "interactive machine extension QueryExtension id",
                 [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkInteractiveMachine*>(extension);
-        }
-
-        extension = nullptr;
-        if (TryGuardedCall(
-                "interactive machine extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
                 extension,
                 &reason) &&
             extension)
@@ -12000,15 +11848,6 @@ static ArkKiosk* GetArkKioskExtensionFromEntity(IEntity* entity)
         return static_cast<ArkKiosk*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "kiosk extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKiosk"); },
-            extension,
-            &reason) && extension)
-    {
-        return static_cast<ArkKiosk*>(extension);
-    }
     return nullptr;
 }
 
@@ -12195,13 +12034,6 @@ static ArkGenericElevatorKiosk* GetArkGenericElevatorKioskExtensionFromEntity(IE
             &reason) && extension)
         return static_cast<ArkGenericElevatorKiosk*>(extension);
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "elevator kiosk extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkGenericElevatorKiosk"); },
-            extension,
-            &reason) && extension)
-        return static_cast<ArkGenericElevatorKiosk*>(extension);
     return nullptr;
 }
 
@@ -12375,15 +12207,6 @@ static ArkWorkstationScreen* GetArkWorkstationScreenExtensionFromEntity(IEntity*
         return static_cast<ArkWorkstationScreen*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "workstation extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkWorkstationScreen"); },
-            extension,
-            &reason) && extension)
-    {
-        return static_cast<ArkWorkstationScreen*>(extension);
-    }
     return nullptr;
 }
 
@@ -12569,16 +12392,6 @@ static ArkFabricator* GetArkFabricatorExtensionFromEntity(IEntity* entity)
         return static_cast<ArkFabricator*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "fabricator extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkFabricator"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkFabricator*>(extension);
-    }
     return nullptr;
 }
 
@@ -12768,17 +12581,6 @@ static ArkOperatorDispenser* GetArkOperatorDispenserExtensionFromEntity(IEntity*
         TryGuardedCall(
             "operator dispenser extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkOperatorDispenser*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "operator dispenser extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkOperatorDispenser"); },
             extension,
             &reason) &&
         extension)
@@ -16629,6 +16431,41 @@ static void ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook(void* manage
     }
 
     s_hookArkNpcAbilityManagerUnregisterNpc.InvokeOrig(manager, npc);
+}
+
+static void ArkHashMapPostUpdate_12DA850_NullBucketGuard_Hook(
+    void* mapPtr,
+    uint64_t key,
+    void* arg3)
+{
+    if (gMod)
+        gMod->RecordArkHashMapNullBucketCheck();
+
+    void* bucket = nullptr;
+    std::string guardReason;
+    const bool lookupOk =
+        mapPtr &&
+        TryGuardedCall(
+            "ArkHashMap::FindBucket 0x12D8930 guard",
+            [mapPtr, key]()
+            {
+                return s_funcArkHashMapFindBucket_12D8930(mapPtr, key);
+            },
+            bucket,
+            &guardReason);
+    if (!lookupOk || !bucket)
+    {
+        if (gMod)
+        {
+            const char* reason = !mapPtr
+                ? "map_null"
+                : (!lookupOk ? guardReason.c_str() : "bucket_missing");
+            gMod->RecordSkippedArkHashMapNullBucket(mapPtr, key, arg3, reason);
+        }
+        return;
+    }
+
+    s_hookArkHashMapPostUpdate_12DA850.InvokeOrig(mapPtr, key, arg3);
 }
 
 static void CEntitySystem_DeleteEntity_LifecycleTrace_Hook(CEntitySystem* entitySystem, CEntity* entity)
@@ -33917,6 +33754,31 @@ void ModMain::RecordSkippedArkNpcAbilityOwnerUnregister(
     LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
 }
 
+void ModMain::RecordArkHashMapNullBucketCheck()
+{
+    ++m_arkHashMapNullBucketGuardChecks;
+}
+
+void ModMain::RecordSkippedArkHashMapNullBucket(
+    const void* mapPtr,
+    uint64_t key,
+    const void* arg3,
+    const char* reason)
+{
+    ++m_arkHashMapNullBucketGuardSkips;
+    std::ostringstream out;
+    out
+        << "skipped ArkHashMapPostUpdate 0x12DA850 null bucket"
+        << " count=" << m_arkHashMapNullBucketGuardSkips
+        << " checks=" << m_arkHashMapNullBucketGuardChecks
+        << " map=" << PointerHex(mapPtr)
+        << " key=0x" << std::hex << std::uppercase << key
+        << " arg3=" << PointerHex(arg3)
+        << " reason=" << (reason && reason[0] ? reason : "unknown");
+    m_lastArkNpcAbilityOwnerRemovalGuardEvent = out.str();
+    LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
+}
+
 bool ModMain::IsPostLoadNativeQuarantineActive() const
 {
     if (m_postLoadVisualPerceptionSuppressFrames > 0)
@@ -35208,6 +35070,8 @@ void ModMain::InitHooks()
             &ArkNpcAbilityManager_RemoveAbility_TransitionGuard_Hook);
         s_hookArkNpcAbilityManagerUnregisterNpc.SetHookFunc(
             &ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook);
+        s_hookArkHashMapPostUpdate_12DA850.SetHookFunc(
+            &ArkHashMapPostUpdate_12DA850_NullBucketGuard_Hook);
     }
     if (!EnvFlagEnabled("COOP_DISABLE_NPC_MANNEQUIN_TRACE"))
     {
@@ -41917,6 +41781,7 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << " runtimeTransitionCleanup=" << (m_runtimeTransitionCleanupPrepared ? 1 : 0) << "/" << m_runtimeTransitionCleanupCount << "/" << m_runtimeTransitionCleanupEntities << "/" << m_runtimeTransitionCleanupFailures
         << " visualTransition=" << m_visualPerceptionAcquireEntries << "/" << m_visualPerceptionAcquireSuppressions << "/" << m_visualPerceptionAcquireSkips << "/" << m_transitionVisualUnregisterSkips
         << " abilityOwnerGuard=" << m_arkNpcAbilityOwnerRemovalGuardChecks << "/" << m_arkNpcAbilityOwnerRemovalGuardSkips
+        << " hashMapNullGuard=" << m_arkHashMapNullBucketGuardChecks << "/" << m_arkHashMapNullBucketGuardSkips
         << " abilityOwnerGuardLast=" << StatusToken(m_lastArkNpcAbilityOwnerRemovalGuardEvent)
         << " runtimeTransitionLast=" << StatusToken(m_lastRuntimeTransitionCleanupEvent)
         << " nativeLifecycle=" << (m_nativeEntityLifecycleTraceEnabled ? 1 : 0) << "/" << m_nativeEntityLifecycleTraceTarget << "/" << m_nativeEntityLifecycleTraceEvents
@@ -42517,11 +42382,20 @@ bool ModMain::DebugExportLocalPlayerJsonl(std::string& detail)
             const char* extensionNames[] = { "ArkSpeaker", "ArkSpeakerExtension" };
             for (const char* extensionName : extensionNames)
             {
-                TryGuardedCall(
-                    "dump interaction speaker extension",
-                    [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-                    extension,
-                    &interactionReason);
+                IGameObjectSystem::ExtensionID extensionId = 0;
+                if (TryGuardedCall(
+                        "dump interaction speaker GetExtensionId",
+                        [gameObject, extensionName]() { return gameObject->GetExtensionId(extensionName); },
+                        extensionId,
+                        &interactionReason) &&
+                    extensionId != 0)
+                {
+                    TryGuardedCall(
+                        "dump interaction speaker extension",
+                        [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
+                        extension,
+                        &interactionReason);
+                }
                 if (extension)
                     break;
             }
@@ -77850,6 +77724,21 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
             else
                 RefreshHostSaveTransferSummary();
         }
+        if (m_playerStateTransferAccountToken == accountToken)
+        {
+            m_playerStateTransferSending = false;
+            m_playerStateTransferComplete = false;
+            m_playerStateTransferNextChunk = 0;
+            m_playerStateTransferBytes.clear();
+            m_hostPlayerStatePreloadSent = false;
+        }
+        if (m_pendingHostPlayerStateAccountToken == accountToken)
+        {
+            m_pendingHostPlayerStateSend = false;
+            m_pendingHostPlayerStateAccountToken = 0;
+            m_pendingHostPlayerStateReason.clear();
+            m_pendingHostPlayerStateSaveKey.clear();
+        }
     }
 
     std::vector<EntityId> reclaimedTurretEntities;
@@ -82149,6 +82038,9 @@ bool ModMain::AnyHostPeerSaveTransferWaitingForSnapshot() const
 
 void ModMain::RefreshHostSaveTransferSummary()
 {
+    if (m_networkMode != CoopNetworkMode::Host)
+        return;
+
     const CoopSaveTransferPolicy::PeerSaveTransferSlot* summarySlot = nullptr;
     if (m_activeRemotePeerToken != 0)
     {
@@ -83156,6 +83048,9 @@ bool ModMain::QueueNextHostSaveTransferPacket()
 
 void ModMain::TickSaveTransfer(float frameTime)
 {
+    if (m_networkMode != CoopNetworkMode::Host)
+        return;
+
     if (m_saveTransferSnapshotPending)
     {
         m_saveTransferSnapshotWaitSeconds += std::max(0.0f, frameTime);
@@ -94538,20 +94433,11 @@ void ModMain::RecoverLiveNetworkNpc(ArkNpc& npc)
 
 void ModMain::SetRemoteEnemyMirrorPhysics(IEntity& entity, bool suppressed, const char* reason)
 {
-    // Enemy colliders are never rewritten. Remote/local ownership is enforced
-    // at the centralized ArkNpc movement, transform, damage and collision
-    // callback hooks, so handing a body back to a local owner needs no physics
-    // reconstruction and cannot inherit a no-response hitbox.
-    (void)entity;
-    if (suppressed)
-    {
-        ++m_remoteEnemyPhysicsDrops;
-        m_lastRemoteEnemyPhysicsEvent =
-            "hook_routed_no_physics_mutation reason=" +
-            StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
-    }
-    return;
-
+    // Only suppress outgoing rigid-prop pushing on PE_LIVING remote mirrors
+    // (never mutate geometry parts, PE_RIGID Mimicry disguises, PE_ARTICULATED
+    // ragdolls, bActive, or gravity). This prevents SetPosRotScale on moving
+    // remote Mimics/enemies from catapulting loose props across the room while
+    // keeping hitboxes, bullets, Mimicry, and authority handoffs 100% vanilla.
     EntityId entityId = INVALID_ENTITYID;
     IPhysicalEntity* physics = nullptr;
     std::string guardReason;
@@ -94562,13 +94448,24 @@ void ModMain::SetRemoteEnemyMirrorPhysics(IEntity& entity, bool suppressed, cons
         physics;
     if (!resolved)
     {
-        if (!suppressed)
+        if (!suppressed && entityId != INVALID_ENTITYID)
             m_remoteEnemyPhysicsSnapshots.erase(entityId);
-        ++m_remoteEnemyPhysicsFailures;
-        m_lastRemoteEnemyPhysicsEvent =
-            "resolve_failed id=" + std::to_string(entityId) +
-            " suppress=" + std::to_string(suppressed ? 1 : 0) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
+        return;
+    }
+
+    int physType = PE_NONE;
+    if (!TryGuardedCall(
+            "remote enemy physics GetType",
+            [physics]() { return static_cast<int>(physics->GetType()); },
+            physType,
+            &guardReason) ||
+        physType != PE_LIVING)
+    {
+        if (auto it = m_remoteEnemyPhysicsSnapshots.find(entityId); it != m_remoteEnemyPhysicsSnapshots.end())
+        {
+            m_remoteEnemyPhysicsSnapshots.erase(it);
+            ++m_remoteEnemyPhysicsDrops;
+        }
         return;
     }
 
@@ -94588,327 +94485,124 @@ void ModMain::SetRemoteEnemyMirrorPhysics(IEntity& entity, bool suppressed, cons
         RemoteEnemyPhysicsSnapshot snapshot;
         snapshot.physics = physics;
 
-        pe_player_dynamics dynamics;
-        pe_player_dimensions dimensions;
-        pe_params_flags flags;
+        pe_player_dynamics currentDynamics;
         int dynamicsResult = 0;
-        int dimensionsResult = 0;
-        int flagsResult = 0;
         const bool dynamicsOk = TryGuardedCall(
                 "remote enemy physics read dynamics",
-                [physics, &dynamics]() { return physics->GetParams(&dynamics); },
+                [physics, &currentDynamics]() { return physics->GetParams(&currentDynamics); },
                 dynamicsResult,
-                &guardReason) && dynamicsResult != 0;
-        const bool dimensionsOk = TryGuardedCall(
-                "remote enemy physics read dimensions",
-                [physics, &dimensions]() { return physics->GetParams(&dimensions); },
-                dimensionsResult,
-                &guardReason) && dimensionsResult != 0;
+                &guardReason) &&
+            dynamicsResult != 0 &&
+            !is_unused(currentDynamics.collTypes);
+
+        pe_params_flags currentFlags;
+        int flagsResult = 0;
         const bool flagsOk = TryGuardedCall(
                 "remote enemy physics read flags",
-                [physics, &flags]() { return physics->GetParams(&flags); },
+                [physics, &currentFlags]() { return physics->GetParams(&currentFlags); },
                 flagsResult,
-                &guardReason) && flagsResult != 0 && !is_unused(flags.flags);
+                &guardReason) &&
+            flagsResult != 0 &&
+            !is_unused(currentFlags.flags);
 
-        pe_status_nparts partStatus;
-        int partCount = 0;
-        bool partsOk = TryGuardedCall(
-                "remote enemy physics part count",
-                [physics, &partStatus]() { return physics->GetStatus(&partStatus); },
-                partCount,
-                &guardReason) && partCount > 0 && partCount <= 256;
-        if (partsOk)
-        {
-            snapshot.parts.resize(static_cast<size_t>(partCount));
-            for (int partIndex = 0; partIndex < partCount; ++partIndex)
-            {
-                pe_params_part part;
-                part.ipart = partIndex;
-                int partResult = 0;
-                if (!TryGuardedCall(
-                        "remote enemy physics read part",
-                        [physics, &part]() { return physics->GetParams(&part); },
-                        partResult,
-                        &guardReason) || partResult == 0)
-                {
-                    partsOk = false;
-                    break;
-                }
-                snapshot.parts[static_cast<size_t>(partIndex)] = {
-                    true,
-                    part.flagsOR,
-                    part.flagsColliderOR,
-                };
-            }
-        }
-
-        // Mimicry can replace a living physical entity with a shape that does
-        // not expose player dynamics or dimensions. Geometry-part state is
-        // the essential reversible boundary: it lets the mirror become
-        // non-responsive without permanently disabling world collision when
-        // this peer later owns the enemy. Preserve every optional parameter
-        // the current physical type actually supports.
-        if (!partsOk)
-        {
-            ++m_remoteEnemyPhysicsFailures;
-            m_lastRemoteEnemyPhysicsEvent =
-                "capture_failed id=" + std::to_string(entityId) +
-                " dynamics=" + std::to_string(dynamicsOk ? 1 : 0) +
-                " dimensions=" + std::to_string(dimensionsOk ? 1 : 0) +
-                " flags=" + std::to_string(flagsOk ? 1 : 0) +
-                " parts=" + std::to_string(partsOk ? 1 : 0) +
-                " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
+        if (!dynamicsOk && !flagsOk)
             return;
-        }
 
         snapshot.dynamicsValid = dynamicsOk;
-        if (snapshot.dynamicsValid)
-        {
-            snapshot.collTypes = dynamics.collTypes;
-            snapshot.gravity = dynamics.gravity;
-            snapshot.zeroG = dynamics.bZeroG;
-            snapshot.active = dynamics.bActive;
-            snapshot.releaseGroundColliderWhenNotActive = dynamics.bReleaseGroundColliderWhenNotActive;
-        }
-        snapshot.dimensionsValid = dimensionsOk;
-        if (snapshot.dimensionsValid)
-        {
-            snapshot.unprojectionDirection = dimensions.dirUnproj;
-            snapshot.maxUnprojection = dimensions.maxUnproj;
-        }
+        if (dynamicsOk)
+            snapshot.collTypes = currentDynamics.collTypes;
         snapshot.flagsValid = flagsOk;
-        if (snapshot.flagsValid)
+        if (flagsOk)
         {
-            snapshot.flags = flags.flags;
-            snapshot.arkFlagsValid = !is_unused(flags.arkFlags);
+            snapshot.flags = currentFlags.flags;
+            snapshot.arkFlagsValid = !is_unused(currentFlags.arkFlags);
             if (snapshot.arkFlagsValid)
-                snapshot.arkFlags = flags.arkFlags;
+                snapshot.arkFlags = currentFlags.arkFlags;
         }
 
-        const bool capturedDynamics = snapshot.dynamicsValid;
-        const bool capturedDimensions = snapshot.dimensionsValid;
-        const bool capturedFlags = snapshot.flagsValid;
+        if (dynamicsOk)
+        {
+            pe_player_dynamics noPropDynamics;
+            noPropDynamics.collTypes =
+                snapshot.collTypes & ~(ent_rigid | ent_sleeping_rigid | ent_independent);
+            int setDynRes = 0;
+            TryGuardedCall(
+                "remote enemy physics suppress prop collTypes",
+                [physics, &noPropDynamics]() { return physics->SetParams(&noPropDynamics); },
+                setDynRes,
+                &guardReason);
+        }
+        if (flagsOk)
+        {
+            pe_params_flags noPushFlags;
+            noPushFlags.flagsAND = ~static_cast<unsigned int>(lef_push_objects | lef_push_players);
+            noPushFlags.flagsOR = 0u;
+            if (snapshot.arkFlagsValid)
+            {
+                noPushFlags.arkFlagsAND = ~0u;
+                noPushFlags.arkFlagsOR = ark_pef_no_impulse_on_collision;
+            }
+            int setFlagsRes = 0;
+            TryGuardedCall(
+                "remote enemy physics suppress push flags",
+                [physics, &noPushFlags]() { return physics->SetParams(&noPushFlags); },
+                setFlagsRes,
+                &guardReason);
+        }
+
         m_remoteEnemyPhysicsSnapshots.emplace(entityId, std::move(snapshot));
         m_remoteEnemyPhysicsTouchedEntities.insert(entityId);
         ++m_remoteEnemyPhysicsCaptures;
         m_lastRemoteEnemyPhysicsEvent =
-            "captured id=" + std::to_string(entityId) +
-            " parts=" + std::to_string(partCount) +
-            " dynamics=" + std::to_string(capturedDynamics ? 1 : 0) +
-            " dimensions=" + std::to_string(capturedDimensions ? 1 : 0) +
-            " flags=" + std::to_string(capturedFlags ? 1 : 0) +
+            "no_prop_push_applied id=" + std::to_string(entityId) +
+            " dyn=" + std::to_string(dynamicsOk ? 1 : 0) +
+            " flags=" + std::to_string(flagsOk ? 1 : 0) +
             " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
-        ApplyProxyNoPropCollision(entity, reason);
         return;
     }
 
     if (snapshotIt == m_remoteEnemyPhysicsSnapshots.end())
     {
-        if (m_remoteEnemyPhysicsTouchedEntities.find(entityId) ==
-            m_remoteEnemyPhysicsTouchedEntities.end())
-        {
-            // This entity has never been a contactless replica on this peer.
-            // In particular, do not wake, enable, or rewrite geometry flags
-            // for a freshly spawned/local Vanilla authority every frame.
-            return;
-        }
-
-        // A mirror can outlive a dropped snapshot (physics replacement during
-        // Mimicry is the common case). Authority takeover must still remove
-        // the exact no-response geometry bits applied by our mirror policy so
-        // the local vanilla controller cannot pass through world collision.
-        pe_status_nparts partStatus;
-        int partCount = 0;
-        bool partsOk = TryGuardedCall(
-                "remote enemy physics takeover part count",
-                [physics, &partStatus]() { return physics->GetStatus(&partStatus); },
-                partCount,
-                &guardReason) &&
-            partCount > 0 && partCount <= 256;
-        uint32_t repairedParts = 0;
-        if (partsOk)
-        {
-            for (int partIndex = 0; partIndex < partCount; ++partIndex)
-            {
-                pe_params_part part;
-                part.ipart = partIndex;
-                part.flagsAND = ~static_cast<unsigned int>(geom_no_coll_response);
-                part.flagsOR = 0u;
-                part.flagsColliderAND = ~static_cast<unsigned int>(geom_no_particle_impulse);
-                part.flagsColliderOR = 0u;
-                int partResult = 0;
-                if (TryGuardedCall(
-                        "remote enemy physics takeover restore part response",
-                        [physics, &part]() { return physics->SetParams(&part); },
-                        partResult,
-                        &guardReason) && partResult != 0)
-                {
-                    ++repairedParts;
-                }
-                else
-                {
-                    partsOk = false;
-                }
-            }
-        }
-
-        const bool entityPhysicsOk = TryGuardedVoidCall(
-            "remote enemy physics takeover enable entity",
-            [&entity]() { entity.EnablePhysics(true); },
-            &guardReason);
-        pe_action_awake awake;
-        awake.bAwake = 1;
-        int awakeResult = 0;
-        const bool awakeOk = TryGuardedCall(
-                "remote enemy physics takeover wake",
-                [physics, &awake]() { return physics->Action(&awake); },
-                awakeResult,
-                &guardReason) && awakeResult != 0;
-        m_lastRemoteEnemyPhysicsEvent =
-            "takeover_repaired id=" + std::to_string(entityId) +
-            " entityEnabled=" + std::to_string(entityPhysicsOk ? 1 : 0) +
-            " awake=" + std::to_string(awakeOk ? 1 : 0) +
-            " parts=" + std::to_string(repairedParts) + "/" + std::to_string(std::max(0, partCount)) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
-        if (!partsOk || repairedParts != static_cast<uint32_t>(std::max(0, partCount)) || !entityPhysicsOk)
-            ++m_remoteEnemyPhysicsFailures;
-        else
-            m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
+        m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
         return;
     }
 
     const RemoteEnemyPhysicsSnapshot& snapshot = snapshotIt->second;
-    pe_player_dynamics dynamics;
     if (snapshot.dynamicsValid)
     {
-        dynamics.collTypes = snapshot.collTypes;
-        dynamics.gravity = snapshot.gravity;
-        dynamics.bZeroG = snapshot.zeroG;
-        // A Client can bind the replica while its character controller is
-        // still inactive. That is a valid mirror snapshot, but restoring the
-        // inactive bit on an authority handoff leaves the vanilla AI tree
-        // selecting SideStep/JumpAttack while every authored displacement is
-        // discarded. Collision state is restored exactly; a living authority
-        // body must be active so ArkNpcMovementDesire and root motion can drive
-        // the controller again.
-        dynamics.bActive = 1;
-        dynamics.bReleaseGroundColliderWhenNotActive = snapshot.releaseGroundColliderWhenNotActive;
+        pe_player_dynamics restoreDynamics;
+        restoreDynamics.collTypes = snapshot.collTypes;
+        int setDynRes = 0;
+        TryGuardedCall(
+            "remote enemy physics restore collTypes",
+            [physics, &restoreDynamics]() { return physics->SetParams(&restoreDynamics); },
+            setDynRes,
+            &guardReason);
     }
-    int dynamicsResult = 0;
-    const bool dynamicsOk =
-        !snapshot.dynamicsValid ||
-        (TryGuardedCall(
-                "remote enemy physics restore dynamics",
-                [physics, &dynamics]() { return physics->SetParams(&dynamics); },
-                dynamicsResult,
-                &guardReason) && dynamicsResult != 0);
-
-    pe_player_dimensions dimensions;
-    if (snapshot.dimensionsValid)
-    {
-        dimensions.dirUnproj = snapshot.unprojectionDirection;
-        dimensions.maxUnproj = snapshot.maxUnprojection;
-    }
-    int dimensionsResult = 0;
-    const bool dimensionsOk =
-        !snapshot.dimensionsValid ||
-        (TryGuardedCall(
-                "remote enemy physics restore dimensions",
-                [physics, &dimensions]() { return physics->SetParams(&dimensions); },
-                dimensionsResult,
-                &guardReason) && dimensionsResult != 0);
-
-    pe_params_flags flags;
     if (snapshot.flagsValid)
     {
-        flags.flagsAND = 0u;
-        flags.flagsOR = snapshot.flags;
+        pe_params_flags restoreFlags;
+        restoreFlags.flagsAND = 0u;
+        restoreFlags.flagsOR = snapshot.flags;
         if (snapshot.arkFlagsValid)
         {
-            flags.arkFlagsAND = 0u;
-            flags.arkFlagsOR = snapshot.arkFlags;
+            restoreFlags.arkFlagsAND = 0u;
+            restoreFlags.arkFlagsOR = snapshot.arkFlags;
         }
-    }
-    int flagsResult = 0;
-    const bool flagsOk =
-        !snapshot.flagsValid ||
-        (TryGuardedCall(
-                "remote enemy physics restore flags",
-                [physics, &flags]() { return physics->SetParams(&flags); },
-                flagsResult,
-                &guardReason) && flagsResult != 0);
-
-    uint32_t restoredParts = 0;
-    bool partsOk = !snapshot.parts.empty();
-    for (size_t partIndex = 0; partIndex < snapshot.parts.size(); ++partIndex)
-    {
-        const RemoteDoorPhysicsPartState& original = snapshot.parts[partIndex];
-        if (!original.valid)
-        {
-            partsOk = false;
-            continue;
-        }
-        pe_params_part part;
-        part.ipart = static_cast<int>(partIndex);
-        part.flagsAND = 0u;
-        part.flagsOR = original.flags;
-        part.flagsColliderAND = 0u;
-        part.flagsColliderOR = original.colliderFlags;
-        int partResult = 0;
-        if (TryGuardedCall(
-                "remote enemy physics restore part",
-                [physics, &part]() { return physics->SetParams(&part); },
-                partResult,
-                &guardReason) && partResult != 0)
-        {
-            ++restoredParts;
-        }
-        else
-        {
-            partsOk = false;
-        }
+        int setFlagsRes = 0;
+        TryGuardedCall(
+            "remote enemy physics restore flags",
+            [physics, &restoreFlags]() { return physics->SetParams(&restoreFlags); },
+            setFlagsRes,
+            &guardReason);
     }
 
-    const bool entityPhysicsOk = TryGuardedVoidCall(
-        "remote enemy physics enable entity",
-        [&entity]() { entity.EnablePhysics(true); },
-        &guardReason);
-    const bool restored = dynamicsOk && dimensionsOk && flagsOk && partsOk &&
-        restoredParts == snapshot.parts.size() && entityPhysicsOk;
-    if (restored)
-    {
-        pe_action_awake awake;
-        awake.bAwake = 1;
-        awake.minAwakeTime = 0.5f;
-        int awakeResult = 0;
-        const bool awakeOk = TryGuardedCall(
-            "remote enemy physics wake",
-            [physics, &awake]() { return physics->Action(&awake); },
-            awakeResult,
-            &guardReason) && awakeResult != 0;
-        ++m_remoteEnemyPhysicsRestores;
-        m_lastRemoteEnemyPhysicsEvent =
-            "restored id=" + std::to_string(entityId) +
-            " parts=" + std::to_string(restoredParts) +
-            " capturedActive=" + std::to_string(snapshot.active) +
-            " ownerActive=1" +
-            " awake=" + std::to_string(awakeOk ? 1 : 0) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
-        m_remoteEnemyPhysicsSnapshots.erase(snapshotIt);
-        m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
-    }
-    else
-    {
-        ++m_remoteEnemyPhysicsFailures;
-        m_lastRemoteEnemyPhysicsEvent =
-            "restore_failed id=" + std::to_string(entityId) +
-            " dynamics=" + std::to_string(dynamicsOk ? 1 : 0) +
-            " dimensions=" + std::to_string(dimensionsOk ? 1 : 0) +
-            " flags=" + std::to_string(flagsOk ? 1 : 0) +
-            " entityEnabled=" + std::to_string(entityPhysicsOk ? 1 : 0) +
-            " parts=" + std::to_string(restoredParts) + "/" + std::to_string(snapshot.parts.size()) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
-    }
+    ++m_remoteEnemyPhysicsRestores;
+    m_lastRemoteEnemyPhysicsEvent =
+        "no_prop_push_restored id=" + std::to_string(entityId) +
+        " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+    m_remoteEnemyPhysicsSnapshots.erase(snapshotIt);
+    m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
 }
 
 void ModMain::ResetRemoteEnemyMirrorPhysics(const char* reason)

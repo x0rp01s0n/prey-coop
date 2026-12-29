@@ -187,14 +187,7 @@ ArkLeakable* ResolveLeakableByGuid(uint64_t guid, uint64_t archetypeId, std::str
     {
         return static_cast<ArkLeakable*>(extension);
     }
-    extension = nullptr;
-    return CoopRuntimeGuards::TryGuardedCall(
-            "hazard leak QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkLeakable"); },
-            extension,
-            &reason) && extension
-        ? static_cast<ArkLeakable*>(extension)
-        : nullptr;
+    return nullptr;
 }
 
 template <typename T>
@@ -307,17 +300,6 @@ T* ResolveHazardExtensionByGuid(
         return static_cast<T*>(extension);
     }
 
-    extension = nullptr;
-    if (CoopRuntimeGuards::TryGuardedCall(
-            "persistent hazard QueryExtension name",
-            [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<T*>(extension);
-    }
-
     // Surface/area/leak classes share ArkEnvironmentalObject's registered
     // game-object extension; their concrete entity class selects the subtype.
     constexpr const char* kEnvironmentalExtension = "ArkEnvironmentalObject";
@@ -339,18 +321,8 @@ T* ResolveHazardExtensionByGuid(
         return static_cast<T*>(extension);
     }
 
-    extension = nullptr;
-    if (!CoopRuntimeGuards::TryGuardedCall(
-            "persistent hazard base QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension(kEnvironmentalExtension); },
-            extension,
-            &reason) ||
-        !extension)
-    {
-        reason = "persistent_hazard_extension_missing";
-        return nullptr;
-    }
-    return static_cast<T*>(extension);
+    reason = "persistent_hazard_extension_missing";
+    return nullptr;
 }
 
 ArkInteractiveMachine* ResolveInteractiveMachineByGuid(

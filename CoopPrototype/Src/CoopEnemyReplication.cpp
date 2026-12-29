@@ -562,16 +562,6 @@ ArkCystoid* GetArkCystoidExtensionFromEntity(IEntity* entity)
             return static_cast<ArkCystoid*>(extension);
         }
 
-        extension = nullptr;
-        if (TryGuardedCall(
-                "cystoid extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkCystoid*>(extension);
-        }
         return nullptr;
     };
 
@@ -620,17 +610,6 @@ ArkCystoidNest* GetArkCystoidNestExtensionFromEntity(IEntity* entity)
         TryGuardedCall(
             "cystoid nest extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkCystoidNest*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "cystoid nest extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkCystoidNest"); },
             extension,
             &reason) &&
         extension)
@@ -720,7 +699,18 @@ bool CanHoldRemoteMannequinStateForPacket(uint32_t packetFlags, uint32_t heldFla
 {
     if (!CanHoldRemoteMannequinState(heldFlags))
         return false;
-    (void)packetFlags;
+    // Once the authority has moved on to continuous walking/running with no
+    // burst flags active, do not keep latching a previous transient lunge or
+    // sidestep burst for another 1.1s (which blocks lower-body walk mix and
+    // causes Mimics to slide in idle pose).
+    const uint32_t continuousFlags = CoopEnemyControlPolicy::ContinuousMovementFlags();
+    const uint32_t burstFlags = CoopEnemyControlPolicy::BurstMovementFlags();
+    if ((heldFlags & burstFlags) != 0 &&
+        (packetFlags & continuousFlags) != 0 &&
+        (packetFlags & burstFlags) == 0)
+    {
+        return false;
+    }
     return true;
 }
 
@@ -4217,20 +4207,18 @@ bool ModMain::TryBuildReadOnlyLocalFacingMixTarget(
 
     // A disguised Mimic is presenting the mimicked prop. Rotating its NPC
     // body toward observer-local attention rotates the prop and exposes it.
-    // Mimicry presentation stays entirely with the current authority until
-    // Vanilla ends the disguise and the ordinary local-facing mix can resume.
+    // Check IsMimicking() across ALL mimic archetypes (including Greater Mimics).
     if (state.localMimicryStateKnown && state.localMimicryActive)
         return false;
-    if (state.archetypeId == kMimicArchetype)
     {
         ArkNpc* npc = EntityUtils::GetArkNpc(const_cast<IEntity*>(&entity));
         bool isMimicking = false;
-        if (!npc ||
-            !TryGuardedCall(
+        if (npc &&
+            TryGuardedCall(
                 "read-only local facing mimicry state",
                 [npc]() { return npc->IsMimicking(); },
                 isMimicking,
-                nullptr) ||
+                nullptr) &&
             isMimicking)
         {
             return false;
@@ -4314,14 +4302,21 @@ bool ModMain::TryGetRemoteDrivenEnemyTransformOverride(
     }
 
     bool enemyDead = state->sentDeadState;
+    bool enemyMimicking = state->localMimicryStateKnown && state->localMimicryActive;
     if (!enemyDead)
     {
         ArkNpc* npc = nullptr;
         if (TryGuardedCall("remote enemy transform gate GetArkNpc", [entity]() { return EntityUtils::GetArkNpc(entity); }, npc, &reason) && npc)
         {
             TryGuardedCall("remote enemy transform gate IsDead", [npc]() { return npc->IsDead(); }, enemyDead, &reason);
+            if (!enemyMimicking)
+                TryGuardedCall("remote enemy transform gate IsMimicking", [npc]() { return npc->IsMimicking(); }, enemyMimicking, &reason);
         }
     }
+    // Let native MimicEntity + CryPhysics gravity settle disguised Mimic props
+    // on the floor/surface instead of freezing them floating in mid-air.
+    if (enemyMimicking)
+        return false;
     bool locallyCarried = false;
     if (ArkPlayer::GetInstancePtr())
     {
@@ -6439,9 +6434,22 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
     controlContext.localTargetMixEnabled = true;
     const CoopEnemyControlPolicy::Decision controlDecision =
         CoopEnemyControlPolicy::Evaluate(controlContext);
+    bool localMimickingAtPacket = existingState && existingState->localMimicryStateKnown && existingState->localMimicryActive;
+    bool localRagdolledAtPacket = false;
+    if (ArkNpc* packetNpc = EntityUtils::GetArkNpc(entity))
+    {
+        if (!localMimickingAtPacket)
+            TryGuardedCall("remote enemy packet IsMimicking", [packetNpc]() { return packetNpc->IsMimicking(); }, localMimickingAtPacket, nullptr);
+        TryGuardedCall("remote enemy packet IsRagdolled", [packetNpc]() { return packetNpc->IsRagdolled(); }, localRagdolledAtPacket, nullptr);
+    }
+    const bool suppressPropPushAtPacket =
+        controlDecision.remoteDriven &&
+        !controlDecision.localVanillaAuthority &&
+        !localMimickingAtPacket &&
+        !localRagdolledAtPacket;
     SetRemoteEnemyMirrorPhysics(
         *entity,
-        controlDecision.blockWorldCollision,
+        suppressPropPushAtPacket,
         "remote enemy mirror policy");
 
     uint32_t effectiveLocomotionFlags = packet.locomotionFlags;
@@ -7468,7 +7476,10 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
         (effectivePacket.locomotionFlags & ~visualAnimationMotionMask) |
         actionMixerMotionFlags |
         hardActionIdentityFlags;
-    if (shouldApplyPacketPosition || shouldApplyPacketRotation)
+    const bool skipDisguisedMimicPacketTransform =
+        localMimickingAtPacket &&
+        (appliedPosition - currentPosition).GetLengthSquared() <= 6.25f;
+    if ((shouldApplyPacketPosition || shouldApplyPacketRotation) && !skipDisguisedMimicPacketTransform)
     {
         struct ScopedRemoteEnemyPacketTransformWrite
         {
@@ -7586,9 +7597,16 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
     {
         if (state.remoteMannequinStateSeconds > 0.0f)
         {
-            state.remoteMannequinStateSeconds = std::max(
-                0.0f,
-                state.remoteMannequinStateSeconds - kMimicStateTickSeconds);
+            if (!CanHoldRemoteMannequinStateForPacket(packet.locomotionFlags, state.remoteMannequinFlags))
+            {
+                state.remoteMannequinStateSeconds = 0.0f;
+            }
+            else
+            {
+                state.remoteMannequinStateSeconds = std::max(
+                    0.0f,
+                    state.remoteMannequinStateSeconds - kMimicStateTickSeconds);
+            }
         }
         if (state.remoteMannequinStateSeconds <= 0.0f)
         {
@@ -10551,9 +10569,19 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
 
         const CoopEnemyControlPolicy::Decision controlDecision =
             CoopEnemyControlPolicy::Evaluate(BuildLocalEnemyControlPolicyContext(state, *entity));
+        bool isLocallyMimicking = state.localMimicryStateKnown && state.localMimicryActive;
+        if (!isLocallyMimicking)
+            TryGuardedCall("enemy smoothing IsMimicking", [npc]() { return npc->IsMimicking(); }, isLocallyMimicking, nullptr);
+        bool isLocallyRagdolled = false;
+        TryGuardedCall("enemy smoothing IsRagdolled", [npc]() { return npc->IsRagdolled(); }, isLocallyRagdolled, nullptr);
+        const bool suppressPropPush =
+            controlDecision.remoteDriven &&
+            !controlDecision.localVanillaAuthority &&
+            !isLocallyMimicking &&
+            !isLocallyRagdolled;
         SetRemoteEnemyMirrorPhysics(
             *entity,
-            controlDecision.blockWorldCollision,
+            suppressPropPush,
             "enemy smoothing authority policy");
         if (!controlDecision.remoteDriven || controlDecision.localVanillaAuthority)
         {
@@ -10567,6 +10595,18 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
             state.remoteRagdollRecoverySuppressDrag = false;
             state.remoteRagdollMismatchSeconds = 0.0f;
             continue;
+        }
+
+        // A disguised Mimic is a native CryPhysics prop. Never run continuous
+        // smoothing, local-facing rotation, or walk-mix on it while it rests
+        // within 2.5m of the authority's disguised position (prevents floating
+        // and rotating tables/chairs).
+        if (isLocallyMimicking)
+        {
+            state.remoteWalkMix.Reset();
+            const Vec3 curMimicPos = entity->GetWorldPos();
+            if ((state.lastPosition - curMimicPos).GetLengthSquared() <= 6.25f)
+                continue;
         }
 
         // While a remote-driven enemy is exiting a stuck local explosive ragdoll
@@ -10700,8 +10740,13 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
         const uint32_t authorityContinuousMotion =
             state.remoteVisualMotionFlags &
             CoopEnemyControlPolicy::ContinuousMovementFlags();
+        const uint32_t effectiveRemoteMannequinFlagsForWalkMix =
+            (authorityContinuousMotion != 0 &&
+                (state.remoteLocomotionFlags & CoopProtocol::kEnemyLocomotionFlagLunging) == 0)
+            ? (state.remoteMannequinFlags & ~CoopProtocol::kEnemyLocomotionFlagLunging)
+            : state.remoteMannequinFlags;
         const bool blockedByBodyLockOrBurst =
-            ((state.remoteLocomotionFlags | state.remoteMannequinFlags) & legBlendBlockingFlags) != 0;
+            ((state.remoteLocomotionFlags | effectiveRemoteMannequinFlagsForWalkMix) & legBlendBlockingFlags) != 0;
 
         // Drive the lower-body walk mix state for BOTH RemoteObserver and
         // LocalTargetRemoteOwner so CActionMovement::EvaluateMovementState and

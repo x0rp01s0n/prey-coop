@@ -97,17 +97,8 @@ ArkInventory* ModMain::ResolveSharedStorageInventory(uint64_t guid, EntityId* ou
             &reason) ||
         !extension)
     {
-        extension = nullptr;
-        if (!CoopRuntimeGuards::TryGuardedCall(
-                "shared storage QueryExtension name",
-                [gameObject]() { return gameObject->QueryExtension("ArkInventory"); },
-                extension,
-                &reason) ||
-            !extension)
-        {
-            detail = "shared_storage_extension_failed_" + reason;
-            return nullptr;
-        }
+        detail = "shared_storage_extension_failed_" + reason;
+        return nullptr;
     }
 
     if (outEntityId)
