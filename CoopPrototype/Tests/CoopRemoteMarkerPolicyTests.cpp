@@ -285,20 +285,20 @@ int main()
                 return &downedRgba[(static_cast<size_t>(y) * Coop3dNametagRaster::kNametagTexWidth + static_cast<size_t>(x)) * 4u];
             };
 
-            // Left health/shield/psi bar region (x=40..90, y=62..118) must be transparent (no bars when downed!)
-            int leftBarPixels = 0;
-            for (int y = 62; y < 118; ++y)
-                for (int x = 24; x < 90; ++x)
+            // Left margin outside the centered skull badge must remain transparent (no full-width vital bars)
+            int leftMarginPixels = 0;
+            for (int y = 58; y < 120; ++y)
+                for (int x = 16; x < 34; ++x)
                     if (sampleD(x, y)[3] > 50)
-                        ++leftBarPixels;
-            assert(leftBarPixels == 0);
+                        ++leftMarginPixels;
+            assert(leftMarginPixels == 0);
 
-            // Center-left crimson skull badge + bright bone skull pixels must be present
+            // Oversized crimson skull badge + bright bone skull pixels must be present
             int crimsonTilePx = 0;
             int skullBonePx = 0;
-            for (int y = 58; y < 136; ++y)
+            for (int y = 44; y < 134; ++y)
             {
-                for (int x = 110; x < 260; ++x)
+                for (int x = 30; x < 240; ++x)
                 {
                     const uint8_t* p = sampleD(x, y);
                     if (p[3] > 200 && p[0] > 140 && p[1] < 80 && p[2] < 80)
@@ -307,8 +307,10 @@ int main()
                         ++skullBonePx;
                 }
             }
-            assert(crimsonTilePx > 800);
-            assert(skullBonePx > 800);
+            assert(crimsonTilePx > 1400);
+            assert(skullBonePx > 1400);
+            assert(kWorldDownedBillboardWidthMeters > kWorldBillboardWidthMeters * 1.5f);
+            assert(kWorldDownedBillboardHeightMeters > kWorldBillboardHeightMeters * 1.5f);
 
             // Active reviving state renders amber revive bar + amber skull tile
             downedIn.reviveFooter = "[F] REVIVE 65%";

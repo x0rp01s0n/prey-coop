@@ -23,10 +23,13 @@ constexpr float kViewportClipMarginPixels = 80.0f;
 // True 3D physical world-space billboard dimensions (exact 512:176 aspect ratio).
 constexpr float kWorldBillboardWidthMeters = 0.86f;
 constexpr float kWorldBillboardHeightMeters = 0.295f;
+constexpr float kWorldDownedBillboardScale = 1.70f;
+constexpr float kWorldDownedBillboardWidthMeters = kWorldBillboardWidthMeters * kWorldDownedBillboardScale;
+constexpr float kWorldDownedBillboardHeightMeters = kWorldBillboardHeightMeters * kWorldDownedBillboardScale;
 constexpr float kWorldStandingHeightMeters = 2.12f;
 constexpr float kWorldCrouchHeightMeters = 1.48f;
 constexpr float kWorldCrawlHeightMeters = 1.12f;
-constexpr float kWorldDownedHeightMeters = 0.98f;
+constexpr float kWorldDownedHeightMeters = 1.12f;
 constexpr float kWorldFadeStartMeters = 22.0f;
 constexpr float kWorldFadeEndMeters = 32.0f;
 constexpr float kWorldNearFadeStartMeters = 0.45f;

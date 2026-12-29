@@ -737,8 +737,14 @@ void ModMain::DrawRemoteNameplate()
             const Vec3 billboardUp = peerZeroG
                 ? camUp
                 : (Vec3(0.0f, 0.0f, 1.0f) - camForward * camForward.z).GetNormalizedSafe(camUp);
-            const float halfW = CoopRemoteMarkerPolicy::kWorldBillboardWidthMeters * 0.5f;
-            const float halfH = CoopRemoteMarkerPolicy::kWorldBillboardHeightMeters * 0.5f;
+            const float billboardW = peerDowned
+                ? CoopRemoteMarkerPolicy::kWorldDownedBillboardWidthMeters
+                : CoopRemoteMarkerPolicy::kWorldBillboardWidthMeters;
+            const float billboardH = peerDowned
+                ? CoopRemoteMarkerPolicy::kWorldDownedBillboardHeightMeters
+                : CoopRemoteMarkerPolicy::kWorldBillboardHeightMeters;
+            const float halfW = billboardW * 0.5f;
+            const float halfH = billboardH * 0.5f;
 
             const Vec3 tl = anchorWorld - billboardRight * halfW + billboardUp * halfH;
             const Vec3 tr = anchorWorld + billboardRight * halfW + billboardUp * halfH;

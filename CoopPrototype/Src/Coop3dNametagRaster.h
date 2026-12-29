@@ -762,9 +762,9 @@ inline void RasterizeNametagRgba8(
     constexpr float kPadX = 16.0f;
     constexpr float kRightX = static_cast<float>(kNametagTexWidth) - kPadX;
     constexpr float kContentW = kRightX - kPadX;
-    constexpr float kHeaderY = 10.0f;
-    constexpr float kHeaderPx = 30.0f;
-    constexpr float kDistPx = 27.0f;
+    const float kHeaderY = in.downed ? 6.0f : 10.0f;
+    const float kHeaderPx = in.downed ? 21.0f : 30.0f;
+    const float kDistPx = in.downed ? 19.0f : 27.0f;
 
     const Rgba colName = in.downed ? Rgba{ 255, 224, 220, 252 } : Rgba{ 240, 246, 250, 250 };
     const Rgba colDist{ 232, 240, 245, 245 };
@@ -789,13 +789,13 @@ inline void RasterizeNametagRgba8(
     const float nmTextW = drawNm ? MeasureText(nmText, kDistPx, atlas) : 0.0f;
     constexpr float kNmGap = 14.0f;
     const bool hasNmBitmap = icons && icons->neuromodIcon.valid();
-    float nmIconDrawH = 28.0f;
-    float nmIconDrawW = 24.0f;
+    float nmIconDrawH = in.downed ? 20.0f : 28.0f;
+    float nmIconDrawW = in.downed ? 18.0f : 24.0f;
     if (hasNmBitmap)
     {
         const float aspect = static_cast<float>(icons->neuromodIcon.width) /
             std::max(1.0f, static_cast<float>(icons->neuromodIcon.height));
-        nmIconDrawW = std::clamp(nmIconDrawH * aspect, 18.0f, 34.0f);
+        nmIconDrawW = std::clamp(nmIconDrawH * aspect, 14.0f, in.downed ? 26.0f : 34.0f);
     }
     const float nmClusterW = drawNm ? (kNmGap + nmIconDrawW + 8.0f + nmTextW) : 0.0f;
 
@@ -856,42 +856,52 @@ inline void RasterizeNametagRgba8(
         atlas);
 
     // 2. Thin horizontal hairline spanning full width below top row
-    constexpr int kLineY = 50;
+    const int kLineY = in.downed ? 34 : 50;
     FillRect(outRgba, static_cast<int>(kPadX), kLineY, static_cast<int>(kRightX), kLineY + 2, colHairline);
 
     float triTop = 140.0f;
 
     if (in.downed)
     {
-        // Downed players show a prominent Prey-HUD skull warning badge instead of
-        // health/shield/psi bars so teammates immediately spot who needs a revive.
+        // Downed players use a 1.7x larger 3D billboard + oversized skull (~2x)
+        // and bold DOWNED / [F] REVIVE typography (~4x) so teammates spot and
+        // read the revive prompt effortlessly from anywhere in the room.
         const bool activeRevive = in.reviveProgress > 0.001f;
         const bool hasActionPrompt =
             !in.reviveFooter.empty() && in.reviveFooter != "DOWNED";
+        constexpr float kSkullSize = 86.0f;
         constexpr float kSkullGap = 18.0f;
+        constexpr float kSkullTop = 45.0f;
         constexpr float kCenterX = static_cast<float>(kNametagTexWidth) * 0.5f;
+        const float maxRightW = std::max(160.0f, kContentW - kSkullSize - kSkullGap);
+
+        auto fitTextPx = [&](const std::string& text, float desiredPx, float maxW) -> float
+        {
+            const float measured = MeasureText(text, desiredPx, atlas);
+            if (measured <= maxW || measured <= 0.1f)
+                return desiredPx;
+            return std::max(16.0f, desiredPx * (maxW / measured));
+        };
 
         if (activeRevive)
         {
-            constexpr float kSkullSize = 68.0f;
-            constexpr float kBarH = 14.0f;
-            constexpr float kBarSlant = 7.0f;
+            constexpr float kBarH = 18.0f;
+            constexpr float kBarSlant = 8.0f;
             const std::string label = in.reviveFooter.empty()
                 ? ("REVIVING " + std::to_string(static_cast<int>(std::lround(std::clamp(in.reviveProgress, 0.0f, 1.0f) * 100.0f))) + "%")
                 : in.reviveFooter;
-            const float labelPx = 25.0f;
+            const float labelPx = fitTextPx(label, 48.0f, maxRightW);
             const float labelW = MeasureText(label, labelPx, atlas);
-            const float barW = std::clamp(std::max(210.0f, labelW - kBarSlant), 210.0f, 320.0f);
+            const float barW = std::clamp(std::max(240.0f, labelW - kBarSlant), 240.0f, maxRightW - kBarSlant);
             const float rightBlockW = std::max(barW + kBarSlant, labelW);
             const float totalW = kSkullSize + kSkullGap + rightBlockW;
             const float startX = std::max(kPadX, kCenterX - totalW * 0.5f);
-            const float skullTop = 62.0f;
 
-            DrawDownedSkullBadge(outRgba, startX, skullTop, kSkullSize, true);
+            DrawDownedSkullBadge(outRgba, startX, kSkullTop, kSkullSize, true);
 
             const float textX = startX + kSkullSize + kSkullGap;
-            DrawShadowText(outRgba, textX, skullTop + 6.0f, labelPx, colAmber, label, atlas);
-            const float barY = skullTop + 42.0f;
+            DrawShadowText(outRgba, textX, kSkullTop + 4.0f, labelPx, colAmber, label, atlas);
+            const float barY = kSkullTop + kSkullSize - kBarH - 6.0f;
             FillSlantedBar(outRgba, textX, barY, barW, kBarH, kBarSlant, colTrack);
             FillSlantedBar(
                 outRgba,
@@ -905,39 +915,37 @@ inline void RasterizeNametagRgba8(
         }
         else if (hasActionPrompt)
         {
-            constexpr float kSkullSize = 68.0f;
             const std::string downedLabel = "DOWNED";
-            const float downedPx = 28.0f;
-            const float promptPx = 22.0f;
-            const float rightBlockW = std::max(
-                MeasureText(downedLabel, downedPx, atlas),
-                MeasureText(in.reviveFooter, promptPx, atlas));
+            const float downedPx = fitTextPx(downedLabel, 34.0f, maxRightW);
+            const float promptPx = fitTextPx(in.reviveFooter, 52.0f, maxRightW);
+            const float downedW = MeasureText(downedLabel, downedPx, atlas);
+            const float promptW = MeasureText(in.reviveFooter, promptPx, atlas);
+            const float rightBlockW = std::max(downedW, promptW);
             const float totalW = kSkullSize + kSkullGap + rightBlockW;
             const float startX = std::max(kPadX, kCenterX - totalW * 0.5f);
-            const float skullTop = 62.0f;
 
-            DrawDownedSkullBadge(outRgba, startX, skullTop, kSkullSize, false);
+            DrawDownedSkullBadge(outRgba, startX, kSkullTop, kSkullSize, false);
 
             const float textX = startX + kSkullSize + kSkullGap;
-            DrawShadowText(outRgba, textX, skullTop + 5.0f, downedPx, colDownedRed, downedLabel, atlas);
-            DrawShadowText(outRgba, textX, skullTop + 39.0f, promptPx, colAmber, in.reviveFooter, atlas);
+            const float blockH = downedPx + 6.0f + promptPx;
+            const float topY = kSkullTop + (kSkullSize - blockH) * 0.5f;
+            DrawShadowText(outRgba, textX, topY, downedPx, colDownedRed, downedLabel, atlas);
+            DrawShadowText(outRgba, textX, topY + downedPx + 6.0f, promptPx, colAmber, in.reviveFooter, atlas);
             triTop = 144.0f;
         }
         else
         {
-            constexpr float kSkullSize = 72.0f;
             const std::string downedLabel = "DOWNED";
-            const float downedPx = 34.0f;
+            const float downedPx = fitTextPx(downedLabel, 64.0f, maxRightW);
             const float downedW = MeasureText(downedLabel, downedPx, atlas);
             const float totalW = kSkullSize + kSkullGap + downedW;
             const float startX = std::max(kPadX, kCenterX - totalW * 0.5f);
-            const float skullTop = 60.0f;
 
-            DrawDownedSkullBadge(outRgba, startX, skullTop, kSkullSize, false);
+            DrawDownedSkullBadge(outRgba, startX, kSkullTop, kSkullSize, false);
             DrawShadowText(
                 outRgba,
                 startX + kSkullSize + kSkullGap,
-                skullTop + (kSkullSize - downedPx) * 0.5f,
+                kSkullTop + (kSkullSize - downedPx) * 0.5f,
                 downedPx,
                 colDownedRed,
                 downedLabel,
