@@ -274,6 +274,106 @@ inline void FillTriangle(std::vector<uint8_t>& buf, float ax, float ay, float bx
     }
 }
 
+inline void DrawDownedSkullBadge(
+    std::vector<uint8_t>& buf,
+    float leftX,
+    float topY,
+    float size,
+    bool reviving)
+{
+    if (size < 16.0f)
+        return;
+
+    const float x0 = leftX;
+    const float y0 = topY;
+    const float x1 = leftX + size;
+    const float y1 = topY + size;
+    const float radius = std::clamp(size * 0.16f, 5.0f, 12.0f);
+
+    // Subtle dark drop shadow + Prey-HUD rounded crimson/amber warning tile
+    FillRoundedRect(buf, x0 + 2.0f, y0 + 2.5f, x1 + 2.0f, y1 + 2.5f, radius, Rgba{ 0, 0, 0, 175 });
+    const Rgba borderCol = reviving ? Rgba{ 252, 204, 96, 250 } : Rgba{ 255, 92, 82, 250 };
+    const Rgba tileBg = reviving ? Rgba{ 164, 96, 20, 246 } : Rgba{ 176, 26, 26, 246 };
+    FillRoundedRect(buf, x0, y0, x1, y1, radius, borderCol);
+    FillRoundedRect(buf, x0 + 2.2f, y0 + 2.2f, x1 - 2.2f, y1 - 2.2f, std::max(2.0f, radius - 1.8f), tileBg);
+
+    // Analytical SDF anatomical skull in normalized badge coordinates [-1..1]
+    const float cx = leftX + size * 0.5f;
+    const float cy = topY + size * 0.5f;
+    const float invHalf = 2.0f / size;
+    const Rgba skullBone{ 248, 250, 252, 254 };
+    const Rgba skullCutout = reviving ? Rgba{ 112, 60, 12, 252 } : Rgba{ 118, 16, 16, 252 };
+
+    auto sdRoundedBox = [](float px, float py, float bx, float by, float r) -> float
+    {
+        const float dx = std::fabs(px) - bx + r;
+        const float dy = std::fabs(py) - by + r;
+        const float ox = std::max(dx, 0.0f);
+        const float oy = std::max(dy, 0.0f);
+        return std::sqrt(ox * ox + oy * oy) + std::min(std::max(dx, dy), 0.0f) - r;
+    };
+
+    auto sdEllipseApprox = [](float px, float py, float rx, float ry) -> float
+    {
+        const float ex = px / rx;
+        const float ey = py / ry;
+        const float d = std::sqrt(ex * ex + ey * ey);
+        return (d - 1.0f) * std::min(rx, ry);
+    };
+
+    const int ix0 = std::max(0, static_cast<int>(std::floor(x0 + 2.0f)));
+    const int iy0 = std::max(0, static_cast<int>(std::floor(y0 + 2.0f)));
+    const int ix1 = std::min(kNametagTexWidth, static_cast<int>(std::ceil(x1 - 2.0f)));
+    const int iy1 = std::min(kNametagTexHeight, static_cast<int>(std::ceil(y1 - 2.0f)));
+    const float aaWidth = invHalf * 0.9f;
+
+    for (int py = iy0; py < iy1; ++py)
+    {
+        const float ny = (static_cast<float>(py) + 0.5f - cy) * invHalf;
+        for (int px = ix0; px < ix1; ++px)
+        {
+            const float nx = (static_cast<float>(px) + 0.5f - cx) * invHalf;
+            const float ax = std::fabs(nx);
+
+            // Outer skull silhouette: cranium dome + subtle cheekbones + jaw block
+            const float dCranium = sdEllipseApprox(nx, ny + 0.14f, 0.64f, 0.54f);
+            const float dCheek = sdEllipseApprox(ax - 0.34f, ny - 0.12f, 0.24f, 0.20f);
+            const float dJaw = sdRoundedBox(nx, ny - 0.43f, 0.36f, 0.27f, 0.10f);
+            const float dSkull = std::min({ dCranium, dCheek, dJaw });
+
+            const float skullCov = std::clamp(0.5f - dSkull / aaWidth, 0.0f, 1.0f);
+            if (skullCov <= 0.002f)
+                continue;
+
+            // Symmetrical eye sockets (slightly angled outward for crisp readability)
+            const float ex = ax - 0.26f;
+            const float ey = ny + 0.02f;
+            const float rotEx = ex * 0.97f + ey * 0.24f;
+            const float rotEy = -ex * 0.24f + ey * 0.97f;
+            const float dEye = sdEllipseApprox(rotEx, rotEy, 0.19f, 0.165f);
+
+            // Nasal cavity (inverted teardrop below eyes)
+            const float dNoseTop = sdEllipseApprox(nx, ny - 0.23f, 0.085f, 0.115f);
+            const float dNoseLobe = sdEllipseApprox(ax - 0.045f, ny - 0.27f, 0.055f, 0.065f);
+            const float dNose = std::min(dNoseTop, dNoseLobe);
+
+            // Three crisp teeth divider slots along bottom of jaw
+            const float dToothMid = sdRoundedBox(nx, ny - 0.62f, 0.036f, 0.135f, 0.015f);
+            const float dToothSide = sdRoundedBox(ax - 0.165f, ny - 0.62f, 0.034f, 0.125f, 0.015f);
+            const float dTeeth = std::min(dToothMid, dToothSide);
+
+            const float dCut = std::min({ dEye, dNose, dTeeth });
+            const float cutCov = std::clamp(0.5f - dCut / aaWidth, 0.0f, 1.0f);
+
+            const float boneCov = skullCov * (1.0f - cutCov);
+            if (boneCov > 0.002f)
+                BlendPixel(buf, px, py, skullBone, boneCov);
+            if (cutCov > 0.002f)
+                BlendPixel(buf, px, py, skullCutout, skullCov * cutCov);
+        }
+    }
+}
+
 // Compact crisp 5x7 ASCII bitmap fallback font (used when ImGui cleared its CPU atlas).
 inline const uint8_t* GetFallbackGlyph5x7(char c)
 {
@@ -666,10 +766,13 @@ inline void RasterizeNametagRgba8(
     constexpr float kHeaderPx = 30.0f;
     constexpr float kDistPx = 27.0f;
 
-    const Rgba colName{ 240, 246, 250, 250 };
+    const Rgba colName = in.downed ? Rgba{ 255, 224, 220, 252 } : Rgba{ 240, 246, 250, 250 };
     const Rgba colDist{ 232, 240, 245, 245 };
     const Rgba colTeal{ 96, 218, 224, 250 };
-    const Rgba colHairline{ 205, 228, 236, 130 };
+    const Rgba colDownedRed{ 250, 86, 76, 252 };
+    const Rgba colHairline = in.downed
+        ? (in.reviveProgress > 0.001f ? Rgba{ 246, 192, 82, 200 } : Rgba{ 244, 82, 74, 195 })
+        : Rgba{ 205, 228, 236, 130 };
     const Rgba colTrack{ 26, 30, 38, 185 };
     const Rgba colHealthBlue{ 78, 148, 190, 248 };
     const Rgba colHealthLow{ 232, 86, 76, 248 };
@@ -756,140 +859,218 @@ inline void RasterizeNametagRgba8(
     constexpr int kLineY = 50;
     FillRect(outRgba, static_cast<int>(kPadX), kLineY, static_cast<int>(kRightX), kLineY + 2, colHairline);
 
-    // 3. Collect all active real Prey HUD status badges in priority order
-    std::array<uint32_t, CoopPreyUiIcons::kStatusBadgeIconCount> activeBadgeBits{};
-    size_t totalActiveCount = 0;
-    for (const CoopPreyUiIcons::StatusBadgeIconEntry& entry : CoopPreyUiIcons::kStatusBadgeIconEntries)
+    float triTop = 140.0f;
+
+    if (in.downed)
     {
-        if ((in.statusBadgesMask & entry.flag) != 0 && totalActiveCount < activeBadgeBits.size())
-            activeBadgeBits[totalActiveCount++] = entry.bitIndex;
+        // Downed players show a prominent Prey-HUD skull warning badge instead of
+        // health/shield/psi bars so teammates immediately spot who needs a revive.
+        const bool activeRevive = in.reviveProgress > 0.001f;
+        const bool hasActionPrompt =
+            !in.reviveFooter.empty() && in.reviveFooter != "DOWNED";
+        constexpr float kSkullGap = 18.0f;
+        constexpr float kCenterX = static_cast<float>(kNametagTexWidth) * 0.5f;
+
+        if (activeRevive)
+        {
+            constexpr float kSkullSize = 68.0f;
+            constexpr float kBarH = 14.0f;
+            constexpr float kBarSlant = 7.0f;
+            const std::string label = in.reviveFooter.empty()
+                ? ("REVIVING " + std::to_string(static_cast<int>(std::lround(std::clamp(in.reviveProgress, 0.0f, 1.0f) * 100.0f))) + "%")
+                : in.reviveFooter;
+            const float labelPx = 25.0f;
+            const float labelW = MeasureText(label, labelPx, atlas);
+            const float barW = std::clamp(std::max(210.0f, labelW - kBarSlant), 210.0f, 320.0f);
+            const float rightBlockW = std::max(barW + kBarSlant, labelW);
+            const float totalW = kSkullSize + kSkullGap + rightBlockW;
+            const float startX = std::max(kPadX, kCenterX - totalW * 0.5f);
+            const float skullTop = 62.0f;
+
+            DrawDownedSkullBadge(outRgba, startX, skullTop, kSkullSize, true);
+
+            const float textX = startX + kSkullSize + kSkullGap;
+            DrawShadowText(outRgba, textX, skullTop + 6.0f, labelPx, colAmber, label, atlas);
+            const float barY = skullTop + 42.0f;
+            FillSlantedBar(outRgba, textX, barY, barW, kBarH, kBarSlant, colTrack);
+            FillSlantedBar(
+                outRgba,
+                textX,
+                barY,
+                std::max(4.0f, barW * std::clamp(in.reviveProgress, 0.0f, 1.0f)),
+                kBarH,
+                kBarSlant,
+                colAmber);
+            triTop = 144.0f;
+        }
+        else if (hasActionPrompt)
+        {
+            constexpr float kSkullSize = 68.0f;
+            const std::string downedLabel = "DOWNED";
+            const float downedPx = 28.0f;
+            const float promptPx = 22.0f;
+            const float rightBlockW = std::max(
+                MeasureText(downedLabel, downedPx, atlas),
+                MeasureText(in.reviveFooter, promptPx, atlas));
+            const float totalW = kSkullSize + kSkullGap + rightBlockW;
+            const float startX = std::max(kPadX, kCenterX - totalW * 0.5f);
+            const float skullTop = 62.0f;
+
+            DrawDownedSkullBadge(outRgba, startX, skullTop, kSkullSize, false);
+
+            const float textX = startX + kSkullSize + kSkullGap;
+            DrawShadowText(outRgba, textX, skullTop + 5.0f, downedPx, colDownedRed, downedLabel, atlas);
+            DrawShadowText(outRgba, textX, skullTop + 39.0f, promptPx, colAmber, in.reviveFooter, atlas);
+            triTop = 144.0f;
+        }
+        else
+        {
+            constexpr float kSkullSize = 72.0f;
+            const std::string downedLabel = "DOWNED";
+            const float downedPx = 34.0f;
+            const float downedW = MeasureText(downedLabel, downedPx, atlas);
+            const float totalW = kSkullSize + kSkullGap + downedW;
+            const float startX = std::max(kPadX, kCenterX - totalW * 0.5f);
+            const float skullTop = 60.0f;
+
+            DrawDownedSkullBadge(outRgba, startX, skullTop, kSkullSize, false);
+            DrawShadowText(
+                outRgba,
+                startX + kSkullSize + kSkullGap,
+                skullTop + (kSkullSize - downedPx) * 0.5f,
+                downedPx,
+                colDownedRed,
+                downedLabel,
+                atlas);
+            triTop = 144.0f;
+        }
     }
-    const bool useTwoRows = totalActiveCount >= 4;
-    const size_t badgeCols = useTwoRows ? 3u : totalActiveCount;
-    const size_t badgeRows = totalActiveCount == 0 ? 0u : (useTwoRows ? 2u : 1u);
-    const float badgeSize = useTwoRows ? 26.0f : 34.0f;
-    const float badgeGap = useTwoRows ? 4.0f : 6.0f;
-    const float badgeGridW = badgeCols > 0
-        ? (static_cast<float>(badgeCols) * badgeSize + static_cast<float>(badgeCols - 1) * badgeGap)
-        : 0.0f;
-    const float badgeGridH = badgeRows > 0
-        ? (static_cast<float>(badgeRows) * badgeSize + static_cast<float>(badgeRows - 1) * badgeGap)
-        : 0.0f;
-    const float badgeAreaW = totalActiveCount > 0 ? (badgeGridW + 14.0f) : 0.0f;
-
-    // 4. Three slanted Prey-HUD bars in exact user-labeled order:
-    //    Top = Health (steel-blue, coral-red when low, amber when downed)
-    //    Middle = Shield (off-white/silver)
-    //    Bottom = PsiKraft (purple)
-    constexpr float kBarSlant = 8.0f;
-    constexpr float kBarH = 14.0f;
-    constexpr float kBarGap = 6.5f;
-    const float barsLeft = kPadX;
-    const float barsW = std::max(140.0f, kContentW - badgeAreaW - kBarSlant);
-    const float barsTop = 62.0f;
-    float barY = barsTop;
-
-    auto drawBar = [&](float y, float ratio, Rgba fill)
+    else
     {
-        FillSlantedBar(outRgba, barsLeft, y, barsW, kBarH, kBarSlant, colTrack);
-        const float clamped = std::clamp(ratio, 0.0f, 1.0f);
-        if (clamped > 0.002f)
-            FillSlantedBar(outRgba, barsLeft, y, std::max(3.0f, barsW * clamped), kBarH, kBarSlant, fill);
-    };
+        // 3. Collect all active real Prey HUD status badges in priority order
+        std::array<uint32_t, CoopPreyUiIcons::kStatusBadgeIconCount> activeBadgeBits{};
+        size_t totalActiveCount = 0;
+        for (const CoopPreyUiIcons::StatusBadgeIconEntry& entry : CoopPreyUiIcons::kStatusBadgeIconEntries)
+        {
+            if ((in.statusBadgesMask & entry.flag) != 0 && totalActiveCount < activeBadgeBits.size())
+                activeBadgeBits[totalActiveCount++] = entry.bitIndex;
+        }
+        const bool useTwoRows = totalActiveCount >= 4;
+        const size_t badgeCols = useTwoRows ? 3u : totalActiveCount;
+        const size_t badgeRows = totalActiveCount == 0 ? 0u : (useTwoRows ? 2u : 1u);
+        const float badgeSize = useTwoRows ? 26.0f : 34.0f;
+        const float badgeGap = useTwoRows ? 4.0f : 6.0f;
+        const float badgeGridW = badgeCols > 0
+            ? (static_cast<float>(badgeCols) * badgeSize + static_cast<float>(badgeCols - 1) * badgeGap)
+            : 0.0f;
+        const float badgeGridH = badgeRows > 0
+            ? (static_cast<float>(badgeRows) * badgeSize + static_cast<float>(badgeRows - 1) * badgeGap)
+            : 0.0f;
+        const float badgeAreaW = totalActiveCount > 0 ? (badgeGridW + 14.0f) : 0.0f;
 
-    const Rgba hpColor = in.downed ? colAmber : (in.lowHealth ? colHealthLow : colHealthBlue);
-    drawBar(barY, in.healthRatio, hpColor);
-    barY += kBarH;
+        // 4. Three slanted Prey-HUD bars in exact user-labeled order:
+        //    Top = Health (steel-blue, coral-red when low)
+        //    Middle = Shield (off-white/silver)
+        //    Bottom = PsiKraft (purple)
+        constexpr float kBarSlant = 8.0f;
+        constexpr float kBarH = 14.0f;
+        constexpr float kBarGap = 6.5f;
+        const float barsLeft = kPadX;
+        const float barsW = std::max(140.0f, kContentW - badgeAreaW - kBarSlant);
+        const float barsTop = 62.0f;
+        float barY = barsTop;
 
-    if (in.showShield)
-    {
-        barY += kBarGap;
-        drawBar(barY, in.shieldRatio, colShieldSilver);
+        auto drawBar = [&](float y, float ratio, Rgba fill)
+        {
+            FillSlantedBar(outRgba, barsLeft, y, barsW, kBarH, kBarSlant, colTrack);
+            const float clamped = std::clamp(ratio, 0.0f, 1.0f);
+            if (clamped > 0.002f)
+                FillSlantedBar(outRgba, barsLeft, y, std::max(3.0f, barsW * clamped), kBarH, kBarSlant, fill);
+        };
+
+        const Rgba hpColor = in.lowHealth ? colHealthLow : colHealthBlue;
+        drawBar(barY, in.healthRatio, hpColor);
         barY += kBarH;
-    }
 
-    if (in.showPsi)
-    {
-        barY += kBarGap;
-        drawBar(barY, in.psiRatio, colPsiPurple);
-        barY += kBarH;
-    }
-
-    const float barsTotalH = barY - barsTop;
-
-    // 5. Right-side real Prey status icon badges (1x1..3, 2x3 for 4..6, 5 icons + "+N" for 7+)
-    if (totalActiveCount > 0)
-    {
-        const float gridLeft = barsLeft + barsW + kBarSlant + 14.0f;
-        const float gridTop = barsTop + (barsTotalH - badgeGridH) * 0.5f;
-        const bool hasOverflow = totalActiveCount > 6;
-        const size_t drawIconCount = hasOverflow ? 5u : totalActiveCount;
-
-        for (size_t slot = 0; slot < drawIconCount; ++slot)
+        if (in.showShield)
         {
-            const size_t row = useTwoRows ? (slot / 3u) : 0u;
-            const size_t col = useTwoRows ? (slot % 3u) : slot;
-            const float bx = gridLeft + static_cast<float>(col) * (badgeSize + badgeGap);
-            const float by = gridTop + static_cast<float>(row) * (badgeSize + badgeGap);
-            const uint32_t bit = activeBadgeBits[slot];
-            const IconBitmap* bmp = (icons && bit < icons->statusIcons.size() && icons->statusIcons[bit].valid())
-                ? &icons->statusIcons[bit]
-                : nullptr;
-            if (bmp)
+            barY += kBarGap;
+            drawBar(barY, in.shieldRatio, colShieldSilver);
+            barY += kBarH;
+        }
+
+        if (in.showPsi)
+        {
+            barY += kBarGap;
+            drawBar(barY, in.psiRatio, colPsiPurple);
+            barY += kBarH;
+        }
+
+        const float barsTotalH = barY - barsTop;
+
+        // 5. Right-side real Prey status icon badges (1x1..3, 2x3 for 4..6, 5 icons + "+N" for 7+)
+        if (totalActiveCount > 0)
+        {
+            const float gridLeft = barsLeft + barsW + kBarSlant + 14.0f;
+            const float gridTop = barsTop + (barsTotalH - badgeGridH) * 0.5f;
+            const bool hasOverflow = totalActiveCount > 6;
+            const size_t drawIconCount = hasOverflow ? 5u : totalActiveCount;
+
+            for (size_t slot = 0; slot < drawIconCount; ++slot)
             {
-                BlitIconRgba(outRgba, bx, by, badgeSize, badgeSize, *bmp, colWhite, false);
+                const size_t row = useTwoRows ? (slot / 3u) : 0u;
+                const size_t col = useTwoRows ? (slot % 3u) : slot;
+                const float bx = gridLeft + static_cast<float>(col) * (badgeSize + badgeGap);
+                const float by = gridTop + static_cast<float>(row) * (badgeSize + badgeGap);
+                const uint32_t bit = activeBadgeBits[slot];
+                const IconBitmap* bmp = (icons && bit < icons->statusIcons.size() && icons->statusIcons[bit].valid())
+                    ? &icons->statusIcons[bit]
+                    : nullptr;
+                if (bmp)
+                {
+                    BlitIconRgba(outRgba, bx, by, badgeSize, badgeSize, *bmp, colWhite, false);
+                }
+                else
+                {
+                    // Fallback only when CryPak icons are unavailable (e.g. headless unit test)
+                    Rgba fallbackBg{ 154, 30, 30, 242 };
+                    if (bit == 1)
+                        fallbackBg = Rgba{ 196, 152, 34, 242 };
+                    else if (bit == 2)
+                        fallbackBg = Rgba{ 200, 100, 32, 242 };
+                    else if (bit == 14 || bit == 15)
+                        fallbackBg = Rgba{ 46, 156, 76, 242 };
+                    else if (bit == 17 || bit == 18)
+                        fallbackBg = Rgba{ 120, 72, 164, 242 };
+                    FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 4.0f, fallbackBg);
+                }
             }
-            else
+
+            if (hasOverflow)
             {
-                // Fallback only when CryPak icons are unavailable (e.g. headless unit test)
-                Rgba fallbackBg{ 154, 30, 30, 242 };
-                if (bit == 1)
-                    fallbackBg = Rgba{ 196, 152, 34, 242 };
-                else if (bit == 2)
-                    fallbackBg = Rgba{ 200, 100, 32, 242 };
-                else if (bit == 14 || bit == 15)
-                    fallbackBg = Rgba{ 46, 156, 76, 242 };
-                else if (bit == 17 || bit == 18)
-                    fallbackBg = Rgba{ 120, 72, 164, 242 };
-                FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 4.0f, fallbackBg);
+                const float bx = gridLeft + 2.0f * (badgeSize + badgeGap);
+                const float by = gridTop + 1.0f * (badgeSize + badgeGap);
+                FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 4.0f, Rgba{ 168, 198, 212, 180 });
+                FillRoundedRect(outRgba, bx + 1.2f, by + 1.2f, bx + badgeSize - 1.2f, by + badgeSize - 1.2f, 3.2f, Rgba{ 28, 36, 46, 238 });
+                const std::string ovText = "+" + std::to_string(totalActiveCount - 5u);
+                const float ovPx = ovText.size() >= 3 ? 11.0f : 14.0f;
+                const float ovW = MeasureText(ovText, ovPx, atlas);
+                const float ovX = bx + (badgeSize - ovW) * 0.5f;
+                const float ovY = by + (badgeSize - ovPx) * 0.5f;
+                DrawText(outRgba, ovX, ovY, ovPx, colWhite, ovText, atlas);
             }
         }
 
-        if (hasOverflow)
-        {
-            const float bx = gridLeft + 2.0f * (badgeSize + badgeGap);
-            const float by = gridTop + 1.0f * (badgeSize + badgeGap);
-            FillRoundedRect(outRgba, bx, by, bx + badgeSize, by + badgeSize, 4.0f, Rgba{ 168, 198, 212, 180 });
-            FillRoundedRect(outRgba, bx + 1.2f, by + 1.2f, bx + badgeSize - 1.2f, by + badgeSize - 1.2f, 3.2f, Rgba{ 28, 36, 46, 238 });
-            const std::string ovText = "+" + std::to_string(totalActiveCount - 5u);
-            const float ovPx = ovText.size() >= 3 ? 11.0f : 14.0f;
-            const float ovW = MeasureText(ovText, ovPx, atlas);
-            const float ovX = bx + (badgeSize - ovW) * 0.5f;
-            const float ovY = by + (badgeSize - ovPx) * 0.5f;
-            DrawText(outRgba, ovX, ovY, ovPx, colWhite, ovText, atlas);
-        }
+        triTop = std::max(barY + 14.0f, 128.0f);
     }
 
-    // 6. Optional downed / revive footer row
-    float triTop = std::max(barY + 14.0f, 128.0f);
-    if (in.downed && !in.reviveFooter.empty())
-    {
-        const float footerPx = 20.0f;
-        const float fw = MeasureText(in.reviveFooter, footerPx, atlas);
-        DrawShadowText(outRgba, (static_cast<float>(kNametagTexWidth) - fw) * 0.5f, barY + 6.0f, footerPx, colAmber, in.reviveFooter, atlas);
-        if (in.reviveProgress > 0.001f)
-        {
-            FillSlantedBar(outRgba, 166.0f, barY + 29.0f, 180.0f, 6.0f, 3.0f, colTrack);
-            FillSlantedBar(outRgba, 166.0f, barY + 29.0f, std::max(3.0f, 180.0f * std::clamp(in.reviveProgress, 0.0f, 1.0f)), 6.0f, 3.0f, colAmber);
-        }
-        triTop = 148.0f;
-    }
-
-    // 7. Bottom-center hollow cyan downward triangle pointing directly at player head
+    // 7. Bottom-center hollow downward triangle pointing directly at player head
     constexpr float kTriCenterX = static_cast<float>(kNametagTexWidth) * 0.5f;
     constexpr float kTriHalfW = 14.0f;
     const float triBottom = std::min(static_cast<float>(kNametagTexHeight) - 6.0f, triTop + 18.0f);
-    const Rgba triOutline = in.downed ? colAmber : Rgba{ 98, 200, 220, 250 };
+    const Rgba triOutline = in.downed
+        ? (in.reviveProgress > 0.001f ? colAmber : colDownedRed)
+        : Rgba{ 98, 200, 220, 250 };
     FillTriangle(outRgba, kTriCenterX - kTriHalfW, triTop, kTriCenterX + kTriHalfW, triTop, kTriCenterX, triBottom, Rgba{ 12, 22, 28, 110 });
     StrokeSegment(outRgba, kTriCenterX - kTriHalfW, triTop, kTriCenterX + kTriHalfW, triTop, 2.8f, triOutline);
     StrokeSegment(outRgba, kTriCenterX + kTriHalfW, triTop, kTriCenterX, triBottom, 2.8f, triOutline);

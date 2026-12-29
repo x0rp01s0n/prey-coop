@@ -91,8 +91,12 @@ def main() -> int:
         "m_nametagRenderer.PublishFrame",
         "m_remotePeers",
         "m_lastRemoteMarkerProbeSummary",
+        "revivingThisPeer",
     ):
         assert token in hud_cpp, f"missing in CoopHudPostFx.cpp: {token}"
+
+    raster_h = read("CoopPrototype/Src/Coop3dNametagRaster.h")
+    assert "DrawDownedSkullBadge" in raster_h, "missing DrawDownedSkullBadge in Coop3dNametagRaster.h"
 
     # Ensure fake ImGui 2D overlay and raycast occlusion are completely removed from DrawRemoteNameplate
     draw_fn = hud_cpp.split("void ModMain::DrawRemoteNameplate()", 1)[1].split("void ModMain::DrawCoopHudOverlayPreRender()", 1)[0]

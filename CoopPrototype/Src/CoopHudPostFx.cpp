@@ -759,15 +759,25 @@ void ModMain::DrawRemoteNameplate()
             ri.downed = peerDowned;
             ri.statusBadgesMask = badgesMask;
             ri.iconSetRevision = iconCache.revision;
-            if (peerDowned && isPrimary)
+            if (peerDowned)
             {
-                if (m_remoteRevivePromptActive)
+                const bool revivingThisPeer =
+                    (m_remoteReviveHoldState.holding &&
+                        token != 0 &&
+                        m_remoteReviveHoldState.targetToken == token) ||
+                    (isPrimary && m_remoteRevivePromptActive && m_remoteReviveHoldProgress > 0.001f);
+                if (revivingThisPeer)
                 {
-                    const int pct = static_cast<int>(m_remoteReviveHoldProgress * 100.0f + 0.5f);
+                    const float progress = m_remoteReviveHoldState.holding &&
+                            token != 0 &&
+                            m_remoteReviveHoldState.targetToken == token
+                        ? std::clamp(m_remoteReviveHoldState.holdProgress, 0.0f, 1.0f)
+                        : m_remoteReviveHoldProgress;
+                    const int pct = static_cast<int>(progress * 100.0f + 0.5f);
                     ri.reviveFooter = "[F] REVIVE " + std::to_string(pct) + "%";
-                    ri.reviveProgress = m_remoteReviveHoldProgress;
+                    ri.reviveProgress = progress;
                 }
-                else if (m_remoteReviveDistance > 0.0f && m_remoteReviveDistance <= kRemoteReviveDistanceMeters + 1.5f)
+                else if (distance <= kRemoteReviveDistanceMeters + 1.5f)
                 {
                     ri.reviveFooter = "[F] REVIVE";
                 }

@@ -267,6 +267,65 @@ int main()
         assert(topRowPx > 1200);
         assert(botRowPx > 1200);
         assert(overflowPillPx > 15);
+
+        // 12b. Downed player replaces health/shield/psi bars with prominent skull badge + DOWNED / REVIVE
+        {
+            Coop3dNametagRaster::NametagRasterInput downedIn = ri;
+            downedIn.downed = true;
+            downedIn.healthRatio = 1.0f;
+            downedIn.shieldRatio = 1.0f;
+            downedIn.psiRatio = 1.0f;
+            downedIn.reviveFooter = "DOWNED";
+            downedIn.reviveProgress = 0.0f;
+
+            std::vector<uint8_t> downedRgba;
+            Coop3dNametagRaster::RasterizeNametagRgba8(downedIn, nullptr, downedRgba, &icons);
+            auto sampleD = [&](int x, int y) -> const uint8_t*
+            {
+                return &downedRgba[(static_cast<size_t>(y) * Coop3dNametagRaster::kNametagTexWidth + static_cast<size_t>(x)) * 4u];
+            };
+
+            // Left health/shield/psi bar region (x=40..90, y=62..118) must be transparent (no bars when downed!)
+            int leftBarPixels = 0;
+            for (int y = 62; y < 118; ++y)
+                for (int x = 24; x < 90; ++x)
+                    if (sampleD(x, y)[3] > 50)
+                        ++leftBarPixels;
+            assert(leftBarPixels == 0);
+
+            // Center-left crimson skull badge + bright bone skull pixels must be present
+            int crimsonTilePx = 0;
+            int skullBonePx = 0;
+            for (int y = 58; y < 136; ++y)
+            {
+                for (int x = 110; x < 260; ++x)
+                {
+                    const uint8_t* p = sampleD(x, y);
+                    if (p[3] > 200 && p[0] > 140 && p[1] < 80 && p[2] < 80)
+                        ++crimsonTilePx;
+                    if (p[3] > 200 && p[0] > 230 && p[1] > 230 && p[2] > 230)
+                        ++skullBonePx;
+                }
+            }
+            assert(crimsonTilePx > 800);
+            assert(skullBonePx > 800);
+
+            // Active reviving state renders amber revive bar + amber skull tile
+            downedIn.reviveFooter = "[F] REVIVE 65%";
+            downedIn.reviveProgress = 0.65f;
+            Coop3dNametagRaster::RasterizeNametagRgba8(downedIn, nullptr, downedRgba, &icons);
+            int amberPixels = 0;
+            for (int y = 60; y < 135; ++y)
+            {
+                for (int x = 80; x < 430; ++x)
+                {
+                    const uint8_t* p = sampleD(x, y);
+                    if (p[3] > 200 && p[0] > 200 && p[1] > 140 && p[2] < 110)
+                        ++amberPixels;
+                }
+            }
+            assert(amberPixels > 1500);
+        }
     }
 
     // 13. DXT5 DDS decoder & CropToOpaqueBounds unit tests
