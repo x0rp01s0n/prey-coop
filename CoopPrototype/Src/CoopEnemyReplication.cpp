@@ -2612,6 +2612,7 @@ void ModMain::ClearRemoteEnemyPresentationForLocalAuthority(
         }
         state.remoteAuthorityRagdollApplied = false;
         state.remoteRagdollMismatchSeconds = 0.0f;
+        state.remoteRagdollStandingUpSeconds = 0.0f;
         state.remoteRagdollRecoverySuppressDrag = false;
     }
     ResetEnemySemanticReplicationState(state);
@@ -10270,6 +10271,73 @@ bool ModMain::ShouldBlockRemoteEnemyRagdoll(void* npcPtr, const char* stage)
     return true;
 }
 
+namespace
+{
+bool RestoreNpcAlivePhysicsFromRagdoll(IEntity& entity)
+{
+    if (!gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
+        return false;
+
+    IGameObject* gameObject = nullptr;
+    IGameFramework* framework = gEnv->pGame->GetIGameFramework();
+    TryGuardedCall(
+        "remote enemy unragdoll GetGameObject",
+        [framework, &entity]() { return framework->GetGameObject(entity.GetId()); },
+        gameObject,
+        nullptr);
+    if (!gameObject)
+        return false;
+
+    // Mirror ArkNpcAnimActionStandUp::Exit (0x1811E247F): clear blend-ragdoll desires
+    // and notify all extensions (ArkNpc, CAnimatedCharacter, CActor) before restoring
+    // the eEA_Physics alive profile (eAP_Alive = 1 -> PE_LIVING).
+    TryGuardedVoidCall(
+        "remote enemy unragdoll BlendFromRagdollFinish",
+        [gameObject]()
+        {
+            const SGameObjectEvent finishEvt(eGFE_BlendFromRagdollFinish, eGOEF_ToExtensions);
+            gameObject->SendEvent(finishEvt);
+        },
+        nullptr);
+
+    bool articulatedBefore = false;
+    if (IPhysicalEntity* physics = entity.GetPhysics())
+        articulatedBefore = (physics->GetType() == PE_ARTICULATED);
+    if (!articulatedBefore)
+        return true;
+
+    constexpr uint8 kActorPhysicsProfileNotPhysicalized = 0;
+    constexpr uint8 kActorPhysicsProfileAlive = 1;
+    TryGuardedVoidCall(
+        "remote enemy unragdoll SetAspectProfile alive",
+        [gameObject, &entity]()
+        {
+            const uint8 currentProfile = gameObject->GetAspectProfile(eEA_Physics);
+            if (currentProfile != kActorPhysicsProfileAlive)
+            {
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileAlive, false);
+            }
+            else
+            {
+                // CActor::SetAspectProfile early-outs if m_currentPhysProfile already equals
+                // the requested profile. Cycle 0 -> 1 so CActor::Physicalize(-1) unconditionally
+                // rebuilds the PE_LIVING capsule from a zombie PE_ARTICULATED skeleton.
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileNotPhysicalized, false);
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileAlive, false);
+            }
+            if (IPhysicalEntity* postPhys = entity.GetPhysics(); postPhys && postPhys->GetType() == PE_ARTICULATED)
+            {
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileNotPhysicalized, false);
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileAlive, false);
+            }
+        },
+        nullptr);
+
+    IPhysicalEntity* physicsAfter = entity.GetPhysics();
+    return !physicsAfter || physicsAfter->GetType() != PE_ARTICULATED;
+}
+} // namespace
+
 void ModMain::SyncRemoteEnemyRagdollState(
     EnemyAuthorityState& state,
     IEntity& entity,
@@ -10283,6 +10351,34 @@ void ModMain::SyncRemoteEnemyRagdollState(
         [&npc]() { return npc.IsRagdolled(); },
         localIsRagdolled,
         nullptr);
+
+    bool localIsStandingUp = false;
+    TryGuardedCall(
+        "remote enemy IsStandingUp",
+        [&npc]() { return npc.IsStandingUp(); },
+        localIsStandingUp,
+        nullptr);
+
+    bool localIsDead = false;
+    TryGuardedCall(
+        "remote enemy ragdoll sync IsDead",
+        [&npc]() { return npc.IsDead(); },
+        localIsDead,
+        nullptr);
+
+    bool localIsMimicking = false;
+    TryGuardedCall(
+        "remote enemy ragdoll sync IsMimicking",
+        [&npc]() { return npc.IsMimicking(); },
+        localIsMimicking,
+        nullptr);
+
+    bool localPhysicsArticulated = false;
+    if (!localIsDead && !localIsMimicking)
+    {
+        if (IPhysicalEntity* physics = entity.GetPhysics())
+            localPhysicsArticulated = (physics->GetType() == PE_ARTICULATED);
+    }
 
     bool inRagdollFsm = false;
     bool fsmOwnerMatchesNpc = false;
@@ -10327,18 +10423,32 @@ void ModMain::SyncRemoteEnemyRagdollState(
         nullptr);
 
     const float clampedDelta = std::clamp(deltaSeconds, 0.0f, 0.25f);
-    if (!authorityRagdolled && (localIsRagdolled || inRagdollFsm))
-        state.remoteRagdollMismatchSeconds += clampedDelta;
-    else
+    if (!authorityRagdolled && localIsStandingUp)
+    {
+        state.remoteRagdollStandingUpSeconds += clampedDelta;
         state.remoteRagdollMismatchSeconds = 0.0f;
+    }
+    else if (!authorityRagdolled && (localIsRagdolled || inRagdollFsm))
+    {
+        state.remoteRagdollMismatchSeconds += clampedDelta;
+        state.remoteRagdollStandingUpSeconds = 0.0f;
+    }
+    else
+    {
+        state.remoteRagdollMismatchSeconds = 0.0f;
+        state.remoteRagdollStandingUpSeconds = 0.0f;
+    }
 
     CoopEnemyRagdollPolicy::RemoteRagdollSyncInput ragdollInput = {};
     ragdollInput.authorityRagdolled = authorityRagdolled;
-    ragdollInput.localIsRagdolled = localIsRagdolled || inRagdollFsm;
+    ragdollInput.localIsRagdolled = !localIsStandingUp && (localIsRagdolled || inRagdollFsm);
+    ragdollInput.localIsStandingUp = localIsStandingUp;
+    ragdollInput.localPhysicsArticulated = localPhysicsArticulated;
     ragdollInput.trackerApplied = state.remoteAuthorityRagdollApplied;
     ragdollInput.inNativeRagdollFsmState = inRagdollFsm;
     ragdollInput.nativeIndefiniteCount = nativeIndefiniteCount;
     ragdollInput.mismatchSeconds = state.remoteRagdollMismatchSeconds;
+    ragdollInput.standingUpSeconds = state.remoteRagdollStandingUpSeconds;
     const CoopEnemyRagdollPolicy::RemoteRagdollSyncDecision ragdollDecision =
         CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(ragdollInput);
 
@@ -10376,7 +10486,8 @@ void ModMain::SyncRemoteEnemyRagdollState(
     if (ragdollDecision.shouldPopIndefinite ||
         ragdollDecision.shouldZeroCorruptIndefiniteCount ||
         ragdollDecision.shouldZeroTimedRagdollInterval ||
-        ragdollDecision.shouldForceStandUpFallback)
+        ragdollDecision.shouldForceStandUpFallback ||
+        ragdollDecision.shouldRestoreAlivePhysicsProfile)
     {
         if (ragdollDecision.shouldZeroCorruptIndefiniteCount && ragdollStateAddr != 0)
         {
@@ -10432,6 +10543,7 @@ void ModMain::SyncRemoteEnemyRagdollState(
         }
 
         bool fsmExitOk = false;
+        bool physRestoredOk = false;
         int32_t fsmStateAfter = fsmStateBefore;
         if (ragdollDecision.shouldForceStandUpFallback)
         {
@@ -10463,13 +10575,37 @@ void ModMain::SyncRemoteEnemyRagdollState(
                 },
                 nullptr);
             state.remoteRagdollMismatchSeconds = 0.0f;
+            state.remoteRagdollStandingUpSeconds = 0.0f;
+        }
 
+        if (ragdollDecision.shouldRestoreAlivePhysicsProfile && !localIsDead && !localIsMimicking)
+        {
+            // Force-exiting ArkNpcStateRagdoll skips ArkNpcAnimActionStandUp::Exit, which
+            // leaves CryPhysics in PE_ARTICULATED. Always restore eAP_Alive (PE_LIVING).
+            SetRemoteEnemyMirrorPhysics(entity, false, "before unragdoll alive physics restore");
+            physRestoredOk = RestoreNpcAlivePhysicsFromRagdoll(entity);
+        }
+
+        if (ragdollDecision.shouldForceStandUpFallback || ragdollDecision.shouldRestoreAlivePhysicsProfile)
+        {
             bool stillRagdolledAfter = false;
             TryGuardedCall(
                 "remote enemy IsRagdolled after standup",
                 [&npc]() { return npc.IsRagdolled(); },
                 stillRagdolledAfter,
                 nullptr);
+            bool stillStandingUpAfter = false;
+            TryGuardedCall(
+                "remote enemy IsStandingUp after standup",
+                [&npc]() { return npc.IsStandingUp(); },
+                stillStandingUpAfter,
+                nullptr);
+            bool stillArticulatedAfter = false;
+            if (!localIsDead && !localIsMimicking)
+            {
+                if (IPhysicalEntity* physicsAfter = entity.GetPhysics())
+                    stillArticulatedAfter = (physicsAfter->GetType() == PE_ARTICULATED);
+            }
             if (fsmAddr > 0x10000)
             {
                 TryGuardedVoidCall(
@@ -10480,7 +10616,7 @@ void ModMain::SyncRemoteEnemyRagdollState(
                     },
                     nullptr);
             }
-            if (!stillRagdolledAfter && fsmStateAfter != 0x19)
+            if (!stillRagdolledAfter && !stillStandingUpAfter && fsmStateAfter != 0x19 && !stillArticulatedAfter)
                 state.remoteRagdollRecoverySuppressDrag = false;
         }
 
@@ -10488,6 +10624,7 @@ void ModMain::SyncRemoteEnemyRagdollState(
             ragdollDecision.shouldPopIndefinite ||
             ragdollDecision.shouldZeroCorruptIndefiniteCount ||
             ragdollDecision.shouldForceStandUpFallback ||
+            ragdollDecision.shouldRestoreAlivePhysicsProfile ||
             state.remoteAuthorityRagdollApplied;
         state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
         if (meaningfulClear)
@@ -10497,13 +10634,16 @@ void ModMain::SyncRemoteEnemyRagdollState(
                 "cleared_authority_enemy_ragdoll net=" + std::to_string(state.netId) +
                 " entity=" + std::to_string(entity.GetId()) +
                 " localRagdoll=" + std::to_string(localIsRagdolled ? 1 : 0) +
+                " standingUp=" + std::to_string(localIsStandingUp ? 1 : 0) +
+                " physArtic=" + std::to_string(localPhysicsArticulated ? 1 : 0) +
                 " body=" + std::to_string(fsmStateBefore) + "->" + std::to_string(fsmStateAfter) +
                 " refCount=" + std::to_string(nativeIndefiniteCount) +
                 " lock=" + std::to_string(nativePreventExit) +
                 " ownerOk=" + std::to_string(fsmOwnerMatchesNpc ? 1 : 0) +
                 " standPtr=" + std::to_string(standUpActionPtr > 0x10000 ? 1 : 0) +
                 " fallback=" + std::to_string(ragdollDecision.shouldForceStandUpFallback ? 1 : 0) +
-                " fsmExit=" + std::to_string(fsmExitOk ? 1 : 0);
+                " fsmExit=" + std::to_string(fsmExitOk ? 1 : 0) +
+                " physRestore=" + std::to_string(physRestoredOk ? 1 : 0);
             AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
         }
     }
@@ -10574,11 +10714,21 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
             TryGuardedCall("enemy smoothing IsMimicking", [npc]() { return npc->IsMimicking(); }, isLocallyMimicking, nullptr);
         bool isLocallyRagdolled = false;
         TryGuardedCall("enemy smoothing IsRagdolled", [npc]() { return npc->IsRagdolled(); }, isLocallyRagdolled, nullptr);
+        bool isLocallyStandingUp = false;
+        TryGuardedCall("enemy smoothing IsStandingUp", [npc]() { return npc->IsStandingUp(); }, isLocallyStandingUp, nullptr);
+        bool isLocallyArticulated = false;
+        if (!isLocallyMimicking)
+        {
+            if (IPhysicalEntity* physics = entity->GetPhysics())
+                isLocallyArticulated = (physics->GetType() == PE_ARTICULATED);
+        }
         const bool suppressPropPush =
             controlDecision.remoteDriven &&
             !controlDecision.localVanillaAuthority &&
             !isLocallyMimicking &&
-            !isLocallyRagdolled;
+            !isLocallyRagdolled &&
+            !isLocallyStandingUp &&
+            !isLocallyArticulated;
         SetRemoteEnemyMirrorPhysics(
             *entity,
             suppressPropPush,
@@ -10594,6 +10744,7 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
             state.remoteWalkMix.Reset();
             state.remoteRagdollRecoverySuppressDrag = false;
             state.remoteRagdollMismatchSeconds = 0.0f;
+            state.remoteRagdollStandingUpSeconds = 0.0f;
             continue;
         }
 
@@ -10612,15 +10763,15 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
         // While a remote-driven enemy is exiting a stuck local explosive ragdoll
         // back to the authority's standing state, do not drag its root transform
         // every frame (moving the body prevents CryEngine's ragdoll rest timer
-        // from completing the native stand-up transition). Also drive the
-        // recovery timer here so forced stand-up finishes promptly even between
-        // enemy state packets.
-        if (state.remoteRagdollRecoverySuppressDrag)
+        // from completing the native stand-up transition). Also catch zombie
+        // PE_ARTICULATED ragdolls immediately between enemy state packets.
+        const bool authorityRagdolledSmooth =
+            (state.remoteLocomotionFlags & CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
+        if (state.remoteRagdollRecoverySuppressDrag ||
+            (!authorityRagdolledSmooth && (isLocallyRagdolled || isLocallyStandingUp || isLocallyArticulated)))
         {
             state.remoteWalkMix.Reset();
-            const bool authorityRagdolled =
-                (state.remoteLocomotionFlags & CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
-            SyncRemoteEnemyRagdollState(state, *entity, *npc, authorityRagdolled, realTickSeconds);
+            SyncRemoteEnemyRagdollState(state, *entity, *npc, authorityRagdolledSmooth, realTickSeconds);
             if (state.remoteRagdollRecoverySuppressDrag)
                 continue;
         }

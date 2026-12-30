@@ -1238,6 +1238,7 @@ private:
         bool remoteMannequinCarryMovement = false;
         bool remoteAuthorityRagdollApplied = false;
         float remoteRagdollMismatchSeconds = 0.0f;
+        float remoteRagdollStandingUpSeconds = 0.0f;
         bool remoteRagdollRecoverySuppressDrag = false;
         CoopEnemyWalkMixPolicy::RemoteWalkMixState remoteWalkMix;
         uint32_t localShiftEventSequence = 0;

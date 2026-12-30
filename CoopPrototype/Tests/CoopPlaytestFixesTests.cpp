@@ -81,7 +81,7 @@ void TestEnemyRagdollPolicyAndUnderflowProtection()
         assert(!d.shouldForceStandUpFallback);
     }
 
-    // Case 2: Still stuck after 0.35s grace -> force stand-up fallback while STILL suppressing root drag.
+    // Case 2: Still stuck after 0.35s grace -> force stand-up fallback + restore eAP_Alive physics.
     {
         CoopEnemyRagdollPolicy::RemoteRagdollSyncInput in = {};
         in.authorityRagdolled = false;
@@ -91,6 +91,53 @@ void TestEnemyRagdollPolicyAndUnderflowProtection()
         in.mismatchSeconds = 0.40f;
         const auto d = CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(in);
         assert(d.shouldForceStandUpFallback);
+        assert(d.shouldRestoreAlivePhysicsProfile);
+        assert(d.suppressRootTransformDrag);
+    }
+
+    // Case 2a: Actively standing up inside ArkNpcStateRagdoll at 0.50s must NOT abort StandUp!
+    {
+        CoopEnemyRagdollPolicy::RemoteRagdollSyncInput in = {};
+        in.authorityRagdolled = false;
+        in.localIsRagdolled = false;
+        in.localIsStandingUp = true;
+        in.localPhysicsArticulated = true;
+        in.inNativeRagdollFsmState = true;
+        in.nativeIndefiniteCount = 0;
+        in.standingUpSeconds = 0.50f;
+        const auto d = CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(in);
+        assert(!d.shouldForceStandUpFallback);
+        assert(!d.shouldRestoreAlivePhysicsProfile);
+        assert(d.suppressRootTransformDrag);
+    }
+
+    // Case 2a2: Hung StandUp past 2.50s forces exit AND restores eAP_Alive physics.
+    {
+        CoopEnemyRagdollPolicy::RemoteRagdollSyncInput in = {};
+        in.authorityRagdolled = false;
+        in.localIsRagdolled = false;
+        in.localIsStandingUp = true;
+        in.localPhysicsArticulated = true;
+        in.inNativeRagdollFsmState = true;
+        in.nativeIndefiniteCount = 0;
+        in.standingUpSeconds = 2.60f;
+        const auto d = CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(in);
+        assert(d.shouldForceStandUpFallback);
+        assert(d.shouldRestoreAlivePhysicsProfile);
+        assert(d.suppressRootTransformDrag);
+    }
+
+    // Case 2a3: Zombie PE_ARTICULATED after FSM already left ragdoll restores eAP_Alive immediately.
+    {
+        CoopEnemyRagdollPolicy::RemoteRagdollSyncInput in = {};
+        in.authorityRagdolled = false;
+        in.localIsRagdolled = false;
+        in.localIsStandingUp = false;
+        in.localPhysicsArticulated = true;
+        in.inNativeRagdollFsmState = false;
+        const auto d = CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(in);
+        assert(!d.shouldForceStandUpFallback);
+        assert(d.shouldRestoreAlivePhysicsProfile);
         assert(d.suppressRootTransformDrag);
     }
 
@@ -104,6 +151,7 @@ void TestEnemyRagdollPolicyAndUnderflowProtection()
         in.mismatchSeconds = 0.0f;
         const auto d = CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(in);
         assert(!d.shouldForceStandUpFallback);
+        assert(!d.shouldRestoreAlivePhysicsProfile);
         assert(!d.suppressRootTransformDrag);
     }
 

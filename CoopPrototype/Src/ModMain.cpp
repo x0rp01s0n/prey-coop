@@ -8944,6 +8944,8 @@ static auto s_hookArkNpcStartStun = ArkNpc::FStartStun.MakeHook();
 static auto s_hookArkNpcStopStun = ArkNpc::FStopStun.MakeHook();
 static auto s_hookArkNpcRagdoll = ArkNpc::FRagdoll.MakeHook();
 static auto s_hookArkNpcPushIndefiniteRagdoll = ArkNpc::FPushIndefiniteRagdoll.MakeHook();
+static PreyFunction<bool(void*)> s_funcArkNpcFsmPushIndefiniteRagdoll(0x11FBD90);
+static auto s_hookArkNpcFsmPushIndefiniteRagdoll = s_funcArkNpcFsmPushIndefiniteRagdoll.MakeHook();
 static auto s_hookArkNpcOnKnockdownHitReaction = ArkNpc::FOnKnockdownHitReaction.MakeHook();
 static auto s_hookArkNpcOnCollisionSignal = ArkNpc::FOnCollisionSignal.MakeHook();
 static auto s_hookArkNpcOnHitFloor = ArkNpc::FOnHitFloor.MakeHook();
@@ -15910,6 +15912,22 @@ static bool ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook(ArkNpc* npc)
     if (gMod && gMod->ShouldBlockRemoteEnemyRagdoll(npc, "ArkNpc::PushIndefiniteRagdoll"))
         return false;
     return s_hookArkNpcPushIndefiniteRagdoll.InvokeOrig(npc);
+}
+
+static bool ArkNpcFsm_PushIndefiniteRagdoll_CoopAuthority_Hook(void* fsmPtr)
+{
+    if (gMod && IsLikelyRuntimeCppObject(fsmPtr))
+    {
+        uintptr_t ownerPtr = 0;
+        std::memcpy(&ownerPtr, reinterpret_cast<const uint8_t*>(fsmPtr) + 0x18, sizeof(ownerPtr));
+        void* npcPtr = reinterpret_cast<void*>(ownerPtr);
+        if (IsLikelyRuntimeCppObject(npcPtr) &&
+            gMod->ShouldBlockRemoteEnemyRagdoll(npcPtr, "ArkNpcFsm::PushIndefiniteRagdoll"))
+        {
+            return false;
+        }
+    }
+    return s_hookArkNpcFsmPushIndefiniteRagdoll.InvokeOrig(fsmPtr);
 }
 
 static bool ArkNpc_OnKnockdownHitReaction_CoopAuthority_Hook(
@@ -35038,6 +35056,7 @@ void ModMain::InitHooks()
     {
         s_hookArkNpcRagdoll.SetHookFunc(&ArkNpc_Ragdoll_CoopAuthority_Hook);
         s_hookArkNpcPushIndefiniteRagdoll.SetHookFunc(&ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook);
+        s_hookArkNpcFsmPushIndefiniteRagdoll.SetHookFunc(&ArkNpcFsm_PushIndefiniteRagdoll_CoopAuthority_Hook);
         s_hookArkNpcOnKnockdownHitReaction.SetHookFunc(&ArkNpc_OnKnockdownHitReaction_CoopAuthority_Hook);
         s_hookArkNpcStartGlooEffects.SetHookFunc(&ArkNpc_StartGlooEffects_Hook);
         s_hookArkNpcStopGlooEffects.SetHookFunc(&ArkNpc_StopGlooEffects_Hook);

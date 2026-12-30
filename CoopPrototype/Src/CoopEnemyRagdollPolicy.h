@@ -6,15 +6,19 @@ namespace CoopEnemyRagdollPolicy
 {
 constexpr uint64_t kMaxSaneIndefiniteRagdollCount = 8;
 constexpr float kRagdollRecoveryGraceSeconds = 0.35f;
+constexpr float kRagdollStandingUpGraceSeconds = 2.50f;
 
 struct RemoteRagdollSyncInput
 {
     bool authorityRagdolled = false;
     bool localIsRagdolled = false;
+    bool localIsStandingUp = false;
+    bool localPhysicsArticulated = false;
     bool trackerApplied = false;
     bool inNativeRagdollFsmState = false;
     uint64_t nativeIndefiniteCount = 0;
     float mismatchSeconds = 0.0f;
+    float standingUpSeconds = 0.0f;
 };
 
 struct RemoteRagdollSyncDecision
@@ -25,6 +29,7 @@ struct RemoteRagdollSyncDecision
     bool shouldZeroTimedRagdollInterval = false;
     bool shouldZeroRagdollVelocity = false;
     bool shouldForceStandUpFallback = false;
+    bool shouldRestoreAlivePhysicsProfile = false;
     bool suppressRootTransformDrag = false;
     bool nextTrackerApplied = false;
 };
@@ -78,6 +83,21 @@ inline RemoteRagdollSyncDecision EvaluateRemoteRagdollSync(const RemoteRagdollSy
         out.shouldZeroTimedRagdollInterval = true;
     }
 
+    if (in.localIsStandingUp)
+    {
+        // Native StandUp (ArkNpcAnimActionStandUp) owns the PE_ARTICULATED -> PE_LIVING
+        // transition via eGFE_BlendFromRagdollFinish on Exit. Do not abort it at 0.35s;
+        // keep root-transform drag suppressed while StandUp plays, and only force-exit
+        // (with explicit eAP_Alive physics restoration) if StandUp itself hangs.
+        out.suppressRootTransformDrag = true;
+        if (in.standingUpSeconds >= kRagdollStandingUpGraceSeconds)
+        {
+            out.shouldForceStandUpFallback = true;
+            out.shouldRestoreAlivePhysicsProfile = true;
+        }
+        return out;
+    }
+
     if (in.localIsRagdolled)
     {
         out.shouldZeroRagdollVelocity = true;
@@ -87,7 +107,17 @@ inline RemoteRagdollSyncDecision EvaluateRemoteRagdollSync(const RemoteRagdollSy
         if (in.mismatchSeconds >= kRagdollRecoveryGraceSeconds)
         {
             out.shouldForceStandUpFallback = true;
+            out.shouldRestoreAlivePhysicsProfile = true;
         }
+        return out;
+    }
+
+    if (in.localPhysicsArticulated)
+    {
+        // FSM already left ArkNpcStateRagdoll (or StandUp was aborted) while CryPhysics
+        // remained stuck in PE_ARTICULATED. Restore eAP_Alive (PE_LIVING) immediately.
+        out.suppressRootTransformDrag = true;
+        out.shouldRestoreAlivePhysicsProfile = true;
     }
 
     return out;
