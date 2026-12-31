@@ -59,6 +59,8 @@ CMakeUserPresets.json
 *.pfx
 *.keystore
 coop_config.xml
+coopnet_local_config.h
+coopnet_endpoint.txt
 *.state
 *.sav
 *.bak

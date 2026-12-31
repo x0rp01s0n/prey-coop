@@ -1504,7 +1504,7 @@ std::string BuildProxyAnimationStateCatalog(const std::string& filter)
     constexpr CatalogEntry entries[] = {
         {"normal", "EndAnimatedStunned+StopStun+StopCowering", "Motion_Idle", "clears_blocking_states"},
         {"downed", "BeginAnimatedStunned->StartCowering->StartStun", "Stunned,Cowering", "current_downed_path"},
-        {"downed_pose", "PoseHold combat_forceresist_front_out_empty@0.25", "ForceResist", "current_best_frozen_downed_candidate"},
+        {"downed_pose", "PoseHold Relaxed_Ragdoll_Recovery_Front@0.50", "BlendRagdoll", "current_best_frozen_downed_candidate"},
         {"crouch", "StartCowering", "Cowering", "temporary_crouch_proxy"},
         {"crouch_pose", "PoseHold fear_cower_c_empty@0.30", "Cowering", "current_best_frozen_crouch_candidate"},
         {"hit", "Resist", "ForceResist,Reaction_Death", "flinch_or_force_feedback"},
@@ -2709,11 +2709,11 @@ bool ModMain::ApplyProxyCharacterAnimationState(IEntity& entity, const std::stri
         }
         return StartAnimationTestProxyPoseHold(
             "downed_pose",
-            "combat_forceresist_front_out_empty",
-            0.25f,
+            "Relaxed_Ragdoll_Recovery_Front",
+            0.50f,
             m_animationTestSlot,
             m_animationTestLayer,
-            0.05f,
+            0.02f,
             detail);
     }
     else if (normalized == "standup" || normalized == "raise" || normalized == "raise_start")
@@ -3694,6 +3694,34 @@ bool ModMain::ShouldBlockRemoteEnemyMannequinActionStart(
                 entry.second.lease != nullptr &&
                 snapshot.base == entry.second.lease.get();
         });
+    const std::string lowerFragmentForRecovery = ToLowerAsciiAnimation(fragmentNameWithKind);
+    bool npcInNativeRagdollFsm = false;
+    if (!npcDead && state->remoteRagdollRecoverySuppressDrag)
+    {
+        TryGuardedVoidCall(
+            "remote enemy mannequin gate inspect ragdoll fsm",
+            [npc, &npcInNativeRagdollFsm]()
+            {
+                uintptr_t fsmAddr = 0;
+                std::memcpy(&fsmAddr, reinterpret_cast<const uint8_t*>(npc) + 0x1000, sizeof(fsmAddr));
+                if (fsmAddr > 0x10000)
+                {
+                    int32_t fsmState = 0;
+                    std::memcpy(&fsmState, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x20, sizeof(fsmState));
+                    npcInNativeRagdollFsm = (fsmState == 0x19);
+                }
+            },
+            nullptr);
+    }
+    const bool recoveryStandUpAction =
+        !npcDead &&
+        state->remoteRagdollRecoverySuppressDrag &&
+        (npcInNativeRagdollFsm ||
+            ContainsToken(lowerFragmentForRecovery, "standup") ||
+            ContainsToken(lowerFragmentForRecovery, "getup") ||
+            ContainsToken(lowerFragmentForRecovery, "blendragdoll") ||
+            ContainsToken(lowerFragmentForRecovery, "ragdoll") ||
+            ContainsToken(lowerFragmentForRecovery, "recover"));
     bool block = false;
     const char* reason = "-";
     if (remoteNativeMirrorMatch)
@@ -3702,6 +3730,14 @@ bool ModMain::ShouldBlockRemoteEnemyMannequinActionStart(
         // may pass. Observer-local AI and reconstructed ability contexts never
         // receive an exception from this gate.
         block = false;
+    }
+    else if (recoveryStandUpAction)
+    {
+        // While clearing a desynced local ragdoll back to a standing authority,
+        // allow Prey's native stand-up/blend-out Mannequin action to finish so
+        // ArkNpcStateRagdoll can exit cleanly.
+        block = false;
+        reason = "remote_ragdoll_recovery_standup";
     }
     else if (!decision.localFocus)
     {
@@ -4971,7 +5007,7 @@ bool ModMain::ApplyAdditionalRemoteProxyAnimation(
 
     blend = std::max(0.0f, blend);
     std::string guardReason;
-    if (!restart && animationName == "combat_forceresist_front_out_empty")
+    if (!restart && animationName == "Relaxed_Ragdoll_Recovery_Front")
     {
         float currentTime = -1.0f;
         std::string currentTimeType;
@@ -5924,11 +5960,11 @@ bool ModMain::DebugAnimationTestProxyCommand(const std::string& command, const s
         else if (normalizedPose == "downed" || normalizedPose == "downed_pose" || normalizedPose == "downedpose")
         {
             poseName = "downed_pose";
-            clipName = "combat_forceresist_front_out_empty";
+            clipName = "Relaxed_Ragdoll_Recovery_Front";
             if (args.size() < 2)
-                normalizedTime = 0.25f;
+                normalizedTime = 0.50f;
             if (args.size() < 5)
-                blend = 0.05f;
+                blend = 0.02f;
         }
         else if (args.size() >= 2)
         {
@@ -6003,6 +6039,21 @@ bool ModMain::DebugAnimationTestProxyCommand(const std::string& command, const s
             return StartRemoteProxyAnimationLoop(
                 "run_loop",
                 "Fear_Run_Forward_Empty",
+                duration,
+                slot,
+                layer,
+                blend,
+                detail);
+        }
+        if (normalizedPose == "reviving" || normalizedPose == "revive" || normalizedPose == "reviving_loop")
+        {
+            const float duration = ParseFloatArg(args, 1, 6.0f);
+            const int slot = ParseIntArg(args, 2, 0);
+            const int layer = ParseIntArg(args, 3, 0);
+            const float blend = ParseFloatArg(args, 4, 0.08f);
+            return StartRemoteProxyAnimationLoop(
+                "reviving_loop",
+                "SimulationLabs_Sq04_Mechanic_Working_2_Mechanic",
                 duration,
                 slot,
                 layer,
@@ -6135,11 +6186,11 @@ bool ModMain::DebugAnimationTestProxyCommand(const std::string& command, const s
         else if (normalizedPose == "downed" || normalizedPose == "downed_pose" || normalizedPose == "downedpose")
         {
             poseName = "downed_pose";
-            clipName = "combat_forceresist_front_out_empty";
+            clipName = "Relaxed_Ragdoll_Recovery_Front";
             if (args.size() < 2)
-                normalizedTime = 0.25f;
+                normalizedTime = 0.50f;
             if (args.size() < 5)
-                blend = 0.05f;
+                blend = 0.02f;
         }
         else if (args.size() >= 2)
         {

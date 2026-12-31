@@ -1,4 +1,8 @@
 #include "ModMain.h"
+#include "CoopPlayerOrientationPolicy.h"
+#include "CoopRemoteMarkerPolicy.h"
+#include "CoopSaveLevelStatePolicy.h"
+#include "CoopNetConfig.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopChat.h"
 #include "CoopHookStats.h"
@@ -13,6 +17,7 @@
 #include "CoopPtrHygiene.h"
 #include "CoopDamagePolicy.h"
 #include "CoopDoorRangePolicy.h"
+#include "CoopTurretTyphonPolicy.h"
 #include "CoopCampaignAreaFacts.generated.h"
 #include "CoopCampaignStoryFacts.generated.h"
 #include "CoopEnemyStateWire.h"
@@ -179,6 +184,7 @@
 #include <Prey/GameDll/ark/player/ArkPlayerSignalReceiver.h>
 #include <Prey/GameDll/ark/player/ArkQuickSelectComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerStatusComponent.h>
+#include <Prey/GameDll/ark/player/trauma/ArkTraumaBase.h>
 #include <Prey/GameDll/ark/player/ArkUtilityComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerWeaponComponent.h>
 #include <Prey/GameDll/ark/player/IArkPlayerInteractionListener.h>
@@ -220,6 +226,8 @@
 #include <Prey/GameDll/ark/ui/IUIModule.h>
 #include <Prey/GameDll/ark/ui/ArkLauncherMenu.h>
 #include <Prey/GameDll/ark/ui/ArkPauseMenu.h>
+#include <Prey/GameDll/ark/ui/ArkUIOptionMenu.h>
+#include <Prey/GameDll/ui/UIManager.h>
 #include <Prey/CrySystem/Scaleform/IFlashPlayer.h>
 #include <Prey/GameDll/ark/arkglooislandnavlinkmanager.h>
 #include <Prey/GameDll/ark/environment/ArkLeakable.h>
@@ -909,6 +917,7 @@ constexpr float kRemoteReviveDistanceMeters = 2.8f;
 constexpr float kRemoteReviveFacingDot = 0.25f;
 constexpr float kRemoteReviveHoldSeconds = 2.0f;
 constexpr float kRemoteReviveHoldMilliseconds = kRemoteReviveHoldSeconds;
+constexpr float kPostReviveDownedGraceSeconds = 1.5f;
 constexpr float kDownedFeedbackDurationSeconds = 3.8f;
 constexpr float kDownedFeedbackRefreshSeconds = 3.0f;
 constexpr float kUnstuckTeleportOffsetMeters = 2.0f;
@@ -978,6 +987,9 @@ bool PlayerPosePacketsEquivalent(
         packet.mimicSx = quantize(packet.mimicSx, 0.002f);
         packet.mimicSy = quantize(packet.mimicSy, 0.002f);
         packet.mimicSz = quantize(packet.mimicSz, 0.002f);
+        packet.healthTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenthsForEquivalence(packet.healthTenths);
+        packet.armorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenthsForEquivalence(packet.armorTenths);
+        packet.psiTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenthsForEquivalence(packet.psiTenths);
     };
     comparableLhs.sequence = 0;
     comparableRhs.sequence = 0;
@@ -6203,7 +6215,8 @@ bool CopyRegularFilesFlat(
     const std::filesystem::path& targetDirectory,
     bool skipSaveCsf,
     bool skipSaveMeta,
-    CoopDirectoryCopySummary& summary)
+    CoopDirectoryCopySummary& summary,
+    std::string_view preserveExistingLevelStem = {})
 {
     summary = {};
 
@@ -6253,9 +6266,18 @@ bool CopyRegularFilesFlat(
             continue;
         }
 
+        const std::filesystem::path targetPath = targetDirectory / CoopFilesystem::FromUtf8(name);
+        if (!preserveExistingLevelStem.empty() &&
+            CoopSaveLevelStatePolicy::ShouldPreserveDepartedLevelFile(name, preserveExistingLevelStem) &&
+            std::filesystem::is_regular_file(targetPath, fileError) && !fileError)
+        {
+            ++summary.skipped;
+            continue;
+        }
+
         std::filesystem::copy_file(
             entry.path(),
-            targetDirectory / CoopFilesystem::FromUtf8(name),
+            targetPath,
             std::filesystem::copy_options::overwrite_existing,
             fileError);
         if (fileError)
@@ -6308,7 +6330,47 @@ bool HasCoopClientLevelStateBridgeMarker(const std::filesystem::path& arkTempDir
     return std::filesystem::is_regular_file(BuildCoopClientLevelStateBridgeMarkerPath(arkTempDirectory), error) && !error;
 }
 
-bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t transferId, std::string& outPackagePath, std::string& outSummary)
+uint32_t PruneCoopLevelStateSideFiles(const std::filesystem::path& directory, std::string_view preserveLevelStem)
+{
+    std::error_code error;
+    if (!std::filesystem::is_directory(directory, error) || error)
+        return 0;
+
+    std::vector<std::filesystem::path> toRemove;
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(directory, error))
+    {
+        if (error)
+            break;
+        std::error_code fileError;
+        if (!entry.is_regular_file(fileError) || fileError)
+            continue;
+
+        const std::string name = CoopFilesystem::ToUtf8(entry.path().filename());
+        if (!CoopSaveLevelStatePolicy::IsCoopLevelStateSideFileName(name))
+            continue;
+        if (CoopSaveLevelStatePolicy::ShouldPreserveDepartedLevelFile(name, preserveLevelStem))
+            continue;
+
+        toRemove.push_back(entry.path());
+    }
+
+    uint32_t removed = 0;
+    for (const std::filesystem::path& path : toRemove)
+    {
+        std::error_code removeError;
+        if (std::filesystem::remove(path, removeError) && !removeError)
+            ++removed;
+    }
+
+    return removed;
+}
+
+bool BuildCoopSavePackageFromSlot(
+    const std::string& saveCsfPath,
+    uint32_t transferId,
+    std::string& outPackagePath,
+    std::string& outSummary,
+    const std::vector<std::filesystem::path>& fallbackLevelDirs = {})
 {
     outPackagePath.clear();
     outSummary.clear();
@@ -6329,25 +6391,34 @@ bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t trans
     }
 
     std::vector<CoopSavePackageEntry> entries;
+    std::unordered_set<std::string> includedNames;
     uint64_t totalBytes = 0;
-    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(slotDir, error))
+    uint32_t levelFileCount = 0;
+    uint32_t fallbackLevelCount = 0;
+
+    auto tryAddEntry = [&](const std::filesystem::directory_entry& entry, bool requireLevelFile, bool isFallback) -> bool
     {
-        if (error)
-            break;
-        if (!entry.is_regular_file(error) || error)
-            continue;
+        std::error_code fileError;
+        if (!entry.is_regular_file(fileError) || fileError)
+            return true;
 
         const std::string name = CoopFilesystem::ToUtf8(entry.path().filename());
         if (!IsSafeCoopSavePackageFileName(name))
-            continue;
+            return true;
+        if (requireLevelFile && !CoopSaveLevelStatePolicy::IsCoopLevelStateFileName(name))
+            return true;
 
-        const auto fileSize = entry.file_size(error);
-        if (error || fileSize > std::numeric_limits<uint32_t>::max())
-            continue;
+        const std::string lowerName = CoopSaveLevelStatePolicy::NormalizeLowerSlash(name);
+        if (includedNames.find(lowerName) != includedNames.end())
+            return true;
+
+        const auto fileSize = entry.file_size(fileError);
+        if (fileError || fileSize > std::numeric_limits<uint32_t>::max())
+            return true;
 
         uint32_t checksum = 0;
         if (!ComputeFileChecksum(CoopFilesystem::ToUtf8(entry.path()), checksum))
-            continue;
+            return true;
 
         totalBytes += static_cast<uint64_t>(fileSize);
         if (totalBytes > kCoopSavePackageMaxBytes || entries.size() >= kCoopSavePackageMaxEntries)
@@ -6362,6 +6433,36 @@ bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t trans
         packageEntry.size = static_cast<uint32_t>(fileSize);
         packageEntry.checksum = checksum;
         entries.push_back(std::move(packageEntry));
+        includedNames.insert(lowerName);
+        if (CoopSaveLevelStatePolicy::IsCoopLevelStateFileName(name))
+        {
+            ++levelFileCount;
+            if (isFallback)
+                ++fallbackLevelCount;
+        }
+        return true;
+    };
+
+    for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(slotDir, error))
+    {
+        if (error)
+            break;
+        if (!tryAddEntry(entry, false, false))
+            return false;
+    }
+
+    for (const std::filesystem::path& fallbackDir : fallbackLevelDirs)
+    {
+        std::error_code dirError;
+        if (fallbackDir.empty() || !std::filesystem::is_directory(fallbackDir, dirError) || dirError)
+            continue;
+        for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(fallbackDir, dirError))
+        {
+            if (dirError)
+                break;
+            if (!tryAddEntry(entry, true, true))
+                return false;
+        }
     }
 
     std::sort(entries.begin(), entries.end(), [](const CoopSavePackageEntry& lhs, const CoopSavePackageEntry& rhs)
@@ -6449,6 +6550,8 @@ bool BuildCoopSavePackageFromSlot(const std::string& saveCsfPath, uint32_t trans
     outPackagePath = packagePath;
     outSummary =
         "packaged native save slot entries=" + std::to_string(entries.size()) +
+        " levelFiles=" + std::to_string(levelFileCount) +
+        (fallbackLevelCount > 0 ? (" fallbackLevels=" + std::to_string(fallbackLevelCount)) : std::string()) +
         " bytes=" + std::to_string(totalBytes);
     return true;
 }
@@ -6988,7 +7091,7 @@ float GetProxyWeaponMuzzleEffectDuration(uint32_t weaponClass)
     switch (weaponClass)
     {
     case CoopProtocol::kPlayerPoseWeaponClassLaser:
-        return 0.03f;
+        return 0.14f;
     case CoopProtocol::kPlayerPoseWeaponClassStunGun:
         return 0.22f;
     case CoopProtocol::kPlayerPoseWeaponClassGooGun:
@@ -7558,76 +7661,77 @@ const char* SerializationTargetName(int target)
     }
 }
 
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)> s_funcIsVisualPerceiverRegistered(0x1533450);
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)> s_funcIsComplexVisualPerceivableRegistered(0x13E7D10);
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)> s_funcIsSimpleVisualPerceivableRegistered(0x1533500);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, const ArkComplexVisualPerceivable&)> s_funcRegisterComplexVisualPerceivable(0x15362B0);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)> s_funcUnregisterComplexVisualPerceivable(0x1536D20);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)> s_funcUnregisterSimpleVisualPerceivable(0x1537330);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)> s_funcUnregisterVisualPerceiver(0x1536E70);
+static PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned, unsigned)> s_funcVisualPerceiverCanSeeComplexPerceivable(0x1535CD0);
+static PreyFunction<void(ArkVisualPerceptionManager* const)> s_funcArkVisualPerceptionManagerOnLevelLoadStart(0x1534BF0);
+static PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, unsigned, bool)> s_funcSetAcuteVision(0x1536A60);
+static PreyFunction<void(ArkLooseEffect* const)> s_funcArkLooseEffectCtor(0x11576A0);
+
 bool IsVisualPerceiverRegistered(const ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)>(0x1533450);
-    return manager && func(manager, entityId);
+    return manager && s_funcIsVisualPerceiverRegistered(manager, entityId);
 }
 
 bool IsComplexVisualPerceivableRegistered(const ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)>(0x13E7D10);
-    return manager && func(manager, entityId);
+    return manager && s_funcIsComplexVisualPerceivableRegistered(manager, entityId);
 }
 
 bool IsSimpleVisualPerceivableRegistered(const ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned)>(0x1533500);
-    return manager && func(manager, entityId);
+    return manager && s_funcIsSimpleVisualPerceivableRegistered(manager, entityId);
 }
 
 void RegisterComplexVisualPerceivable(ArkVisualPerceptionManager* manager, EntityId entityId, const ArkComplexVisualPerceivable& perceivable)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, const ArkComplexVisualPerceivable&)>(0x15362B0);
     if (manager)
-        func(manager, entityId, perceivable);
+        s_funcRegisterComplexVisualPerceivable(manager, entityId, perceivable);
 }
 
 void UnregisterComplexVisualPerceivable(ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)>(0x1536D20);
     if (manager)
-        func(manager, entityId);
+        s_funcUnregisterComplexVisualPerceivable(manager, entityId);
 }
 
 void UnregisterSimpleVisualPerceivable(ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)>(0x1537330);
     if (manager)
-        func(manager, entityId);
+        s_funcUnregisterSimpleVisualPerceivable(manager, entityId);
 }
 
 void UnregisterVisualPerceiver(ArkVisualPerceptionManager* manager, EntityId entityId)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned)>(0x1536E70);
     if (manager)
-        func(manager, entityId);
+        s_funcUnregisterVisualPerceiver(manager, entityId);
 }
 
 bool VisualPerceiverCanSeeComplexPerceivable(const ArkVisualPerceptionManager* manager, EntityId perceiverId, EntityId perceivableId)
 {
-    static auto func = PreyFunction<bool(const ArkVisualPerceptionManager* const, unsigned, unsigned)>(0x1535CD0);
-    return manager && func(manager, perceiverId, perceivableId);
+    return manager && s_funcVisualPerceiverCanSeeComplexPerceivable(manager, perceiverId, perceivableId);
 }
 
 void ArkVisualPerceptionManagerOnLevelLoadStart(ArkVisualPerceptionManager* manager)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const)>(0x1534BF0);
     if (manager)
-        func(manager);
+        s_funcArkVisualPerceptionManagerOnLevelLoadStart(manager);
 }
 
 void SetAcuteVision(ArkVisualPerceptionManager* manager, EntityId perceiverId, EntityId perceivableId, bool enabled)
 {
-    static auto func = PreyFunction<void(ArkVisualPerceptionManager* const, unsigned, unsigned, bool)>(0x1536A60);
     if (manager)
-        func(manager, perceiverId, perceivableId, enabled);
+        s_funcSetAcuteVision(manager, perceiverId, perceivableId, enabled);
 }
 }
 
 ManagedArkLooseEffect::ManagedArkLooseEffect()
 {
-    static PreyFunction<void(ArkLooseEffect* const)> s_funcArkLooseEffectCtor(0x11576A0);
     m_storage = std::malloc(sizeof(ArkLooseEffect));
     if (m_storage)
     {
@@ -7942,13 +8046,28 @@ private:
 
 int ModMain::CoopRenderListener::GetChairRenderListenerFlags()
 {
-    return eCRF_EndFrame;
+    int flags = eCRF_RT_EndFrame | eCRF_RT_Shutdown;
+    if (EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME"))
+        flags |= eCRF_EndFrame;
+    return flags;
 }
 
 void ModMain::CoopRenderListener::EndFrame()
 {
     if (m_owner)
         m_owner->OnCoopRenderEndFrame();
+}
+
+void ModMain::CoopRenderListener::RT_EndFrame()
+{
+    if (m_owner)
+        m_owner->m_nametagRenderer.RenderOnRenderThread();
+}
+
+void ModMain::CoopRenderListener::RT_ShutdownRenderer()
+{
+    if (m_owner)
+        m_owner->m_nametagRenderer.ShutdownOnRenderThread();
 }
 
 ModMain::~ModMain()
@@ -8613,16 +8732,24 @@ static auto s_hookArkPlayerMovementRecyclerDeathEnter = ArkPlayerMovementStates:
 static auto s_hookArkUIHUDOnPreRender = CArkUIHUD::FOnPreRender.MakeHook();
 static auto s_hookArkUIHUDOnUpdate = CArkUIHUD::FOnUpdate.MakeHook();
 static auto s_hookArkLauncherMenuSetMainMenuMode = ArkLauncherMenu::FSetMainMenuMode.MakeHook();
+static auto s_hookArkLauncherMenuOnMainMenuHighlight = ArkLauncherMenu::FOnMainMenuHighlight.MakeHook();
 static auto s_hookArkLauncherMenuOnMainMenuSelect = ArkLauncherMenu::FOnMainMenuSelect.MakeHook();
+static auto s_hookArkLauncherMenuOnOptionMenuClose = ArkLauncherMenu::FOnOptionMenuClose.MakeHook();
+static auto s_hookArkLauncherMenuOnUnload = ArkLauncherMenu::FOnUnload.MakeHook();
 static auto s_hookArkLauncherMenuOnInputEvent = ArkLauncherMenu::FOnInputEvent.MakeHook();
 static auto s_hookArkLauncherMenuOnAction = ArkLauncherMenu::FOnAction.MakeHook();
 static auto s_hookArkPauseMenuSetMode = ArkPauseMenu::FSetMode.MakeHook();
+static auto s_hookArkPauseMenuShowMenu = ArkPauseMenu::FShowMenu.MakeHook();
 static auto s_hookArkPauseMenuOnPauseSelect = ArkPauseMenu::FOnPauseSelect.MakeHook();
+static auto s_hookArkPauseMenuOpenSaveLoadMenu = ArkPauseMenu::FOpenSaveLoadMenu.MakeHook();
+static auto s_hookArkPauseMenuOnConfirmQuickLoad = ArkPauseMenu::FOnConfirmQuickLoad.MakeHook();
 static auto s_hookArkPauseMenuOnInputEvent = ArkPauseMenu::FOnInputEvent.MakeHook();
 static auto s_hookArkPauseMenuOnAction = ArkPauseMenu::FOnAction.MakeHook();
 static bool s_nativePauseMultiplayerFocusArmed = false;
+static thread_local bool s_inClientPauseShowMenu = false;
 static PreyFunction<void(IUIElement* const, const char* const, const char* const, const char* const, bool)>
     s_funcArkUiCallStringStringBool(0x135B640);
+static auto s_hookArkUiCallStringStringBool = s_funcArkUiCallStringStringBool.MakeHook();
 static PreyFunction<void(IUIElement* const, const char* const)> s_funcArkUiCallNoArgs(0x1162B70);
 static auto s_hookArkFireAndForgetEffectStart = ArkFireAndForgetEffect::FStart.MakeHook();
 thread_local bool s_coopScopedFireAndForgetWorldParticle = false;
@@ -8687,6 +8814,7 @@ static auto s_hookArkInventoryNotifyOfItemCountChange = ArkInventory::FNotifyOfI
 static auto s_hookArkInventoryPlayOpenAnimation = ArkInventory::FPlayOpenAnimation.MakeHook();
 static auto s_hookArkInventoryPlayCloseAnimation = ArkInventory::FPlayCloseAnimation.MakeHook();
 static auto s_hookArkInventoryOnExternalInventoryUIClose = ArkInventory::FOnExternalInventoryUIClose.MakeHook();
+static auto s_hookArkPDAOpenExternalInventory = ArkPDAComponent::FOpenExternalInventory.MakeHook();
 static auto s_hookArkExternalInventoryOpen = CArkExternalInventoryUI::FOpen.MakeHook();
 static auto s_hookArkExternalInventoryOnTransferItem = CArkExternalInventoryUI::FOnTransferItem.MakeHook();
 static auto s_hookArkItemSystemSerialize = ArkItemSystem::FSerialize.MakeHook();
@@ -8766,6 +8894,8 @@ static auto s_hookArkSurfaceHazardSetState = ArkSurfaceHazard::FSetState.MakeHoo
 static auto s_hookArkAreaHazardStart = ArkAreaHazard::FStartHazard.MakeHook();
 static auto s_hookArkAreaHazardClear = ArkAreaHazard::FClearHazard.MakeHook();
 static auto s_hookArkElectricalBoxSetPowered = ArkElectricalBox::FSetPowered.MakeHook();
+static auto s_hookArkElectricalBoxUpdateGooAccumulation = ArkElectricalBox::FUpdateGooAccumulation.MakeHook();
+static auto s_hookArkElectricalBoxClearGooAccumulation = ArkElectricalBox::FClearGooAccumulation.MakeHook();
 static auto s_hookArkRepairableSetBroken = ArkRepairable::FSetBroken.MakeHook();
 static auto s_hookArkRepairableUpdate = ArkRepairable::FUpdate.MakeHook();
 static auto s_hookArkRepairableLiteSetBroken = ArkRepairableLite::FSetBroken.MakeHook();
@@ -8814,6 +8944,9 @@ static auto s_hookArkNpcStartStun = ArkNpc::FStartStun.MakeHook();
 static auto s_hookArkNpcStopStun = ArkNpc::FStopStun.MakeHook();
 static auto s_hookArkNpcRagdoll = ArkNpc::FRagdoll.MakeHook();
 static auto s_hookArkNpcPushIndefiniteRagdoll = ArkNpc::FPushIndefiniteRagdoll.MakeHook();
+static PreyFunction<bool(void*)> s_funcArkNpcFsmPushIndefiniteRagdoll(0x11FBD90);
+static auto s_hookArkNpcFsmPushIndefiniteRagdoll = s_funcArkNpcFsmPushIndefiniteRagdoll.MakeHook();
+static auto s_hookArkNpcOnKnockdownHitReaction = ArkNpc::FOnKnockdownHitReaction.MakeHook();
 static auto s_hookArkNpcOnCollisionSignal = ArkNpc::FOnCollisionSignal.MakeHook();
 static auto s_hookArkNpcOnHitFloor = ArkNpc::FOnHitFloor.MakeHook();
 static auto s_hookArkNpcMimicCollisionRebound = ArkNpc::FMimicCollisionRebound.MakeHook();
@@ -8825,6 +8958,10 @@ static auto s_hookArkNpcOnAnimatedMovementStopSemantic = ArkNpc::FOnAnimatedMove
 static auto s_hookArkNpcShiftTelegraphSemantic = ArkNpc::FShiftTelegraph.MakeHook();
 static auto s_hookArkNpcShiftBeginSemantic = ArkNpc::FShiftBegin.MakeHook();
 static auto s_hookArkNpcShiftEndSemantic = ArkNpc::FShiftEnd.MakeHook();
+static PreyFunction<int(void*)> s_funcActionMovementEvaluateState(0x10A2C60);
+static auto s_hookActionMovementEvaluateState = s_funcActionMovementEvaluateState.MakeHook();
+static PreyFunction<void(void*)> s_funcAnimatedCharacterUpdateMotionParams(0x5011F0);
+static auto s_hookAnimatedCharacterUpdateMotionParams = s_funcAnimatedCharacterUpdateMotionParams.MakeHook();
 static auto s_hookArkNpcMimicEntitySemantic = ArkNpc::FMimicEntity.MakeHook();
 static auto s_hookArkNpcMimicAndReplaceEntitySemantic = ArkNpc::FMimicAndReplaceEntity.MakeHook();
 static auto s_hookArkNpcEndMimicrySemantic = ArkNpc::FEndMimicry.MakeHook();
@@ -8900,7 +9037,6 @@ static auto s_hookArkNpcFacingDesireManagerRefresh = ArkNpcFacingDesireManager::
 static auto s_hookArkNpcFacingDesireManagerMakeBodyTargetRequest = ArkNpcFacingDesireManager::FMakeBodyTargetRequest.MakeHook();
 static auto s_hookArkNpcFacingDesireManagerResolveBodyTargetRequest = ArkNpcFacingDesireManager::FResolveBodyTargetRequest.MakeHook();
 static auto s_hookArkNpcLookAroundControlUpdate = CArkNpcLookAroundControl::FUpdate.MakeHook();
-static auto s_hookArkNpcLookAroundControlShutDown = CArkNpcLookAroundControl::FShutDown.MakeHook();
 static auto s_hookCEntitySystemOnEntityEvent = CEntitySystem::FOnEntityEvent.MakeHook();
 static auto s_hookCEntitySystemRemoveEntity = CEntitySystem::FRemoveEntity.MakeHook();
 static auto s_hookCEntitySystemDeleteEntity = CEntitySystem::FDeleteEntity.MakeHook();
@@ -8913,6 +9049,12 @@ static auto s_hookArkNpcAbilityManagerRemoveAbility = s_funcArkNpcAbilityManager
 static PreyFunction<void*(void* const, ArkNpc*)> s_funcArkNpcAbilityManagerFindRegisteredNpc(0x12E2B60);
 static PreyFunction<void(void* const, ArkNpc*)> s_funcArkNpcAbilityManagerUnregisterNpc(0x12E28E0);
 static auto s_hookArkNpcAbilityManagerUnregisterNpc = s_funcArkNpcAbilityManagerUnregisterNpc.MakeHook();
+// Native EndMimicry -> OnMimicryEnd -> 0x12DA8E0 removes an entry and then calls
+// 0x12DA850 which re-queries 0x12D8930 (FNV-1a bucket lookup) and dereferences
+// rax+0x18 without checking for null. Guard the lookup before entering 0x12DA850.
+static PreyFunction<void*(void* const, uint64_t)> s_funcArkHashMapFindBucket_12D8930(0x12D8930);
+static PreyFunction<void(void* const, uint64_t, void* const)> s_funcArkHashMapPostUpdate_12DA850(0x12DA850);
+static auto s_hookArkHashMapPostUpdate_12DA850 = s_funcArkHashMapPostUpdate_12DA850.MakeHook();
 static PreyFunction<void(void* const, void* const)> s_funcArkNpcBodyStateStoreAction(0x1213670);
 static auto s_hookArkNpcBodyStateStoreAction = s_funcArkNpcBodyStateStoreAction.MakeHook();
 static PreyFunction<void*(void* const, void* const, int, int, void* const, int, int, int)> s_funcArkNpcAnimActionBaseConstruct(0x11E2E30);
@@ -9394,15 +9536,6 @@ static ArkInventory* GetArkInventoryExtensionFromEntity(IEntity* entity)
         return static_cast<ArkInventory*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "inventory extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkInventory"); },
-            extension,
-            &reason) && extension)
-    {
-        return static_cast<ArkInventory*>(extension);
-    }
     return nullptr;
 }
 
@@ -9450,24 +9583,6 @@ static void* GetArkInteractiveObjectExtensionFromEntity(IEntity* entity)
         return extension;
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "interactive object extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkInteractiveObject"); },
-            extension,
-            &reason) && extension)
-    {
-        if (CoopPtrHygiene::Enabled())
-        {
-            char extra[96];
-            std::snprintf(extra, sizeof(extra), "gameObject=0x%016llX",
-                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(gameObject)));
-            CoopPtrHygiene::LogPtrWith("interactive_ext", extension, extra);
-            CoopPtrHygiene::CheckAbove32("interactive_ext", extension);
-            CoopPtrHygiene::CheckAbove32("interactive_ext_gameobject", gameObject);
-        }
-        return extension;
-    }
     return nullptr;
 }
 
@@ -9621,14 +9736,7 @@ static ArkLeakable* GetArkLeakableExtensionFromEntity(IEntity* entity)
     {
         return static_cast<ArkLeakable*>(extension);
     }
-    extension = nullptr;
-    return TryGuardedCall(
-            "leakable extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkLeakable"); },
-            extension,
-            &reason) && extension
-        ? static_cast<ArkLeakable*>(extension)
-        : nullptr;
+    return nullptr;
 }
 
 static ArkApexTentacleSpawner* GetArkApexTentacleSpawnerExtensionFromEntity(IEntity* entity)
@@ -9667,14 +9775,7 @@ static ArkApexTentacleSpawner* GetArkApexTentacleSpawnerExtensionFromEntity(IEnt
         return static_cast<ArkApexTentacleSpawner*>(extension);
     }
 
-    extension = nullptr;
-    return TryGuardedCall(
-            "apex spawner extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkApexTentacleSpawner"); },
-            extension,
-            &reason) && extension
-        ? static_cast<ArkApexTentacleSpawner*>(extension)
-        : nullptr;
+    return nullptr;
 }
 
 static ArkCargoContainer* GetArkCargoContainerExtensionFromEntity(IEntity* entity)
@@ -9712,17 +9813,6 @@ static ArkCargoContainer* GetArkCargoContainerExtensionFromEntity(IEntity* entit
             TryGuardedCall(
                 "cargo container extension QueryExtension id",
                 [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkCargoContainer*>(extension);
-        }
-
-        extension = nullptr;
-        if (TryGuardedCall(
-                "cargo container extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
                 extension,
                 &reason) &&
             extension)
@@ -9772,14 +9862,7 @@ static ArkDockingStation* GetArkDockingStationExtensionFromEntity(IEntity* entit
         return static_cast<ArkDockingStation*>(extension);
     }
 
-    extension = nullptr;
-    return TryGuardedCall(
-            "docking station extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkDockingStation"); },
-            extension,
-            &reason) && extension
-        ? static_cast<ArkDockingStation*>(extension)
-        : nullptr;
+    return nullptr;
 }
 
 static EntityId ResolveAuthoredCargoDockingStationId(IEntity* cargoEntity, std::string* outReason = nullptr)
@@ -9911,15 +9994,7 @@ static void* GetArkRotatorExtensionFromEntity(IEntity* entity)
         return extension;
     }
 
-    extension = nullptr;
-    return TryGuardedCall(
-            "rotator extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkRotator"); },
-            extension,
-            &reason) &&
-            extension
-        ? extension
-        : nullptr;
+    return nullptr;
 }
 
 static bool TryReadArkRotatorActive(
@@ -10191,16 +10266,6 @@ static ArkCystoid* GetArkCystoidExtensionFromEntity(IEntity* entity)
             return static_cast<ArkCystoid*>(extension);
         }
 
-        extension = nullptr;
-        if (TryGuardedCall(
-                "cystoid extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkCystoid*>(extension);
-        }
         return nullptr;
     };
 
@@ -10256,17 +10321,6 @@ static ArkCystoidNest* GetArkCystoidNestExtensionFromEntity(IEntity* entity)
         return static_cast<ArkCystoidNest*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "cystoid nest extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkCystoidNest"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkCystoidNest*>(extension);
-    }
-
     return nullptr;
 }
 
@@ -10302,17 +10356,6 @@ static ArkDoor* GetArkDoorExtensionFromEntity(IEntity* entity)
         TryGuardedCall(
             "door extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkDoor*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "door extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkDoor"); },
             extension,
             &reason) &&
         extension)
@@ -10535,17 +10578,6 @@ static ArkKeypad* GetArkKeypadExtensionFromEntity(IEntity* entity)
         TryGuardedCall(
             "keypad extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkKeypad*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "keypad extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKeypad"); },
             extension,
             &reason) &&
         extension)
@@ -10788,17 +10820,6 @@ static ArkKeycardReader* GetArkKeycardReaderExtensionFromEntity(IEntity* entity)
         return static_cast<ArkKeycardReader*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "keycard reader extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKeycardReader"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkKeycardReader*>(extension);
-    }
-
     // CryAction registers the concrete transition-door extension rather than
     // a second base-class extension. It is still an ArkKeycardReader in C++,
     // so resolve that exact derived class without opening a generic cast path.
@@ -10813,9 +10834,16 @@ static ArkKeycardReader* GetArkKeycardReaderExtensionFromEntity(IEntity* entity)
     }
 
     extension = nullptr;
+    extensionId = 0;
     if (TryGuardedCall(
-            "level transition keycard reader QueryExtension",
-            [gameObject]() { return gameObject->QueryExtension("ArkLevelTransitionDoor"); },
+            "level transition keycard reader GetExtensionId",
+            [gameObject]() { return gameObject->GetExtensionId("ArkLevelTransitionDoor"); },
+            extensionId,
+            &reason) &&
+        extensionId != 0 &&
+        TryGuardedCall(
+            "level transition keycard reader QueryExtension id",
+            [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
             extension,
             &reason) &&
         extension)
@@ -11074,17 +11102,6 @@ static ArkInteractiveScreen* GetArkInteractiveScreenExtensionFromEntity(IEntity*
         return static_cast<ArkInteractiveScreen*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "interactive screen extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkInteractiveScreen"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkInteractiveScreen*>(extension);
-    }
-
     // Script-derived kiosks register the concrete ArkKiosk extension, not the
     // ArkInteractiveScreen base extension name.
     extension = nullptr;
@@ -11098,17 +11115,6 @@ static ArkInteractiveScreen* GetArkInteractiveScreenExtensionFromEntity(IEntity*
         TryGuardedCall(
             "interactive screen extension QueryExtension ArkKiosk id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkInteractiveScreen*>(static_cast<ArkKiosk*>(extension));
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "interactive screen extension QueryExtension ArkKiosk name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKiosk"); },
             extension,
             &reason) &&
         extension)
@@ -11143,17 +11149,6 @@ static ArkInteractiveScreen* GetArkInteractiveScreenExtensionFromEntity(IEntity*
             TryGuardedCall(
                 "interactive screen extension QueryExtension ArkOxygenRefillStation id",
                 [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkInteractiveScreen*>(static_cast<ArkKiosk*>(extension));
-        }
-
-        extension = nullptr;
-        if (TryGuardedCall(
-                "interactive screen extension QueryExtension ArkOxygenRefillStation name",
-                [gameObject]() { return gameObject->QueryExtension("ArkOxygenRefillStation"); },
                 extension,
                 &reason) &&
             extension)
@@ -11424,17 +11419,6 @@ ArkInteractiveMachine* ModMain::GetArkInteractiveMachineExtensionFromEntity(IEnt
             TryGuardedCall(
                 "interactive machine extension QueryExtension id",
                 [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkInteractiveMachine*>(extension);
-        }
-
-        extension = nullptr;
-        if (TryGuardedCall(
-                "interactive machine extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
                 extension,
                 &reason) &&
             extension)
@@ -11866,15 +11850,6 @@ static ArkKiosk* GetArkKioskExtensionFromEntity(IEntity* entity)
         return static_cast<ArkKiosk*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "kiosk extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkKiosk"); },
-            extension,
-            &reason) && extension)
-    {
-        return static_cast<ArkKiosk*>(extension);
-    }
     return nullptr;
 }
 
@@ -12061,13 +12036,6 @@ static ArkGenericElevatorKiosk* GetArkGenericElevatorKioskExtensionFromEntity(IE
             &reason) && extension)
         return static_cast<ArkGenericElevatorKiosk*>(extension);
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "elevator kiosk extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkGenericElevatorKiosk"); },
-            extension,
-            &reason) && extension)
-        return static_cast<ArkGenericElevatorKiosk*>(extension);
     return nullptr;
 }
 
@@ -12241,15 +12209,6 @@ static ArkWorkstationScreen* GetArkWorkstationScreenExtensionFromEntity(IEntity*
         return static_cast<ArkWorkstationScreen*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "workstation extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkWorkstationScreen"); },
-            extension,
-            &reason) && extension)
-    {
-        return static_cast<ArkWorkstationScreen*>(extension);
-    }
     return nullptr;
 }
 
@@ -12435,16 +12394,6 @@ static ArkFabricator* GetArkFabricatorExtensionFromEntity(IEntity* entity)
         return static_cast<ArkFabricator*>(extension);
     }
 
-    extension = nullptr;
-    if (TryGuardedCall(
-            "fabricator extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkFabricator"); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkFabricator*>(extension);
-    }
     return nullptr;
 }
 
@@ -12634,17 +12583,6 @@ static ArkOperatorDispenser* GetArkOperatorDispenserExtensionFromEntity(IEntity*
         TryGuardedCall(
             "operator dispenser extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkOperatorDispenser*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "operator dispenser extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkOperatorDispenser"); },
             extension,
             &reason) &&
         extension)
@@ -13395,12 +13333,32 @@ static CArkProjectile* ArkProjectile_SpawnProjectile_Hook(
             uint64_t ownerArchetypeId = 0;
             if (const IEntityArchetype* ownerArchetype = ownerEntity->GetArchetype())
                 ownerArchetypeId = ownerArchetype->GetId();
+            EntityId turretTargetId = INVALID_ENTITYID;
+            ArkTurret* turretPtr = nullptr;
+            if (TryGuardedCall(
+                    "turret fire event GetArkTurret",
+                    [ownerEntity]() { return EntityUtils::GetArkTurret(ownerEntity); },
+                    turretPtr,
+                    nullptr) &&
+                turretPtr)
+            {
+                EntityId rawTarget = 0;
+                if (TryGuardedCall(
+                        "turret fire event m_targetEntityId",
+                        [turretPtr]() { return turretPtr->m_fsm.m_targetEntityId; },
+                        rawTarget,
+                        nullptr) &&
+                    rawTarget != 0)
+                {
+                    turretTargetId = rawTarget;
+                }
+            }
             gMod->QueueLocalTurretFireEventForHook(
                 static_cast<EntityId>(ownerId),
                 ownerArchetypeId,
                 position,
                 direction,
-                INVALID_ENTITYID,
+                turretTargetId,
                 "CArkProjectile::SpawnProjectile turret_owner");
         }
     }
@@ -13541,6 +13499,72 @@ static void ArkTurret_StopPickupMode_Hook(ArkTurret* turret)
     QueueTurretStateAfterNativeTransition(turret, "ArkTurret::StopPickupMode");
 }
 
+static bool CaptureGooDestroySnapshot(
+    EntityId projectileId,
+    CArkProjectileGoo* goo,
+    ModMain::GooSpawnContext& out)
+{
+    out = ModMain::GooSpawnContext();
+    bool hasPosition = false;
+    bool hasGuid = false;
+    if (projectileId != INVALID_ENTITYID && projectileId != 0 && gEnv && gEnv->pEntitySystem)
+    {
+        if (IEntity* gooEntity = gEnv->pEntitySystem->GetEntity(projectileId))
+        {
+            uint64_t guid = 0;
+            if (TryGuardedCall("goo destroy pre-capture guid", [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); }, guid, nullptr) &&
+                guid != 0)
+            {
+                out.sourceGuid = guid;
+                hasGuid = true;
+            }
+            Vec3 entityPos(ZERO);
+            if (TryGuardedCall("goo destroy pre-capture pos", [gooEntity]() -> Vec3 { return gooEntity->GetWorldPos(); }, entityPos, nullptr) &&
+                IsFiniteVec3Trace(entityPos) &&
+                entityPos.GetLengthSquared() > 0.0001f)
+            {
+                out.position = entityPos;
+                hasPosition = true;
+            }
+            Vec3 entityDir(0.0f, 1.0f, 0.0f);
+            if (TryGuardedCall("goo destroy pre-capture dir", [gooEntity]() -> Vec3 { return gooEntity->GetWorldRotation().GetColumn1(); }, entityDir, nullptr) &&
+                IsFiniteVec3Trace(entityDir) &&
+                entityDir.GetLengthSquared() > 0.0001f)
+            {
+                out.direction = entityDir;
+            }
+        }
+    }
+    if (!goo && projectileId != INVALID_ENTITYID && projectileId != 0)
+        goo = CArkProjectileGoo::GetProjectileGooFromEntityId(projectileId);
+    if (goo)
+    {
+        Vec3 finalPos(ZERO);
+        if (TryGuardedCall("goo destroy pre-capture finalPos", [goo]() -> Vec3 { return goo->m_finalPosition; }, finalPos, nullptr) &&
+            IsFiniteVec3Trace(finalPos) &&
+            finalPos.GetLengthSquared() > 0.0001f)
+        {
+            out.position = finalPos;
+            hasPosition = true;
+        }
+        Vec3 normal(0.0f, 1.0f, 0.0f);
+        if (TryGuardedCall("goo destroy pre-capture normal", [goo]() -> Vec3 { return goo->GetWorldInitialNormal(); }, normal, nullptr) &&
+            IsFiniteVec3Trace(normal) &&
+            normal.GetLengthSquared() > 0.0001f)
+        {
+            out.direction = normal;
+        }
+        float scale = 0.0f;
+        if (TryGuardedCall("goo destroy pre-capture scale", [goo]() -> float { return goo->m_currentScale; }, scale, nullptr) &&
+            std::isfinite(scale) &&
+            scale > 0.001f)
+        {
+            out.scale = scale;
+        }
+    }
+    return hasPosition || hasGuid;
+}
+
 static CArkProjectileGoo* ArkProjectileGoo_SpawnProjectileGoo_Hook(
     const CArkProjectileGoo::ArkGooSpawnParameters& params,
     const bool ammoIsPooled)
@@ -13567,14 +13591,30 @@ static CArkProjectileGoo* ArkProjectileGoo_SpawnProjectileGoo_Hook(
             ModMain::GooSpawnContext context;
             context.position = params.m_finalPoint;
             context.direction = params.m_spawnDirection;
+            context.scale = std::max(0.05f, params.m_spawnSize);
+            if (projectileId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            {
+                if (IEntity* gooEntity = gEnv->pEntitySystem->GetEntity(projectileId))
+                {
+                    TryGuardedCall(
+                        "goo spawn context guid",
+                        [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); },
+                        context.sourceGuid,
+                        nullptr);
+                }
+            }
             context.hitPhysicsId = params.m_hitPhysicsId;
             context.attachedPhysicsId = params.m_attachedPhysicsId;
             context.partId = params.m_partId;
             context.surfaceIndex = params.m_surfaceIndex;
             context.terrain = params.m_bTerrain;
+            gMod->ForgetSentLocalGooDestroySource(sourceProjectileId);
             gMod->RememberLocalGooSpawnContext(sourceProjectileId, context);
             if (params.m_projectileId != 0 && static_cast<EntityId>(params.m_projectileId) != sourceProjectileId)
+            {
+                gMod->ForgetSentLocalGooDestroySource(static_cast<EntityId>(params.m_projectileId));
                 gMod->RememberLocalGooSpawnContext(static_cast<EntityId>(params.m_projectileId), context);
+            }
         }
         if (goo &&
             IsValidGooSpawnParameters(params) &&
@@ -13819,6 +13859,31 @@ static void ArkProjectileGoo_SendOutMaxGooPackage_Hook(CArkProjectileGoo* goo, c
         return;
     }
 
+    if (IsFiniteVec3Trace(resultPosition) && resultPosition.GetLengthSquared() > 0.0001f)
+    {
+        ModMain::GooSpawnContext updatedContext = spawnContext;
+        updatedContext.position = resultPosition;
+        updatedContext.direction = resultDirection;
+        updatedContext.scale = resultScale > 0.0f ? resultScale : 1.0f;
+        updatedContext.hitPhysicsId = resultHitPhysicsId;
+        updatedContext.attachedPhysicsId = resultAttachedPhysicsId;
+        updatedContext.partId = resultPartId;
+        updatedContext.surfaceIndex = resultSurfaceIndex;
+        updatedContext.terrain = resultTerrain;
+        if (updatedContext.sourceGuid == 0 && gEnv && gEnv->pEntitySystem)
+        {
+            if (IEntity* gooEntity = gEnv->pEntitySystem->GetEntity(projectileId))
+            {
+                TryGuardedCall(
+                    "max goo context guid",
+                    [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); },
+                    updatedContext.sourceGuid,
+                    nullptr);
+            }
+        }
+        gMod->RememberLocalGooSpawnContext(projectileId, updatedContext);
+    }
+
     gMod->QueueLocalGooResultForHook(
         projectileId,
         INVALID_ENTITYID,
@@ -13861,6 +13926,8 @@ static void ArkProjectileGoo_StateUpdate_Hook(CArkProjectileGoo* goo, const SEnt
 static void ArkProjectileGoo_Destroy_Hook(CArkProjectileGoo* goo, const bool deleting, const bool destroyImmediate)
 {
     const EntityId projectileId = ResolveProjectileEntityId(goo, "goo Destroy GetEntity");
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(projectileId, goo, preCaptured);
     if (gMod)
     {
         std::string detail;
@@ -13888,9 +13955,13 @@ static void ArkProjectileGoo_Destroy_Hook(CArkProjectileGoo* goo, const bool del
                     detail.c_str());
             }
         }
-        else if (EnvFlagEnabled("COOP_GOO_DESTROY_FROM_PROJECTILE_DESTROY"))
+        else if (!deleting || EnvFlagEnabled("COOP_GOO_DESTROY_FROM_PROJECTILE_DESTROY"))
         {
-            gMod->QueueLocalGooDestroyForHook(projectileId, INVALID_ENTITYID, "Destroy before");
+            gMod->QueueLocalGooDestroyForHook(
+                projectileId,
+                INVALID_ENTITYID,
+                "Destroy before",
+                hasPreCaptured ? &preCaptured : nullptr);
         }
     }
     s_hookArkProjectileGooDestroy.InvokeOrig(goo, deleting, destroyImmediate);
@@ -13908,6 +13979,11 @@ static void ArkProjectileGoo_Destroy_Hook(CArkProjectileGoo* goo, const bool del
 static void ArkProjectileGoo_StartDestroy_Hook(CArkProjectileGoo* goo)
 {
     const EntityId projectileId = ResolveProjectileEntityId(goo, "goo StartDestroy GetEntity");
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(projectileId, goo, preCaptured);
+    bool wasAlreadyDestroying = false;
+    if (goo)
+        TryGuardedCall("goo StartDestroy read destroying", [goo]() -> bool { return goo->m_isDestroying; }, wasAlreadyDestroying, nullptr);
     if (gMod && GooProjectileTraceEnabled())
     {
         const std::string detail = BuildGooProjectileDetail(goo, "before");
@@ -13948,7 +14024,28 @@ static void ArkProjectileGoo_StartDestroy_Hook(CArkProjectileGoo* goo)
         }
         else
         {
-            gMod->QueueLocalGooDestroyForHook(projectileId, INVALID_ENTITYID, "StartDestroy after");
+            gMod->QueueLocalGooDestroyForHook(
+                projectileId,
+                INVALID_ENTITYID,
+                "StartDestroy after",
+                hasPreCaptured ? &preCaptured : nullptr);
+            if (!wasAlreadyDestroying &&
+                goo &&
+                gMod->IsTrackedRemoteGooEntity(projectileId) &&
+                gEnv &&
+                gEnv->pEntitySystem &&
+                gEnv->pEntitySystem->GetEntity(projectileId) != nullptr)
+            {
+                bool isDestroyingNow = false;
+                TryGuardedCall("goo StartDestroy remote destroying check", [goo]() -> bool { return goo->m_isDestroying; }, isDestroyingNow, nullptr);
+                if (isDestroyingNow)
+                {
+                    TryGuardedVoidCall(
+                        "remote goo local StartDestroy finish immediate",
+                        [goo]() { goo->Destroy(false, true); },
+                        nullptr);
+                }
+            }
         }
     }
 }
@@ -14065,7 +14162,12 @@ static void ArkProjectileGooPhysicsManager_AddGooOnDynamicEntity_Hook(
         "GooPhysics AddGooOnDynamicEntity after");
 }
 
-static void QueueGooDestroyFromNativeRemove(unsigned gooId, unsigned relatedEntityId, const char* stage, uint32_t flags)
+static void QueueGooDestroyFromNativeRemove(
+    unsigned gooId,
+    unsigned relatedEntityId,
+    const char* stage,
+    uint32_t flags,
+    const ModMain::GooSpawnContext* preCapturedContext = nullptr)
 {
     if (!gMod || gooId == 0 || gooId == INVALID_ENTITYID)
         return;
@@ -14105,7 +14207,8 @@ static void QueueGooDestroyFromNativeRemove(unsigned gooId, unsigned relatedEnti
     gMod->QueueLocalGooDestroyForHook(
         static_cast<EntityId>(gooId),
         static_cast<EntityId>(relatedEntityId),
-        stage && stage[0] ? stage : "Goo remove");
+        stage && stage[0] ? stage : "Goo remove",
+        preCapturedContext);
 }
 
 static void ArkProjectileGooPhysicsManager_RemoveGooOnDynamicEntity_Hook(
@@ -14114,6 +14217,8 @@ static void ArkProjectileGooPhysicsManager_RemoveGooOnDynamicEntity_Hook(
     const unsigned gooId,
     const bool updateListState)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkProjectileGooPhysicsManagerRemoveGooOnDynamicEntity.InvokeOrig(
         manager,
         dynamicEntityId,
@@ -14123,7 +14228,8 @@ static void ArkProjectileGooPhysicsManager_RemoveGooOnDynamicEntity_Hook(
         gooId,
         dynamicEntityId,
         "GooPhysics RemoveGooOnDynamicEntity after",
-        updateListState ? 1u : 0u);
+        updateListState ? 1u : 0u,
+        hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static void ArkProjectileGooPhysicsManager_RemoveStaticGoo_Hook(
@@ -14132,6 +14238,8 @@ static void ArkProjectileGooPhysicsManager_RemoveStaticGoo_Hook(
     const unsigned dynamicEntityId,
     const bool updateListState)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkProjectileGooPhysicsManagerRemoveStaticGoo.InvokeOrig(
         manager,
         gooId,
@@ -14141,7 +14249,8 @@ static void ArkProjectileGooPhysicsManager_RemoveStaticGoo_Hook(
         gooId,
         dynamicEntityId,
         "GooPhysics RemoveStaticGoo after",
-        updateListState ? 1u : 0u);
+        updateListState ? 1u : 0u,
+        hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static void ArkProjectileGooPhysicsManager_RemovePermStaticGoo_Hook(
@@ -14149,12 +14258,15 @@ static void ArkProjectileGooPhysicsManager_RemovePermStaticGoo_Hook(
     const unsigned gooId,
     const unsigned dynamicEntityId)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkProjectileGooPhysicsManagerRemovePermStaticGoo.InvokeOrig(manager, gooId, dynamicEntityId);
     QueueGooDestroyFromNativeRemove(
         gooId,
         dynamicEntityId,
         "GooPhysics RemovePermStaticGoo after",
-        0u);
+        0u,
+        hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static bool ArkProjectileGooPhysicsManager_RemoveTempStaticGoo_Hook(
@@ -14163,6 +14275,8 @@ static bool ArkProjectileGooPhysicsManager_RemoveTempStaticGoo_Hook(
     const unsigned dynamicEntityId,
     const bool deleteOverlappingGoo)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     const bool result = s_hookArkProjectileGooPhysicsManagerRemoveTempStaticGoo.InvokeOrig(
         manager,
         gooId,
@@ -14174,21 +14288,26 @@ static bool ArkProjectileGooPhysicsManager_RemoveTempStaticGoo_Hook(
             gooId,
             dynamicEntityId,
             "GooPhysics RemoveTempStaticGoo after",
-            deleteOverlappingGoo ? 1u : 0u);
+            deleteOverlappingGoo ? 1u : 0u,
+            hasPreCaptured ? &preCaptured : nullptr);
     }
     return result;
 }
 
 static void ArkGlooIslandNavLinkManager_Remove_Hook(CArkGlooIslandNavLinkManager* manager, const unsigned gooId)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkGlooIslandNavLinkManagerRemove.InvokeOrig(manager, gooId);
-    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Remove after", 0u);
+    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Remove after", 0u, hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static void ArkGlooIslandNavLinkManager_Break_Hook(CArkGlooIslandNavLinkManager* manager, const unsigned gooId)
 {
+    ModMain::GooSpawnContext preCaptured;
+    const bool hasPreCaptured = gMod && CaptureGooDestroySnapshot(static_cast<EntityId>(gooId), nullptr, preCaptured);
     s_hookArkGlooIslandNavLinkManagerBreak.InvokeOrig(manager, gooId);
-    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Break after", 0u);
+    QueueGooDestroyFromNativeRemove(gooId, INVALID_ENTITYID, "GlooIsland Break after", 0u, hasPreCaptured ? &preCaptured : nullptr);
 }
 
 static thread_local uint32_t s_playerGrenadeDetonationHookDepth = 0;
@@ -14600,6 +14719,51 @@ static void ArkElectricalBox_SetPowered_Hook(ArkElectricalBox* box, bool powered
             entity,
             before != box->m_bPowered,
             "ArkElectricalBox::SetPowered");
+    }
+}
+
+static void ArkElectricalBox_UpdateGooAccumulation_Hook(ArkElectricalBox* box, float delta)
+{
+    const float beforeGoo = (box && std::isfinite(box->m_gooAccumulation)) ? box->m_gooAccumulation : 0.0f;
+    s_hookArkElectricalBoxUpdateGooAccumulation.InvokeOrig(box, delta);
+    if (gMod && box)
+    {
+        const float afterGoo = std::isfinite(box->m_gooAccumulation) ? box->m_gooAccumulation : 0.0f;
+        const bool gooHit = delta > 0.0f && afterGoo > 0.0f &&
+            (beforeGoo <= 0.0f || (afterGoo - beforeGoo) >= 0.05f);
+        const bool gooDrainedToZero = beforeGoo > 0.0f && afterGoo <= 0.0f;
+        if (gooHit || gooDrainedToZero)
+        {
+            IEntity* entity = nullptr;
+            TryGuardedCall(
+                "ArkElectricalBox::UpdateGooAccumulation GetEntity",
+                [box]() { return box->GetEntity(); },
+                entity,
+                nullptr);
+            gMod->OnNativeElectricalBoxStateChanged(
+                entity,
+                true,
+                "ArkElectricalBox::UpdateGooAccumulation");
+        }
+    }
+}
+
+static void ArkElectricalBox_ClearGooAccumulation_Hook(ArkElectricalBox* box)
+{
+    const float beforeGoo = (box && std::isfinite(box->m_gooAccumulation)) ? box->m_gooAccumulation : 0.0f;
+    s_hookArkElectricalBoxClearGooAccumulation.InvokeOrig(box);
+    if (gMod && box && beforeGoo > 0.0f)
+    {
+        IEntity* entity = nullptr;
+        TryGuardedCall(
+            "ArkElectricalBox::ClearGooAccumulation GetEntity",
+            [box]() { return box->GetEntity(); },
+            entity,
+            nullptr);
+        gMod->OnNativeElectricalBoxStateChanged(
+            entity,
+            true,
+            "ArkElectricalBox::ClearGooAccumulation");
     }
 }
 
@@ -15750,6 +15914,31 @@ static bool ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook(ArkNpc* npc)
     return s_hookArkNpcPushIndefiniteRagdoll.InvokeOrig(npc);
 }
 
+static bool ArkNpcFsm_PushIndefiniteRagdoll_CoopAuthority_Hook(void* fsmPtr)
+{
+    if (gMod && IsLikelyRuntimeCppObject(fsmPtr))
+    {
+        uintptr_t ownerPtr = 0;
+        std::memcpy(&ownerPtr, reinterpret_cast<const uint8_t*>(fsmPtr) + 0x18, sizeof(ownerPtr));
+        void* npcPtr = reinterpret_cast<void*>(ownerPtr);
+        if (IsLikelyRuntimeCppObject(npcPtr) &&
+            gMod->ShouldBlockRemoteEnemyRagdoll(npcPtr, "ArkNpcFsm::PushIndefiniteRagdoll"))
+        {
+            return false;
+        }
+    }
+    return s_hookArkNpcFsmPushIndefiniteRagdoll.InvokeOrig(fsmPtr);
+}
+
+static bool ArkNpc_OnKnockdownHitReaction_CoopAuthority_Hook(
+    ArkNpc* npc,
+    const _smart_ptr<ArkNpcAnimAction>& pKnockdownAnim)
+{
+    if (gMod && gMod->ShouldBlockRemoteEnemyRagdoll(npc, "ArkNpc::OnKnockdownHitReaction"))
+        return false;
+    return s_hookArkNpcOnKnockdownHitReaction.InvokeOrig(npc, pKnockdownAnim);
+}
+
 static void ArkNpc_StartGlooEffects_Hook(ArkNpc* npc, bool skipSlow)
 {
     s_hookArkNpcStartGlooEffects.InvokeOrig(npc, skipSlow);
@@ -16035,103 +16224,148 @@ static void CEntitySystem_OnEntityEvent_TransitionListenerGuard_Hook(
     SEntityEvent& event)
 {
     const EntityId entityId = entity ? entity->m_nID : INVALID_ENTITYID;
-    if (gMod &&
-        gMod->IsRuntimeTransitionCleanupPrepared() &&
-        event.event == ENTITY_EVENT_DONE &&
+    if (event.event == ENTITY_EVENT_DONE &&
         entityId != INVALID_ENTITYID &&
-        entitySystem &&
-        entitySystem->m_eventListenerBeingProcessedRefCount == 0)
+        entitySystem)
     {
         // Entity proxies/components have already received DONE. Inventory
-        // listeners can invalidate themselves there while leaving their raw
-        // CEntitySystem registration behind; remove only those dead entries
-        // immediately before the native raw-listener loop dereferences them.
+        // listeners can invalidate themselves there or during level unload/reset
+        // while leaving their raw CEntitySystem registration behind; prune or
+        // null out dead entries immediately before the native raw-listener loop
+        // dereferences them.
         auto& listeners = entitySystem->m_eventListeners[ENTITY_EVENT_DONE];
         auto range = listeners.equal_range(entityId);
-        uint32_t pruned = 0;
-        static const std::array<std::uintptr_t, 4> purecallAddresses = []()
+        if (range.first != range.second)
         {
-            std::array<std::uintptr_t, 4> addresses{};
-            constexpr const char* modules[] = {
-                "vcruntime140.dll",
-                "ucrtbase.dll",
-                "msvcrt.dll",
-                "api-ms-win-crt-runtime-l1-1-0.dll",
-            };
-            for (size_t i = 0; i < addresses.size(); ++i)
+            const bool canErase = entitySystem->m_eventListenerBeingProcessedRefCount == 0;
+            uint32_t pruned = 0;
+            uint32_t nulled = 0;
+            static const std::array<std::uintptr_t, 4> purecallAddresses = []()
             {
-                const HMODULE runtime = GetModuleHandleA(modules[i]);
-                addresses[i] = reinterpret_cast<std::uintptr_t>(
-                    runtime ? GetProcAddress(runtime, "_purecall") : nullptr);
-            }
-            return addresses;
-        }();
-        for (auto it = range.first; it != range.second;)
-        {
-            IEntityEventListener* listener = it->second;
-            const void* vtableAddress = nullptr;
-            const void* callback = nullptr;
-            bool callable =
-                listener &&
-                IsLikelyRuntimeCppObject(listener) &&
-                TryReadRuntimeValue(
-                    reinterpret_cast<const void* const*>(listener),
-                    vtableAddress) &&
-                vtableAddress &&
-                TryReadRuntimeValue(
-                    reinterpret_cast<const void* const*>(vtableAddress) + 1,
-                    callback) &&
-                callback &&
-                CoopRuntimeGuards::IsExecutableRuntimePointer(callback);
-            if (callable)
-            {
-                const auto isKnownPurecall = [](const void* target)
-                {
-                    const auto address = reinterpret_cast<std::uintptr_t>(target);
-                    return address != 0 &&
-                        std::find(purecallAddresses.begin(), purecallAddresses.end(), address) !=
-                            purecallAddresses.end();
+                std::array<std::uintptr_t, 4> addresses{};
+                constexpr const char* modules[] = {
+                    "vcruntime140.dll",
+                    "ucrtbase.dll",
+                    "msvcrt.dll",
+                    "api-ms-win-crt-runtime-l1-1-0.dll",
                 };
-
-                bool purecallTarget = isKnownPurecall(callback);
-                uint16_t thunkOpcode = 0;
-                int32_t thunkDisplacement = 0;
-                if (!purecallTarget &&
-                    TryReadRuntimeValue(reinterpret_cast<const uint16_t*>(callback), thunkOpcode) &&
-                    thunkOpcode == 0x25ff &&
-                    TryReadRuntimeValue(
-                        reinterpret_cast<const int32_t*>(
-                            reinterpret_cast<const std::byte*>(callback) + sizeof(uint16_t)),
-                        thunkDisplacement))
+                for (size_t i = 0; i < addresses.size(); ++i)
                 {
-                    const auto* importSlot =
-                        reinterpret_cast<const std::byte*>(callback) + 6 + thunkDisplacement;
-                    const void* importTarget = nullptr;
-                    if (TryReadRuntimeValue(
-                            reinterpret_cast<const void* const*>(importSlot),
-                            importTarget))
+                    const HMODULE runtime = GetModuleHandleA(modules[i]);
+                    addresses[i] = reinterpret_cast<std::uintptr_t>(
+                        runtime ? GetProcAddress(runtime, "_purecall") : nullptr);
+                }
+                return addresses;
+            }();
+            const auto isKnownPurecall = [](const void* target)
+            {
+                const auto address = reinterpret_cast<std::uintptr_t>(target);
+                return address != 0 &&
+                    std::find(purecallAddresses.begin(), purecallAddresses.end(), address) !=
+                        purecallAddresses.end();
+            };
+            const auto resolvesToPurecall = [&](const void* entry)
+            {
+                const std::byte* cursor = reinterpret_cast<const std::byte*>(entry);
+                for (int hop = 0; hop <= 2; ++hop)
+                {
+                    if (!cursor || !CoopRuntimeGuards::IsExecutableRuntimePointer(cursor))
+                        return false;
+                    if (isKnownPurecall(cursor))
+                        return true;
+
+                    uint8_t opcode = 0;
+                    int32_t relDisp = 0;
+                    if (hop < 2 &&
+                        TryReadRuntimeValue(reinterpret_cast<const uint8_t*>(cursor), opcode) &&
+                        opcode == 0xE9 &&
+                        TryReadRuntimeValue(
+                            reinterpret_cast<const int32_t*>(cursor + 1),
+                            relDisp))
                     {
-                        purecallTarget = isKnownPurecall(importTarget);
+                        cursor = cursor + 5 + relDisp;
+                        continue;
+                    }
+
+                    uint16_t thunkOpcode = 0;
+                    int32_t thunkDisplacement = 0;
+                    if (TryReadRuntimeValue(reinterpret_cast<const uint16_t*>(cursor), thunkOpcode) &&
+                        thunkOpcode == 0x25ff &&
+                        TryReadRuntimeValue(
+                            reinterpret_cast<const int32_t*>(cursor + sizeof(uint16_t)),
+                            thunkDisplacement))
+                    {
+                        const auto* importSlot = cursor + 6 + thunkDisplacement;
+                        const void* importTarget = nullptr;
+                        if (TryReadRuntimeValue(
+                                reinterpret_cast<const void* const*>(importSlot),
+                                importTarget))
+                        {
+                            return isKnownPurecall(importTarget);
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            };
+            for (auto it = range.first; it != range.second;)
+            {
+                IEntityEventListener* listener = it->second;
+                if (!listener)
+                {
+                    if (canErase)
+                        it = listeners.erase(it);
+                    else
+                        ++it;
+                    continue;
+                }
+                const void* vtableAddress = nullptr;
+                const void* callback = nullptr;
+                bool callable =
+                    IsLikelyRuntimeCppObject(listener) &&
+                    TryReadRuntimeValue(
+                        reinterpret_cast<const void* const*>(listener),
+                        vtableAddress) &&
+                    vtableAddress &&
+                    TryReadRuntimeValue(
+                        reinterpret_cast<const void* const*>(vtableAddress) + 1,
+                        callback) &&
+                    callback &&
+                    CoopRuntimeGuards::IsExecutableRuntimePointer(callback);
+                if (callable)
+                    callable = !resolvesToPurecall(callback);
+                if (!callable)
+                {
+                    if (canErase)
+                    {
+                        it = listeners.erase(it);
+                        ++pruned;
+                    }
+                    else
+                    {
+                        // PreyDll.dll CEntitySystem::OnEntityEvent null-checks listener before dispatch.
+                        it->second = nullptr;
+                        ++nulled;
+                        ++it;
                     }
                 }
-                callable = !purecallTarget;
+                else
+                {
+                    ++it;
+                }
             }
-            if (!callable)
+            if (pruned != 0 || nulled != 0)
             {
-                it = listeners.erase(it);
-                ++pruned;
+                LogCoop(
+                    "pruned invalid native DONE listener before raw dispatch count=" +
+                    std::to_string(pruned) +
+                    " nulled=" +
+                    std::to_string(nulled) +
+                    " reentrant=" +
+                    std::to_string(canErase ? 0 : 1) +
+                    " entity=" +
+                    std::to_string(entityId));
             }
-            else
-            {
-                ++it;
-            }
-        }
-        if (pruned != 0)
-        {
-            LogCoop(
-                "pruned invalid native DONE listener before raw dispatch count=" +
-                std::to_string(pruned) +
-                " entity=" + std::to_string(entityId));
         }
     }
 
@@ -16215,6 +16449,41 @@ static void ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook(void* manage
     }
 
     s_hookArkNpcAbilityManagerUnregisterNpc.InvokeOrig(manager, npc);
+}
+
+static void ArkHashMapPostUpdate_12DA850_NullBucketGuard_Hook(
+    void* mapPtr,
+    uint64_t key,
+    void* arg3)
+{
+    if (gMod)
+        gMod->RecordArkHashMapNullBucketCheck();
+
+    void* bucket = nullptr;
+    std::string guardReason;
+    const bool lookupOk =
+        mapPtr &&
+        TryGuardedCall(
+            "ArkHashMap::FindBucket 0x12D8930 guard",
+            [mapPtr, key]()
+            {
+                return s_funcArkHashMapFindBucket_12D8930(mapPtr, key);
+            },
+            bucket,
+            &guardReason);
+    if (!lookupOk || !bucket)
+    {
+        if (gMod)
+        {
+            const char* reason = !mapPtr
+                ? "map_null"
+                : (!lookupOk ? guardReason.c_str() : "bucket_missing");
+            gMod->RecordSkippedArkHashMapNullBucket(mapPtr, key, arg3, reason);
+        }
+        return;
+    }
+
+    s_hookArkHashMapPostUpdate_12DA850.InvokeOrig(mapPtr, key, arg3);
 }
 
 static void CEntitySystem_DeleteEntity_LifecycleTrace_Hook(CEntitySystem* entitySystem, CEntity* entity)
@@ -16387,8 +16656,104 @@ static void ArkNpc_OnAnimatedMovementStop_SemanticTrace_Hook(ArkNpc* npc)
     s_hookArkNpcOnAnimatedMovementStopSemantic.InvokeOrig(npc);
 }
 
+static int ActionMovement_EvaluateMovementState_Hook(void* action)
+{
+    const int origState = s_hookActionMovementEvaluateState.InvokeOrig(action);
+    if (!action || !gMod)
+        return origState;
+
+    EntityId entityId = INVALID_ENTITYID;
+    CoopRuntimeGuards::TryGuardedVoidCall(
+        "CActionMovement EvaluateMovementState read entityId",
+        [action, &entityId]()
+        {
+            uintptr_t rootScopeAddr = 0;
+            std::memcpy(&rootScopeAddr, reinterpret_cast<const uint8_t*>(action) + 0x30, sizeof(rootScopeAddr));
+            if (rootScopeAddr <= 0x10000)
+                return;
+            void* const* scopeVtable = nullptr;
+            std::memcpy(&scopeVtable, reinterpret_cast<const void*>(rootScopeAddr), sizeof(scopeVtable));
+            if (!scopeVtable)
+                return;
+            void* getEntityIdRaw = nullptr;
+            std::memcpy(&getEntityIdRaw, &scopeVtable[9], sizeof(getEntityIdRaw)); // +0x48 GetEntityId()
+            if (!getEntityIdRaw)
+                return;
+            using GetEntityIdFn = EntityId (*)(void*);
+            entityId = reinterpret_cast<GetEntityIdFn>(getEntityIdRaw)(reinterpret_cast<void*>(rootScopeAddr));
+        },
+        nullptr);
+    if (entityId == INVALID_ENTITYID)
+        return origState;
+
+    return gMod->EvaluateRemoteEnemyMovementActionState(entityId, origState);
+}
+
+static void AnimatedCharacter_UpdateMotionParameters_Hook(void* animatedCharacter)
+{
+    if (!animatedCharacter || !gMod)
+    {
+        s_hookAnimatedCharacterUpdateMotionParams.InvokeOrig(animatedCharacter);
+        return;
+    }
+
+    IEntity* entity = nullptr;
+    double curFrameTime = 0.0;
+    uint8_t savedHasValid = 0;
+    float savedLocalLoc[7] = {};
+    bool readOk = false;
+    CoopRuntimeGuards::TryGuardedVoidCall(
+        "CAnimatedCharacter UpdateMotionParameters inspect",
+        [animatedCharacter, &entity, &curFrameTime, &savedHasValid, &savedLocalLoc, &readOk]()
+        {
+            auto* base = reinterpret_cast<const uint8_t*>(animatedCharacter);
+            std::memcpy(&entity, base + 0x38, sizeof(entity));
+            std::memcpy(&curFrameTime, base + 0x1d0, sizeof(curFrameTime));
+            std::memcpy(&savedHasValid, base + 0x5d8, sizeof(savedHasValid));
+            std::memcpy(savedLocalLoc, base + 0x298, sizeof(savedLocalLoc));
+            readOk = (entity != nullptr);
+        },
+        nullptr);
+
+    float localDx = 0.0f;
+    float localDy = 0.0f;
+    const float frameTime = std::clamp(static_cast<float>(curFrameTime), 0.001f, 0.1f);
+    if (readOk && gMod->TryPrepareRemoteEnemyMotionParams(entity, frameTime, localDx, localDy))
+    {
+        const float syntheticLoc[7] = {0.0f, 0.0f, 0.0f, 1.0f, localDx, localDy, 0.0f};
+        const uint8_t forceValid = 1;
+        CoopRuntimeGuards::TryGuardedVoidCall(
+            "CAnimatedCharacter UpdateMotionParameters inject remote motion",
+            [animatedCharacter, &syntheticLoc, forceValid]()
+            {
+                auto* base = reinterpret_cast<uint8_t*>(animatedCharacter);
+                std::memcpy(base + 0x298, syntheticLoc, sizeof(syntheticLoc));
+                std::memcpy(base + 0x5d8, &forceValid, sizeof(forceValid));
+            },
+            nullptr);
+        s_hookAnimatedCharacterUpdateMotionParams.InvokeOrig(animatedCharacter);
+        CoopRuntimeGuards::TryGuardedVoidCall(
+            "CAnimatedCharacter UpdateMotionParameters restore",
+            [animatedCharacter, &savedLocalLoc, savedHasValid]()
+            {
+                auto* base = reinterpret_cast<uint8_t*>(animatedCharacter);
+                std::memcpy(base + 0x298, savedLocalLoc, sizeof(savedLocalLoc));
+                std::memcpy(base + 0x5d8, &savedHasValid, sizeof(savedHasValid));
+            },
+            nullptr);
+        return;
+    }
+
+    s_hookAnimatedCharacterUpdateMotionParams.InvokeOrig(animatedCharacter);
+}
+
 static void ArkNpc_ShiftTelegraph_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::ShiftType shiftType)
 {
+    if (gMod && gMod->IsApplyingRemoteEnemyAbilityFxEvent())
+    {
+        s_hookArkNpcShiftTelegraphSemantic.InvokeOrig(npc, shiftType);
+        return;
+    }
     if (gMod && gMod->ShouldBlockRemoteDrivenEnemyIntent(
             npc,
             "ArkNpc::ShiftTelegraph",
@@ -16402,12 +16767,20 @@ static void ArkNpc_ShiftTelegraph_SemanticTrace_Hook(ArkNpc* npc, MovementStyle:
     }
 
     if (gMod)
+    {
         gMod->RecordNpcSemanticTrace("ArkNpc::ShiftTelegraph", npc, 0, INVALID_ENTITYID, static_cast<uint32_t>(shiftType), nullptr);
+        gMod->QueueLocalEnemyShiftEventForHook(npc, static_cast<int>(shiftType), CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph);
+    }
     s_hookArkNpcShiftTelegraphSemantic.InvokeOrig(npc, shiftType);
 }
 
 static void ArkNpc_ShiftBegin_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::ShiftType shiftType)
 {
+    if (gMod && gMod->IsApplyingRemoteEnemyAbilityFxEvent())
+    {
+        s_hookArkNpcShiftBeginSemantic.InvokeOrig(npc, shiftType);
+        return;
+    }
     if (gMod && gMod->ShouldBlockRemoteDrivenEnemyIntent(
             npc,
             "ArkNpc::ShiftBegin",
@@ -16422,14 +16795,37 @@ static void ArkNpc_ShiftBegin_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::Shi
 
     s_hookArkNpcShiftBeginSemantic.InvokeOrig(npc, shiftType);
     if (gMod)
+    {
         gMod->RecordNpcSemanticTrace("ArkNpc::ShiftBegin:after", npc, 0, INVALID_ENTITYID, static_cast<uint32_t>(shiftType), nullptr);
+        gMod->QueueLocalEnemyShiftEventForHook(npc, static_cast<int>(shiftType), CoopProtocol::kEnemyAbilityFxPhantomShiftBegin);
+    }
 }
 
 static void ArkNpc_ShiftEnd_SemanticTrace_Hook(ArkNpc* npc, MovementStyle::ShiftType shiftType)
 {
+    if (gMod && gMod->IsApplyingRemoteEnemyAbilityFxEvent())
+    {
+        s_hookArkNpcShiftEndSemantic.InvokeOrig(npc, shiftType);
+        return;
+    }
+    if (gMod && gMod->ShouldBlockRemoteDrivenEnemyIntent(
+            npc,
+            "ArkNpc::ShiftEnd",
+            0,
+            INVALID_ENTITYID,
+            CoopProtocol::kEnemyLocomotionFlagDashing |
+                CoopProtocol::kEnemyLocomotionFlagShifting |
+                CoopProtocol::kEnemyLocomotionFlagMannequinDriven))
+    {
+        return;
+    }
+
     s_hookArkNpcShiftEndSemantic.InvokeOrig(npc, shiftType);
     if (gMod)
+    {
         gMod->RecordNpcSemanticTrace("ArkNpc::ShiftEnd:after", npc, 0, INVALID_ENTITYID, static_cast<uint32_t>(shiftType), nullptr);
+        gMod->QueueLocalEnemyShiftEventForHook(npc, static_cast<int>(shiftType), CoopProtocol::kEnemyAbilityFxPhantomShiftEnd);
+    }
 }
 
 static thread_local unsigned s_npcMimicRequestDepth = 0;
@@ -18564,6 +18960,9 @@ static bool CryAction_SaveGame_Hook(
 
 static ELoadGameResult CryAction_LoadGame_Hook(CCryAction* action, const char* path, bool quick, bool ignoreDelay)
 {
+    if (gMod && gMod->ShouldBlockCryActionLoadGame(path))
+        return eLGR_Failed;
+
     if (gMod)
         gMod->OnCryActionLoadGameRequested(path, quick, ignoreDelay);
 
@@ -20037,10 +20436,23 @@ static void ArkInventory_OnExternalInventoryUIClose_Hook(ArkInventory* inventory
         gMod->OnSharedStorageClosed(inventory, "ArkInventory::OnExternalInventoryUIClose");
 }
 
+static void ArkPDAComponent_OpenExternalInventory_Hook(ArkPDAComponent* pda, ArkInventory* inventory)
+{
+    if (gMod && pda && inventory &&
+        gMod->ShouldDeferSharedStorageOpenFromPda(pda, inventory, "ArkPDAComponent::OpenExternalInventory"))
+    {
+        return;
+    }
+    s_hookArkPDAOpenExternalInventory.InvokeOrig(pda, inventory);
+}
+
 static void ArkExternalInventoryUI_Open_Hook(CArkExternalInventoryUI* ui, ArkInventory& inventory)
 {
     if (gMod && gMod->ShouldDeferSharedStorageOpen(ui, &inventory, "CArkExternalInventoryUI::Open"))
+    {
+        gMod->RestoreOrphanedExternalInventoryMenuIfNeeded("CArkExternalInventoryUI::Open deferred");
         return;
+    }
     s_hookArkExternalInventoryOpen.InvokeOrig(ui, inventory);
 }
 
@@ -26616,7 +27028,21 @@ static void ArkLauncherMenu_SetMainMenuMode_Hook(ArkLauncherMenu* menu, const ch
 {
     s_hookArkLauncherMenuSetMainMenuMode.InvokeOrig(menu, highlightId);
     if (gMod)
+    {
+        gMod->SetLauncherMenuInstance(menu);
         gMod->AddMultiplayerToNativeMainMenu(menu);
+    }
+}
+
+static void ArkLauncherMenu_OnMainMenuHighlight_Hook(
+    ArkLauncherMenu* menu,
+    IUIElement* sender,
+    const SUIEventDesc& event,
+    const SUIArguments& args)
+{
+    if (gMod && gMod->ShouldBlockNativeLauncherInput())
+        return;
+    s_hookArkLauncherMenuOnMainMenuHighlight.InvokeOrig(menu, sender, event, args);
 }
 
 static void ArkLauncherMenu_OnMainMenuSelect_Hook(
@@ -26625,12 +27051,30 @@ static void ArkLauncherMenu_OnMainMenuSelect_Hook(
     const SUIEventDesc& event,
     const SUIArguments& args)
 {
+    if (gMod)
+        gMod->SetLauncherMenuInstance(menu);
+    if (gMod && gMod->ShouldBlockNativeLauncherInput())
+        return;
     if (gMod && ReadFirstUiStringArgument(args) == "Multiplayer")
     {
         gMod->OpenMultiplayerFromNativeMainMenu();
         return;
     }
     s_hookArkLauncherMenuOnMainMenuSelect.InvokeOrig(menu, sender, event, args);
+}
+
+static void ArkLauncherMenu_OnOptionMenuClose_Hook(ArkLauncherMenu* menu)
+{
+    s_hookArkLauncherMenuOnOptionMenuClose.InvokeOrig(menu);
+    if (gMod)
+        gMod->OnNativeLauncherOptionMenuClosed();
+}
+
+static void ArkLauncherMenu_OnUnload_Hook(ArkLauncherMenu* menu, IUIElement* sender)
+{
+    if (gMod)
+        gMod->ClearLauncherMenuInstance(menu);
+    s_hookArkLauncherMenuOnUnload.InvokeOrig(menu, sender);
 }
 
 static bool ArkLauncherMenu_OnInputEvent_Hook(ArkLauncherMenu* menu, const SInputEvent& event)
@@ -26650,6 +27094,48 @@ static bool ArkLauncherMenu_OnAction_Hook(
     if (gMod && gMod->ShouldBlockNativeLauncherInput())
         return true;
     return s_hookArkLauncherMenuOnAction.InvokeOrig(menu, action, activationMode, value, event);
+}
+
+static void ArkUiCallStringStringBool_Hook(
+    IUIElement* const uiElement,
+    const char* const funcName,
+    const char* const arg1,
+    const char* const arg2,
+    bool arg3)
+{
+    if (s_inClientPauseShowMenu &&
+        funcName && std::strcmp(funcName, "pauseAddButton") == 0 &&
+        arg1 && (std::strcmp(arg1, "QuickLoad") == 0 || std::strcmp(arg1, "Load") == 0))
+    {
+        return;
+    }
+    s_hookArkUiCallStringStringBool.InvokeOrig(uiElement, funcName, arg1, arg2, arg3);
+}
+
+static void ArkPauseMenu_ShowMenu_Hook(ArkPauseMenu* menu)
+{
+    const bool hideClientLoads = gMod && gMod->ShouldBlockClientManualSaveLoad();
+    struct ScopedFlag
+    {
+        bool previous;
+        explicit ScopedFlag(bool next) : previous(s_inClientPauseShowMenu) { s_inClientPauseShowMenu = next; }
+        ~ScopedFlag() { s_inClientPauseShowMenu = previous; }
+    } scoped(hideClientLoads);
+
+    s_hookArkPauseMenuShowMenu.InvokeOrig(menu);
+
+    if (hideClientLoads && menu)
+    {
+        menu->m_bLoadAvailable = false;
+        if (!menu->m_bCanSave && menu->m_pUIElement)
+        {
+            if (IFlashPlayer* player = menu->m_pUIElement->GetFlashPlayer())
+            {
+                const SFlashVarValue focusArgs[] = {SFlashVarValue("Resume")};
+                player->Invoke("pause.highlightID", focusArgs, std::size(focusArgs));
+            }
+        }
+    }
 }
 
 static void ArkPauseMenu_SetMode_Hook(ArkPauseMenu* menu, ArkPauseMenu::EArkPauseMode mode)
@@ -26679,12 +27165,45 @@ static void ArkPauseMenu_OnPauseSelect_Hook(
     const SUIEventDesc& event,
     const SUIArguments& args)
 {
-    if (gMod && ReadFirstUiStringArgument(args) == "Multiplayer")
+    const std::string selected = ReadFirstUiStringArgument(args);
+    if (gMod && selected == "Multiplayer")
     {
         gMod->OpenMultiplayerFromNativePauseMenu();
         return;
     }
+    if (gMod && gMod->ShouldBlockClientManualSaveLoad() &&
+        (selected == "QuickLoad" || selected == "Load"))
+    {
+        gMod->NotifyClientManualLoadBlocked(
+            "LOAD DISABLED FOR CLIENT IN COOP",
+            ("blocked client pause menu select=" + selected).c_str());
+        return;
+    }
     s_hookArkPauseMenuOnPauseSelect.InvokeOrig(menu, sender, event, args);
+}
+
+static void ArkPauseMenu_OpenSaveLoadMenu_Hook(ArkPauseMenu* menu, bool save)
+{
+    if (!save && gMod && gMod->ShouldBlockClientManualSaveLoad())
+    {
+        gMod->NotifyClientManualLoadBlocked(
+            "LOAD DISABLED FOR CLIENT IN COOP",
+            "blocked client pause menu OpenSaveLoadMenu(load)");
+        return;
+    }
+    s_hookArkPauseMenuOpenSaveLoadMenu.InvokeOrig(menu, save);
+}
+
+static void ArkPauseMenu_OnConfirmQuickLoad_Hook(ArkPauseMenu* menu)
+{
+    if (gMod && gMod->ShouldBlockClientManualSaveLoad())
+    {
+        gMod->NotifyClientManualLoadBlocked(
+            "QUICK LOAD DISABLED FOR CLIENT IN COOP",
+            "blocked client pause menu OnConfirmQuickLoad");
+        return;
+    }
+    s_hookArkPauseMenuOnConfirmQuickLoad.InvokeOrig(menu);
 }
 
 static bool ArkPauseMenu_OnInputEvent_Hook(ArkPauseMenu* menu, const SInputEvent& event)
@@ -27983,12 +28502,20 @@ void ModMain::ResetRuntimeWorldRefsForLoad(const char* reason)
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
     m_localDownedAttentionObjectDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedSavedPsiPowers = false;
     m_proxyDownedSideEffectsDisabled = false;
     m_remoteProxySlotVisualsDisabled = false;
@@ -28018,6 +28545,7 @@ void ModMain::ResetRuntimeWorldRefsForLoad(const char* reason)
     m_uiDebugStatus = "reset for load";
     m_postFxDebugStatus = "reset for load";
     m_runtimeExtractor.ResetRuntimeRefs(reason);
+    ResetBreakableGlassSyncState();
     m_lastRuntimeCleanupLevelName.clear();
     m_lastRuntimeCleanupRemoteUsername.clear();
     m_lastRuntimeCleanupRemoteAccountToken = 0;
@@ -28256,6 +28784,11 @@ void ModMain::BeginCoopLoadGuard(const char* reason)
         m_dataVaultReleaseEpoch = 0;
         m_dataVaultReleaseActivatedLocally = false;
     }
+    if (!reason || std::strcmp(reason, "LEVEL_UNLOAD") != 0)
+    {
+        m_hostInNativeMainMenu = false;
+        m_clientReturningToHostMainMenu = false;
+    }
     const bool wasActive = m_saveLoadGuardActive;
     if (!wasActive)
     {
@@ -28277,6 +28810,8 @@ void ModMain::BeginCoopLoadGuard(const char* reason)
     }
     SetTransitionPhase("load_guard_begin_enter", reason);
     m_saveLoadGuardActive = true;
+    if (m_showMultiplayerUi)
+        CloseMultiplayerUi("load guard begin");
     m_waitingForPostLoadContinue = false;
     m_pendingPostLoadResync = true;
     m_postLoadInteractiveSeconds = 0.0f;
@@ -28481,6 +29016,11 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     m_postLoadWaitReason = "-";
     if (!loadFailed)
     {
+        m_hostInNativeMainMenu = false;
+        m_clientReturningToHostMainMenu = false;
+    }
+    if (!loadFailed)
+    {
         if (hostWorldLoadComplete)
             m_localWorldEpoch = m_pendingHostWorldEpoch;
         else if (arkLevelTransitionComplete)
@@ -28526,6 +29066,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
         // previously loaded save into the new host/save scope.
         m_areaStateJournal.Reset();
         m_areaObjectJournal.Reset();
+        ResetHostLiveShadowAreaJournalIfScopeChanged(m_localWorldEpoch, CurrentHostSaveKeyHash());
         m_appliedAreaObjectEventIds.clear();
         m_areaObjectRevision = 0;
         m_pendingAreaOverlayApply = false;
@@ -28604,6 +29145,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
         SetTransitionPhase("client_bridge_cleanup", arkLevelTransitionComplete ? "area transition complete" : "load failed");
         CleanupClientCoopLevelStateBridge(arkLevelTransitionComplete ? "post-load area transition complete" : "post-load failed");
     }
+    m_clientTransitionSavedLevelStem.clear();
 
     if (hostWorldLoadComplete)
     {
@@ -28645,7 +29187,7 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     }
     else if (!loadFailed &&
         m_networkMode == CoopNetworkMode::Host &&
-        m_pendingHostSaveLoadBroadcastAfterLoad)
+        (m_pendingHostSaveLoadBroadcastAfterLoad || m_hostManualLoadPreloadTransferStarted))
     {
         SetTransitionPhase("host_save_load_broadcast", reason);
         if (m_hasRemoteEndpoint)
@@ -28659,9 +29201,13 @@ void ModMain::EndCoopLoadGuard(const char* reason)
                 m_lastWorldSyncEvent = "confirmed parallel host load complete";
                 m_hostManualLoadPreloadTransferStarted = false;
                 m_pendingHostSaveLoadBroadcastAfterLoad = false;
+                m_hostLoadAwaitingFullReloadContinuation = false;
+                m_hostLoadPendingFullReloadPath.clear();
             }
             else
             {
+                m_hostLoadAwaitingFullReloadContinuation = false;
+                m_hostLoadPendingFullReloadPath.clear();
                 m_hasPendingHostWorldOffer = true;
                 m_worldSyncRequestAccumulator = kWorldSyncRequestSeconds;
                 m_hostPlayerStatePreloadSent = false;
@@ -28706,6 +29252,8 @@ void ModMain::EndCoopLoadGuard(const char* reason)
     {
         m_pendingHostSaveLoadBroadcastAfterLoad = false;
         m_hostManualLoadPreloadTransferStarted = false;
+        m_hostLoadAwaitingFullReloadContinuation = false;
+        m_hostLoadPendingFullReloadPath.clear();
     }
 
     m_arkLevelTransitionLoadActive = false;
@@ -28760,6 +29308,43 @@ void ModMain::EndCoopLoadGuard(const char* reason)
 
     if (!loadFailed)
     {
+        if (m_networkMode == CoopNetworkMode::Host && !arkLevelTransitionComplete)
+        {
+            const std::string resumedLevel = NormalizeLevelName(GetCurrentLevelName());
+            if (!resumedLevel.empty() && resumedLevel != "unknown")
+            {
+                bool waitingForPeerHandoff = false;
+                for (auto& entry : m_remotePeers)
+                {
+                    RemotePeerSession& peer = entry.second;
+                    if (peer.areaLeaseActive &&
+                        IsKnownSameLevel(peer.areaLeaseLevelName, resumedLevel))
+                    {
+                        peer.areaLeaseAwaitingHandoffSnapshot = true;
+                        peer.areaLeaseHandoffWaitSeconds = 15.0f;
+                        if (entry.first == m_activeRemotePeerToken)
+                        {
+                            m_areaLeaseAwaitingHandoffSnapshot = true;
+                            m_areaLeaseHandoffWaitSeconds = 15.0f;
+                        }
+                        waitingForPeerHandoff = true;
+                    }
+                }
+                if (waitingForPeerHandoff)
+                {
+                    LogCoop(
+                        "host resumed from continue; awaiting client area authority handoff level=" +
+                        resumedLevel);
+                }
+                else if (m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(resumedLevel))
+                {
+                    FlushHostLiveShadowAreaJournalForLevel(
+                        resumedLevel,
+                        "host resumed after client authority disconnect",
+                        true);
+                }
+            }
+        }
         if (EnvFlagEnabled("COOP_DISABLE_AREA_JOURNAL_TRANSFER") ||
             EnvFlagEnabled("COOP_DISABLE_POST_LOAD_AREA_TRANSFER"))
         {
@@ -32249,6 +32834,28 @@ void ModMain::OnCryActionLoadGameRequested(const char* path, bool quick, bool ig
 
     ++m_loadGameHookCalls;
     m_lastSaveLoadPath = path && path[0] ? path : "-";
+    if (m_networkMode != CoopNetworkMode::Client &&
+        !m_arkLevelTransitionLoadActive &&
+        !m_lastSaveLoadPath.empty() &&
+        m_lastSaveLoadPath != "-")
+    {
+        SyncArkCampaignSlotFromSavePath(m_lastSaveLoadPath, "CCryAction::LoadGame");
+    }
+    const bool isFullReloadContinuation =
+        m_networkMode == CoopNetworkMode::Host &&
+        m_hostLoadAwaitingFullReloadContinuation &&
+        m_saveLoadGuardActive &&
+        !m_arkLevelTransitionLoadActive &&
+        !m_lastSaveLoadPath.empty() &&
+        m_lastSaveLoadPath != "-" &&
+        m_lastSaveLoadPath == m_hostLoadPendingFullReloadPath;
+    m_hostLoadAwaitingFullReloadContinuation = false;
+    m_hostLoadPendingFullReloadPath.clear();
+    if (isFullReloadContinuation)
+    {
+        LogCoop("continuing full host save reload after eLGR_CantQuick_NeedFullLoad; preserving active timeline and preload");
+        return;
+    }
     if (!m_arkLevelTransitionLoadActive)
     {
         m_pendingHostInventoryLoadPath = m_lastSaveLoadPath;
@@ -32269,18 +32876,14 @@ void ModMain::OnCryActionLoadGameRequested(const char* path, bool quick, bool ig
         SetCurrentHostSaveStateKey(BuildHostSaveStateKey(m_lastSaveLoadPath), false);
         if (!m_arkLevelTransitionLoadActive && m_networkMode == CoopNetworkMode::Host)
             OpenHostPlayerStateTimeline(m_lastSaveLoadPath, true);
-        const std::string lowerPath = ToLowerAscii(m_lastSaveLoadPath);
-        const bool looksLikeSaveFile =
-            lowerPath.find("savegames") != std::string::npos ||
-            lowerPath.find(".csf") != std::string::npos ||
-            lowerPath.find("autosave") != std::string::npos ||
-            lowerPath.find("quicksave") != std::string::npos ||
-            lowerPath.find("manual") != std::string::npos;
+        const bool hasSaveTarget =
+            !m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-";
         m_pendingHostSaveLoadBroadcastAfterLoad =
             m_networkMode == CoopNetworkMode::Host &&
             m_hasRemoteEndpoint &&
             !m_arkLevelTransitionLoadActive &&
-            looksLikeSaveFile;
+            hasSaveTarget;
     }
     SaveLocalPlayerSidecar("before native load");
     m_playerSidecarInventoryNativeRestoreReady = false;
@@ -32300,8 +32903,23 @@ void ModMain::OnCryActionLoadGameFinished(const char* path, int result)
         m_lastSaveLoadPath = path;
 
     m_lastSaveLoadEvent = "LoadGame returned " + std::to_string(result);
-    if (result != eLGR_Ok && result != eLGR_Streaming)
+    if (result == eLGR_CantQuick_NeedFullLoad)
     {
+        if (m_networkMode == CoopNetworkMode::Host &&
+            !m_arkLevelTransitionLoadActive &&
+            !m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-")
+        {
+            m_hostLoadAwaitingFullReloadContinuation = true;
+            m_hostLoadPendingFullReloadPath = m_lastSaveLoadPath;
+        }
+        LogCoop("LoadGame requested full reload (eLGR_CantQuick_NeedFullLoad); keeping host load guard and peer preload active");
+        return;
+    }
+    if (result != eLGR_Ok && result != eLGR_Streaming && result != eLGR_CantQuick_NeedFullLoad)
+    {
+        m_hostLoadAwaitingFullReloadContinuation = false;
+        m_hostLoadPendingFullReloadPath.clear();
         if (m_networkMode == CoopNetworkMode::Host && m_hostManualLoadPreloadTransferStarted)
         {
             CoopProtocol::SaveTransferPacket abortPacket = {};
@@ -32437,6 +33055,7 @@ void ModMain::ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t t
     m_activeClientCoopSaveSlotDirectory = CoopFilesystem::ToUtf8(slotDirectory);
     m_activeClientCoopLevelStateDirectory = CoopFilesystem::ToUtf8(tempDirectory);
     m_activeClientCoopSaveTransferId = transferId;
+    m_clientTransitionSavedLevelStem.clear();
     if (!m_clientCoopArkTempBridgeNeedsCleanup)
     {
         m_clientCoopArkTempBridgeActive = false;
@@ -32461,10 +33080,12 @@ bool ModMain::SeedClientCoopLevelStateFromSaveSlot(const char* reason)
         return false;
     }
 
+    const std::filesystem::path coopTempDirectory = CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory);
+
     CoopDirectoryCopySummary summary;
     if (!CopyRegularFilesFlat(
             CoopFilesystem::FromUtf8(m_activeClientCoopSaveSlotDirectory),
-            CoopFilesystem::FromUtf8(m_activeClientCoopLevelStateDirectory),
+            coopTempDirectory,
             true,
             false,
             summary))
@@ -32503,6 +33124,68 @@ int ModMain::GetArkSaveLoadCampaignSlotSafe(ArkSaveLoadSystem* saveLoadSystem, c
     return 0;
 }
 
+bool ModMain::SyncArkCampaignSlotFromSavePath(const std::string& savePath, const char* reason)
+{
+    int parsedSlot = -1;
+    if (!CoopSaveLevelStatePolicy::TryParseCampaignSlotFromSavePath(savePath, parsedSlot))
+        return false;
+
+    IGameFramework* framework = nullptr;
+    std::string guardReason;
+    if (!gEnv || !gEnv->pGame ||
+        !TryGuardedCall(
+            "campaign slot sync IGame::GetIGameFramework",
+            []() { return gEnv->pGame->GetIGameFramework(); },
+            framework,
+            &guardReason) ||
+        !IsLikelyRuntimeCppObject(framework))
+    {
+        return false;
+    }
+
+    IArkSaveLoadSystem* saveLoadSystem = nullptr;
+    if (!TryGuardedCall(
+            "campaign slot sync IGameFramework::GetArkSaveLoadSystem",
+            [framework]() { return &framework->GetArkSaveLoadSystem(); },
+            saveLoadSystem,
+            &guardReason) ||
+        !IsLikelyRuntimeCppObject(saveLoadSystem))
+    {
+        return false;
+    }
+
+    int currentSlot = -1;
+    if (!TryGuardedCall(
+            "campaign slot sync IArkSaveLoadSystem::GetCampaignSlot",
+            [saveLoadSystem]() { return saveLoadSystem->GetCampaignSlot(); },
+            currentSlot,
+            &guardReason))
+    {
+        return false;
+    }
+
+    if (currentSlot == parsedSlot)
+        return true;
+
+    if (!TryGuardedVoidCall(
+            "campaign slot sync IArkSaveLoadSystem::SetCampaignSlot",
+            [saveLoadSystem, parsedSlot]() { saveLoadSystem->SetCampaignSlot(parsedSlot); },
+            &guardReason))
+    {
+        LogCoop("failed to sync ArkSaveLoadSystem campaign slot " +
+            std::to_string(currentSlot) + "->" + std::to_string(parsedSlot) +
+            " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+            " guard=" + guardReason);
+        return false;
+    }
+
+    LogCoop("synced ArkSaveLoadSystem campaign slot " +
+        std::to_string(currentSlot) + "->" + std::to_string(parsedSlot) +
+        " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+        " path=" + savePath);
+    return true;
+}
+
 bool ModMain::PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSystem, const char* reason)
 {
     if (m_networkMode != CoopNetworkMode::Client || m_activeClientCoopLevelStateDirectory.empty())
@@ -32534,12 +33217,22 @@ bool ModMain::PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSyste
         return true;
     }
 
+    const uint32_t pruned = PruneCoopLevelStateSideFiles(arkTempDirectory, m_clientTransitionSavedLevelStem);
+
     CoopDirectoryCopySummary summary;
-    if (!CopyRegularFilesFlat(coopTempDirectory, arkTempDirectory, true, true, summary))
+    if (!CopyRegularFilesFlat(
+            coopTempDirectory,
+            arkTempDirectory,
+            true,
+            true,
+            summary,
+            m_clientTransitionSavedLevelStem))
     {
         ++m_clientLevelStateBridgeFailures;
         m_lastClientLevelStateBridgeEvent =
             "prepare failed reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+            " pruned=" + std::to_string(pruned) +
+            " preserved=" + (m_clientTransitionSavedLevelStem.empty() ? std::string("-") : m_clientTransitionSavedLevelStem) +
             " " + summary.detail;
         LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
         return false;
@@ -32561,6 +33254,8 @@ bool ModMain::PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSyste
     m_lastClientLevelStateBridgeEvent =
         "prepared ark temp slot=" + std::to_string(campaignSlot) +
         " reason=" + (reason && reason[0] ? std::string(reason) : std::string("unknown")) +
+        " pruned=" + std::to_string(pruned) +
+        " preserved=" + (m_clientTransitionSavedLevelStem.empty() ? std::string("-") : m_clientTransitionSavedLevelStem) +
         " " + summary.detail;
     LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
     return true;
@@ -32653,6 +33348,7 @@ void ModMain::CleanupClientCoopLevelStateBridge(const char* reason)
     m_clientCoopArkTempBridgeActive = false;
     m_clientCoopArkTempBridgeNeedsCleanup = false;
     m_clientCoopArkTempBridgePath.clear();
+    m_clientTransitionSavedLevelStem.clear();
     LogCoop("client levelstate bridge " + m_lastClientLevelStateBridgeEvent);
 }
 
@@ -32827,7 +33523,8 @@ void ModMain::OnFlashUILoadtimeUpdate(float frameTime)
         const float loadGuardFrameTime = std::max(frameTime, 0.1f);
         TickLoadControlNetwork(loadGuardFrameTime);
         TickCoopLoadGuard(loadGuardFrameTime, false);
-        m_runtimeExtractor.TickControlOnly(loadGuardFrameTime);
+        if (IsOnMainThread())
+            m_runtimeExtractor.TickControlOnly(loadGuardFrameTime);
     }
 
     m_flashLoadtimeUpdateSeconds += std::max(frameTime, 0.1f);
@@ -32852,7 +33549,8 @@ void ModMain::OnFlashUILoadtimeRender()
         constexpr float kLoadingRenderPumpFrameTime = 0.1f;
         TickLoadControlNetwork(kLoadingRenderPumpFrameTime);
         TickCoopLoadGuard(kLoadingRenderPumpFrameTime, false);
-        m_runtimeExtractor.TickControlOnly(kLoadingRenderPumpFrameTime);
+        if (IsOnMainThread())
+            m_runtimeExtractor.TickControlOnly(kLoadingRenderPumpFrameTime);
     }
 }
 
@@ -33069,6 +33767,31 @@ void ModMain::RecordSkippedArkNpcAbilityOwnerUnregister(
         << " checks=" << m_arkNpcAbilityOwnerRemovalGuardChecks
         << " manager=" << PointerHex(manager)
         << " npc=" << PointerHex(npc)
+        << " reason=" << (reason && reason[0] ? reason : "unknown");
+    m_lastArkNpcAbilityOwnerRemovalGuardEvent = out.str();
+    LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
+}
+
+void ModMain::RecordArkHashMapNullBucketCheck()
+{
+    ++m_arkHashMapNullBucketGuardChecks;
+}
+
+void ModMain::RecordSkippedArkHashMapNullBucket(
+    const void* mapPtr,
+    uint64_t key,
+    const void* arg3,
+    const char* reason)
+{
+    ++m_arkHashMapNullBucketGuardSkips;
+    std::ostringstream out;
+    out
+        << "skipped ArkHashMapPostUpdate 0x12DA850 null bucket"
+        << " count=" << m_arkHashMapNullBucketGuardSkips
+        << " checks=" << m_arkHashMapNullBucketGuardChecks
+        << " map=" << PointerHex(mapPtr)
+        << " key=0x" << std::hex << std::uppercase << key
+        << " arg3=" << PointerHex(arg3)
         << " reason=" << (reason && reason[0] ? reason : "unknown");
     m_lastArkNpcAbilityOwnerRemovalGuardEvent = out.str();
     LogCoop(m_lastArkNpcAbilityOwnerRemovalGuardEvent);
@@ -33718,12 +34441,6 @@ void ModMain::RegisterCoopRenderListener()
     if (m_coopRenderListenerRegistered)
         return;
 
-    if (!EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME"))
-    {
-        m_uiDebugStatus = "coop render listener disabled: using main update hud draw";
-        return;
-    }
-
     m_coopRenderListener.SetOwner(this);
     if (!gCL || !gCL->pRender)
     {
@@ -33733,7 +34450,9 @@ void ModMain::RegisterCoopRenderListener()
 
     gCL->pRender->AddListener(&m_coopRenderListener);
     m_coopRenderListenerRegistered = true;
-    m_uiDebugStatus = "coop render listener registered";
+    m_uiDebugStatus = EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME")
+        ? "coop render listener registered (3d nametags + nullui)"
+        : "coop render listener registered (3d nametags)";
 }
 
 void ModMain::UnregisterCoopRenderListener()
@@ -33750,6 +34469,9 @@ void ModMain::UnregisterCoopRenderListener()
 
 void ModMain::OnCoopRenderEndFrame()
 {
+    if (!EnvFlagEnabled("COOP_ENABLE_NULLUI_RENDER_END_FRAME"))
+        return;
+
     CoopPtrHygiene::Tick();
     ++m_coopRenderEndFrameCalls;
 
@@ -33947,13 +34669,20 @@ void ModMain::InitHooks()
     s_hookArkPlayerHealthForceKill.SetHookFunc(&ArkPlayerHealth_ForceKill_Hook);
     s_hookArkPlayerInputOnAction.SetHookFunc(&ArkPlayerInput_OnAction_Hook);
     s_hookArkLauncherMenuSetMainMenuMode.SetHookFunc(&ArkLauncherMenu_SetMainMenuMode_Hook);
+    s_hookArkLauncherMenuOnMainMenuHighlight.SetHookFunc(&ArkLauncherMenu_OnMainMenuHighlight_Hook);
     s_hookArkLauncherMenuOnMainMenuSelect.SetHookFunc(&ArkLauncherMenu_OnMainMenuSelect_Hook);
+    s_hookArkLauncherMenuOnOptionMenuClose.SetHookFunc(&ArkLauncherMenu_OnOptionMenuClose_Hook);
+    s_hookArkLauncherMenuOnUnload.SetHookFunc(&ArkLauncherMenu_OnUnload_Hook);
     s_hookArkLauncherMenuOnInputEvent.SetHookFunc(&ArkLauncherMenu_OnInputEvent_Hook);
     s_hookArkLauncherMenuOnAction.SetHookFunc(&ArkLauncherMenu_OnAction_Hook);
     s_hookArkPauseMenuOnPauseSelect.SetHookFunc(&ArkPauseMenu_OnPauseSelect_Hook);
+    s_hookArkPauseMenuOpenSaveLoadMenu.SetHookFunc(&ArkPauseMenu_OpenSaveLoadMenu_Hook);
+    s_hookArkPauseMenuOnConfirmQuickLoad.SetHookFunc(&ArkPauseMenu_OnConfirmQuickLoad_Hook);
     s_hookArkPauseMenuOnInputEvent.SetHookFunc(&ArkPauseMenu_OnInputEvent_Hook);
     s_hookArkPauseMenuOnAction.SetHookFunc(&ArkPauseMenu_OnAction_Hook);
     s_hookArkPauseMenuSetMode.SetHookFunc(&ArkPauseMenu_SetMode_Hook);
+    s_hookArkPauseMenuShowMenu.SetHookFunc(&ArkPauseMenu_ShowMenu_Hook);
+    s_hookArkUiCallStringStringBool.SetHookFunc(&ArkUiCallStringStringBool_Hook);
     if (!disableStoryEventHooks)
     {
         s_hookArkKeyCardComponentCollect.SetHookFunc(&ArkKeyCardComponent_Collect_Hook);
@@ -34116,6 +34845,7 @@ void ModMain::InitHooks()
         s_hookArkInventoryPlayOpenAnimation.SetHookFunc(&ArkInventory_PlayOpenAnimation_Hook);
         s_hookArkInventoryPlayCloseAnimation.SetHookFunc(&ArkInventory_PlayCloseAnimation_Hook);
         s_hookArkInventoryOnExternalInventoryUIClose.SetHookFunc(&ArkInventory_OnExternalInventoryUIClose_Hook);
+        s_hookArkPDAOpenExternalInventory.SetHookFunc(&ArkPDAComponent_OpenExternalInventory_Hook);
         s_hookArkExternalInventoryOpen.SetHookFunc(&ArkExternalInventoryUI_Open_Hook);
         s_hookArkExternalInventoryOnTransferItem.SetHookFunc(&ArkExternalInventoryUI_OnTransferItem_Hook);
     }
@@ -34220,6 +34950,8 @@ void ModMain::InitHooks()
         s_hookArkAreaHazardStart.SetHookFunc(&ArkAreaHazard_Start_Hook);
         s_hookArkAreaHazardClear.SetHookFunc(&ArkAreaHazard_Clear_Hook);
         s_hookArkElectricalBoxSetPowered.SetHookFunc(&ArkElectricalBox_SetPowered_Hook);
+        s_hookArkElectricalBoxUpdateGooAccumulation.SetHookFunc(&ArkElectricalBox_UpdateGooAccumulation_Hook);
+        s_hookArkElectricalBoxClearGooAccumulation.SetHookFunc(&ArkElectricalBox_ClearGooAccumulation_Hook);
         s_hookArkRepairableSetBroken.SetHookFunc(&ArkRepairable_SetBroken_Hook);
         s_hookArkRepairableUpdate.SetHookFunc(&ArkRepairable_Update_Hook);
         s_hookArkRepairableLiteSetBroken.SetHookFunc(&ArkRepairableLite_SetBroken_Hook);
@@ -34268,6 +35000,8 @@ void ModMain::InitHooks()
         s_hookArkNpcShiftTelegraphSemantic.SetHookFunc(&ArkNpc_ShiftTelegraph_SemanticTrace_Hook);
         s_hookArkNpcShiftBeginSemantic.SetHookFunc(&ArkNpc_ShiftBegin_SemanticTrace_Hook);
         s_hookArkNpcShiftEndSemantic.SetHookFunc(&ArkNpc_ShiftEnd_SemanticTrace_Hook);
+        s_hookActionMovementEvaluateState.SetHookFunc(&ActionMovement_EvaluateMovementState_Hook);
+        s_hookAnimatedCharacterUpdateMotionParams.SetHookFunc(&AnimatedCharacter_UpdateMotionParameters_Hook);
         s_hookArkNpcMimicEntitySemantic.SetHookFunc(&ArkNpc_MimicEntity_SemanticTrace_Hook);
         s_hookArkNpcMimicAndReplaceEntitySemantic.SetHookFunc(&ArkNpc_MimicAndReplaceEntity_SemanticTrace_Hook);
         s_hookArkNpcEndMimicrySemantic.SetHookFunc(&ArkNpc_EndMimicry_SemanticTrace_Hook);
@@ -34322,6 +35056,8 @@ void ModMain::InitHooks()
     {
         s_hookArkNpcRagdoll.SetHookFunc(&ArkNpc_Ragdoll_CoopAuthority_Hook);
         s_hookArkNpcPushIndefiniteRagdoll.SetHookFunc(&ArkNpc_PushIndefiniteRagdoll_CoopAuthority_Hook);
+        s_hookArkNpcFsmPushIndefiniteRagdoll.SetHookFunc(&ArkNpcFsm_PushIndefiniteRagdoll_CoopAuthority_Hook);
+        s_hookArkNpcOnKnockdownHitReaction.SetHookFunc(&ArkNpc_OnKnockdownHitReaction_CoopAuthority_Hook);
         s_hookArkNpcStartGlooEffects.SetHookFunc(&ArkNpc_StartGlooEffects_Hook);
         s_hookArkNpcStopGlooEffects.SetHookFunc(&ArkNpc_StopGlooEffects_Hook);
         s_hookArkNpcOnGlooFrozen.SetHookFunc(&ArkNpc_OnGlooFrozen_Hook);
@@ -34353,6 +35089,8 @@ void ModMain::InitHooks()
             &ArkNpcAbilityManager_RemoveAbility_TransitionGuard_Hook);
         s_hookArkNpcAbilityManagerUnregisterNpc.SetHookFunc(
             &ArkNpcAbilityManager_UnregisterNpc_TransitionGuard_Hook);
+        s_hookArkHashMapPostUpdate_12DA850.SetHookFunc(
+            &ArkHashMapPostUpdate_12DA850_NullBucketGuard_Hook);
     }
     if (!EnvFlagEnabled("COOP_DISABLE_NPC_MANNEQUIN_TRACE"))
     {
@@ -34399,6 +35137,7 @@ void ModMain::InitHooks()
 void ModMain::InitSystem(const ModInitInfo& initInfo, ModDllInfo& dllInfo)
 {
     BaseClass::InitSystem(initInfo, dllInfo);
+    m_mainThreadId.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
     CoopPtrHygiene::Initialize();
     LoadPersistentConfig();
     InstallCrashExceptionHandler();
@@ -34449,6 +35188,25 @@ void ModMain::ShutdownSystem(bool isHotUnloading)
 //---------------------------------------------------------------------------------
 void ModMain::AddMultiplayerToNativeMainMenu(ArkLauncherMenu* menu)
 {
+    if (!IsGameReady())
+    {
+        ClearLoadGuardOnMainMenuReached("native main menu reached");
+        if (m_networkMode == CoopNetworkMode::Host && !m_hostInNativeMainMenu)
+        {
+            m_hostInNativeMainMenu = true;
+            if (m_areaLeaseActive)
+                ReleaseActiveAreaLease("host returned to main menu");
+            for (auto& entry : m_remotePeers)
+            {
+                entry.second.areaLeaseActive = false;
+                entry.second.areaLeaseLocalReady = false;
+                entry.second.areaLeasePeerReady = false;
+                entry.second.areaLeaseAwaitingHandoffSnapshot = false;
+            }
+            LogCoop("host returned to main menu; signaling clients to return to session lobby");
+        }
+    }
+
     if (!menu || !menu->m_pUIElement)
         return;
 
@@ -34542,7 +35300,7 @@ void ModMain::OpenMultiplayerFromNativePauseMenu()
     m_showMultiplayerUi = true;
     m_multiplayerOpenedFromNativeMainMenu = false;
     m_multiplayerOpenedFromNativePauseMenu = true;
-    m_multiplayerUiTab = m_networkMode == CoopNetworkMode::Off ? 0 : 3;
+    m_multiplayerUiTab = m_networkMode == CoopNetworkMode::Off ? 0 : 4;
     m_multiplayerUiFocusPrimaryOnOpen = true;
     ArmMultiplayerUiInputGuard();
     m_multiplayerRestoreChairloaderGuiOnClose = false;
@@ -34557,12 +35315,198 @@ void ModMain::OpenMultiplayerFromNativePauseMenu()
 
 bool ModMain::ShouldBlockNativeLauncherInput() const
 {
-    return m_showMultiplayerUi && m_multiplayerOpenedFromNativeMainMenu;
+    const bool multiplayerUiVisible = m_showMultiplayerUi &&
+        (m_multiplayerOpenedFromNativeMainMenu ||
+            m_multiplayerOpenedFromNativePauseMenu ||
+            (gCL && gCL->gui && gCL->gui->IsEnabled()));
+    return (!m_multiplayerInNativeOptions) &&
+        (multiplayerUiVisible || m_joinOverlayActive) &&
+        !IsGameReady();
+}
+
+void ModMain::SetLauncherMenuInstance(ArkLauncherMenu* menu)
+{
+    if (menu)
+        m_launcherMenu = menu;
+}
+
+void ModMain::ClearLauncherMenuInstance(ArkLauncherMenu* menu)
+{
+    if (m_launcherMenu == menu)
+        m_launcherMenu = nullptr;
+}
+
+void ModMain::SetNativeOptionMenuInstance(ArkUIOptionMenu* menu)
+{
+    if (menu)
+        m_nativeOptionMenu = menu;
+}
+
+void ModMain::ClearLoadGuardOnMainMenuReached(const char* reason)
+{
+    if (IsGameReady())
+        return;
+
+    const bool hadGuardOrReturn = m_saveLoadGuardActive || m_clientReturningToHostMainMenu;
+    m_saveLoadGuardActive = false;
+    m_waitingForPostLoadContinue = false;
+    m_pendingPostLoadResync = false;
+    m_hostManualLoadPreloadTransferStarted = false;
+    m_pendingHostSaveLoadBroadcastAfterLoad = false;
+    m_arkLevelTransitionLoadActive = false;
+    m_clientParallelHostLoadActive = false;
+    m_clientReturningToHostMainMenu = false;
+    m_localLevelName = "unknown";
+    m_localLevelId = 0;
+    if (hadGuardOrReturn)
+    {
+        LogCoop(
+            std::string("cleared load guard on main menu reached: ") +
+            (reason && reason[0] ? reason : "main menu"));
+    }
+}
+
+void ModMain::ReturnClientToHostMainMenuLobby(const char* reason)
+{
+    if (m_networkMode != CoopNetworkMode::Client ||
+        !IsGameReady() ||
+        m_saveLoadGuardActive ||
+        m_clientReturningToHostMainMenu)
+    {
+        return;
+    }
+
+    m_clientReturningToHostMainMenu = true;
+    m_areaLeaseActive = false;
+    m_clientAreaAuthorityActive = false;
+    m_areaLeaseLocalReady = false;
+    m_areaLeasePeerReady = false;
+    m_areaLeaseAwaitingHandoffSnapshot = false;
+    CloseMultiplayerUi("returning to host main menu lobby");
+    QueueCoopHudFeedback("HOST RETURNED TO MAIN MENU", 4.0f);
+    LogCoop(
+        std::string("host returned to main menu; unloading client back to pre-join session lobby reason=") +
+        (reason && reason[0] ? reason : "host main menu"));
+    std::string guardReason;
+    TryGuardedVoidCall(
+        "client return to host main menu",
+        []()
+        {
+            ArkPauseMenu::FOnConfirmExitShell(nullptr);
+        },
+        &guardReason);
+    if (!guardReason.empty())
+    {
+        LogCoop("client return to host main menu failed: " + guardReason);
+        m_clientReturningToHostMainMenu = false;
+    }
+}
+
+bool ModMain::IsClientWaitingInHostMainMenuLobby() const
+{
+    if (m_networkMode != CoopNetworkMode::Client ||
+        !m_hasRemoteSession ||
+        IsGameReady() ||
+        m_sessionGameplayReady ||
+        m_clientParallelHostLoadActive ||
+        m_saveTransferReceiving ||
+        m_saveTransferSnapshotPending ||
+        m_saveLoadGuardActive ||
+        m_pendingHostWorldLoadAfterPlayerState ||
+        m_pendingReceivedPlayerStateApply ||
+        m_playerStateTransferReceiving)
+    {
+        return false;
+    }
+
+    const auto hostIt = m_sessionHostAccountToken != 0
+        ? m_remotePeers.find(m_sessionHostAccountToken)
+        : m_remotePeers.begin();
+    if (hostIt == m_remotePeers.end())
+        return false;
+
+    return (hostIt->second.sessionFlags & CoopProtocol::kSessionFlagWorldReady) == 0;
+}
+
+bool ModMain::OpenNativeOptionsFromMultiplayerUi()
+{
+    if (IsGameReady() || !m_launcherMenu)
+        return false;
+
+    ArkUIOptionMenu* optionMenu = m_nativeOptionMenu;
+    if (!optionMenu && g_pGame && g_pGame->GetUI())
+    {
+        if (IUIGameEventSystem* system = g_pGame->GetUI()->GetUIEventSystem("ArkUIOptionMenu"))
+            optionMenu = static_cast<ArkUIOptionMenu*>(system);
+        else if (IUIGameEventSystem* system2 = g_pGame->GetUI()->GetUIEventSystem("OptionMenu"))
+            optionMenu = static_cast<ArkUIOptionMenu*>(system2);
+        if (optionMenu)
+            m_nativeOptionMenu = optionMenu;
+    }
+    if (!optionMenu)
+        return false;
+
+    m_multiplayerInNativeOptions = true;
+    m_showMultiplayerUi = false;
+    m_launcherMenu->SetMode(ArkLauncherMenu::EArkShellMode::hidden);
+    optionMenu->Show(m_launcherMenu);
+    return true;
+}
+
+void ModMain::OnNativeLauncherOptionMenuClosed()
+{
+    if (!m_multiplayerInNativeOptions)
+        return;
+
+    m_multiplayerInNativeOptions = false;
+    m_showMultiplayerUi = true;
+    m_multiplayerOpenedFromNativeMainMenu = true;
+    m_multiplayerOpenedFromNativePauseMenu = false;
+    ArmMultiplayerUiInputGuard();
+    if (IsClientWaitingInHostMainMenuLobby())
+        m_multiplayerUiTab = 4;
 }
 
 bool ModMain::ShouldBlockNativePauseInput() const
 {
     return m_showMultiplayerUi && m_multiplayerOpenedFromNativePauseMenu;
+}
+
+bool ModMain::ShouldBlockClientManualSaveLoad() const
+{
+    return m_networkMode == CoopNetworkMode::Client;
+}
+
+void ModMain::NotifyClientManualLoadBlocked(const char* message, const char* logReason)
+{
+    if (logReason && logReason[0])
+        LogCoop(logReason);
+    if (message && message[0])
+        QueueCoopHudFeedback(message, 3.0f);
+}
+
+bool ModMain::ShouldBlockCryActionLoadGame(const char* path)
+{
+    if (m_networkMode != CoopNetworkMode::Client)
+        return false;
+
+    if (m_allowAuthorizedClientLoadGame || m_arkLevelTransitionLoadActive)
+        return false;
+
+    const std::string requestedPath = path && path[0] ? path : "";
+    if (m_pendingHostWorldEpoch != 0 && !requestedPath.empty())
+    {
+        if ((!m_pendingHostWorldSavePath.empty() && requestedPath == m_pendingHostWorldSavePath) ||
+            (!m_saveTransferReceivePath.empty() && requestedPath == m_saveTransferReceivePath))
+        {
+            return false;
+        }
+    }
+
+    NotifyClientManualLoadBlocked(
+        "LOAD DISABLED FOR CLIENT IN COOP",
+        ("blocked manual client LoadGame path=" + (requestedPath.empty() ? std::string("-") : requestedPath)).c_str());
+    return true;
 }
 
 bool ModMain::ShouldSuppressDefocusedNativePauseMenu() const
@@ -34594,6 +35538,8 @@ bool ModMain::HandleFocusedNativePauseMultiplayerInput(const SInputEvent& event)
 void ModMain::CloseMultiplayerUi(const char* reason)
 {
     m_showMultiplayerUi = false;
+    m_multiplayerInNativeOptions = false;
+    m_wasClientWaitingInHostMainMenuLobby = false;
     m_multiplayerOpenedFromNativeMainMenu = false;
     m_multiplayerOpenedFromNativePauseMenu = false;
     m_nativePauseMultiplayerFocused = false;
@@ -36430,6 +37376,13 @@ void ModMain::OnArkSaveLoadSaveCurrentLevelState(ArkSaveLoadSystem* saveLoadSyst
         }
     }
 
+    if (!beforeOriginal && m_networkMode == CoopNetworkMode::Client && transitionActive)
+    {
+        const std::string savedStem = CoopSaveLevelStatePolicy::ExtractLevelStateStemFromLevelName(levelName);
+        if (!savedStem.empty())
+            m_clientTransitionSavedLevelStem = savedStem;
+    }
+
     if (!beforeOriginal && m_networkMode != CoopNetworkMode::Off && transitionActive)
         PrepareCoopRuntimeEntitiesForLevelTransition("after SaveCurrentLevelState");
 
@@ -37886,8 +38839,17 @@ void ModMain::OnArkSaveLoadSerializePersistentStateHook(
 //---------------------------------------------------------------------------------
 // Main Update Loop
 //---------------------------------------------------------------------------------
+void ModMain::UpdateBeforePhysics(unsigned updateFlags)
+{
+    (void)updateFlags;
+    m_mainThreadId.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
+    DrainPendingRemoteBreakableGlassImpacts();
+}
+
 void ModMain::MainUpdate(unsigned updateFlags)
 {
+    m_mainThreadId.store(static_cast<uint32_t>(GetCurrentThreadId()), std::memory_order_relaxed);
+    DrainPendingMainThreadLoadGame();
     const float frameTime = gEnv && gEnv->pTimer ? gEnv->pTimer->GetFrameTime() : 0.0f;
     const float realFrameTime = gEnv && gEnv->pTimer ? gEnv->pTimer->GetRealFrameTime() : frameTime;
     ProcessSharedDropDeliveryRecoveryFault();
@@ -37987,6 +38949,43 @@ void ModMain::MainUpdate(unsigned updateFlags)
         m_multiplayerKickRequestedToken = 0;
         KickRemotePeer(accountToken);
     }
+    if (IsClientWaitingInHostMainMenuLobby() && !m_multiplayerInNativeOptions && !m_showMultiplayerUi)
+    {
+        m_showMultiplayerUi = true;
+        m_multiplayerOpenedFromNativeMainMenu = !IsGameReady();
+        m_multiplayerOpenedFromNativePauseMenu = false;
+        m_multiplayerUiTab = 4;
+        ArmMultiplayerUiInputGuard();
+    }
+    if (m_networkMode == CoopNetworkMode::Client &&
+        IsGameReady() &&
+        !m_saveLoadGuardActive &&
+        !m_clientReturningToHostMainMenu &&
+        !m_clientParallelHostLoadActive &&
+        !m_pendingHostWorldLoadAfterPlayerState &&
+        m_hasRemoteSession)
+    {
+        const auto hostIt = m_sessionHostAccountToken != 0
+            ? m_remotePeers.find(m_sessionHostAccountToken)
+            : std::find_if(
+                m_remotePeers.begin(),
+                m_remotePeers.end(),
+                [](const auto& entry)
+                {
+                    return (entry.second.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0;
+                });
+        if (hostIt != m_remotePeers.end() &&
+            (hostIt->second.sessionFlags & CoopProtocol::kSessionFlagHostInMainMenu) != 0)
+        {
+            ReturnClientToHostMainMenuLobby("host session flag");
+        }
+    }
+    if (m_showMultiplayerUi &&
+        m_multiplayerOpenedFromNativeMainMenu &&
+        (IsGameReady() || m_saveLoadGuardActive))
+    {
+        CloseMultiplayerUi("entered game from main menu");
+    }
     if (m_multiplayerRestartRequired &&
         !m_sharedDropDeliveryRecoveryRequired &&
         m_networkMode == CoopNetworkMode::Off &&
@@ -38054,6 +39053,7 @@ void ModMain::MainUpdate(unsigned updateFlags)
     }
     if (m_saveLoadGuardActive)
     {
+        m_wasSaveLoadGuardActiveForCameraNormalize = true;
         const bool traceLoadGuard = EnvFlagEnabled("COOP_TRACE_MAIN_LOAD_GUARD");
         const float loadGuardFrameTime = std::max(frameTime, 0.1f);
         TickLoadControlNetwork(loadGuardFrameTime);
@@ -38094,6 +39094,24 @@ void ModMain::MainUpdate(unsigned updateFlags)
     }
     EnforceClientPlayerStateApplyInvariant("main update before player sidecar");
     TickPlayerSidecar(frameTime);
+    if (m_wasSaveLoadGuardActiveForCameraNormalize && !m_saveLoadGuardActive)
+        m_postLoadUprightCameraGraceSeconds = 2.5f;
+    m_wasSaveLoadGuardActiveForCameraNormalize = m_saveLoadGuardActive;
+    if (m_wasWaitingForPostLoadContinueForCameraNormalize && !m_waitingForPostLoadContinue)
+        m_postLoadUprightCameraGraceSeconds = 2.5f;
+    m_wasWaitingForPostLoadContinueForCameraNormalize = m_waitingForPostLoadContinue;
+    if (IsGameReady() && !m_saveLoadGuardActive && !m_waitingForPostLoadContinue)
+    {
+        if (m_postLoadUprightCameraGraceSeconds > 0.0f)
+        {
+            m_postLoadUprightCameraGraceSeconds = std::max(0.0f, m_postLoadUprightCameraGraceSeconds - std::max(0.0f, realFrameTime));
+            NormalizeGroundedLocalPlayerOrientation("post_load_grace", true);
+        }
+        else
+        {
+            NormalizeGroundedLocalPlayerOrientation("grounded_roll_guard", false);
+        }
+    }
     if (m_pendingPostJoinModalCleanup &&
         m_networkMode == CoopNetworkMode::Client &&
         !m_saveLoadGuardActive &&
@@ -39113,13 +40131,18 @@ void ModMain::LoadPersistentConfig()
     m_hostAddress = data.lastAddress;
     m_networkPort = data.networkPort;
     m_serverName = data.serverName;
+    m_serverDescription = data.serverDescription;
     m_maxSessionPlayers = data.maxPlayers;
     m_serverLanVisible = data.lanVisible;
+    m_onlineCoopAccepted = data.onlineCoopAccepted;
+    m_hostOnlineCoopNet = data.hostOnlineLobby;
+    m_hostOnlinePublic = data.hostOnlinePublic;
     m_serverAccessMode = data.serverAccessMode;
     m_serverPassword = data.serverPassword;
     m_serverAllowlist = data.serverAllowlist;
     m_showRemoteNameplate = data.showRemoteNameplate;
     m_showCoopHudOverlay = data.showCoopHud;
+    m_censorRoomCode = data.censorRoomCode;
     m_networkStatus =
         "identity ready token=" + Hex64(GetLocalAccountToken()) +
         " strategy=" + data.accountStrategy +
@@ -39137,13 +40160,18 @@ bool ModMain::SavePersistentConfig(const char* reason)
     data.lastAddress = m_hostAddress;
     data.networkPort = static_cast<uint16_t>(std::clamp(m_networkPort, 1, 65535));
     data.serverName = m_serverName;
+    data.serverDescription = m_serverDescription;
     data.maxPlayers = static_cast<uint16_t>(std::clamp(m_maxSessionPlayers, 2, 16));
     data.lanVisible = m_serverLanVisible;
+    data.onlineCoopAccepted = m_onlineCoopAccepted;
+    data.hostOnlineLobby = m_hostOnlineCoopNet;
+    data.hostOnlinePublic = m_hostOnlinePublic;
     data.serverAccessMode = static_cast<uint16_t>(std::clamp(m_serverAccessMode, 0, 3));
     data.serverPassword = m_serverPassword;
     data.serverAllowlist = m_serverAllowlist;
     data.showRemoteNameplate = m_showRemoteNameplate;
     data.showCoopHud = m_showCoopHudOverlay;
+    data.censorRoomCode = m_censorRoomCode;
     const bool saved = m_identityConfig.Save();
     if (!saved)
     {
@@ -39261,11 +40289,21 @@ void ModMain::CloseServerBrowserSocket()
 
 void ModMain::RefreshServerBrowser()
 {
+    RefreshCoopNetBrowser(false);
     if (!EnsureServerBrowserSocket())
     {
         m_networkStatus = "server browser socket failed";
         return;
     }
+
+    m_serverBrowserEntries.erase(
+        std::remove_if(
+            m_serverBrowserEntries.begin(),
+            m_serverBrowserEntries.end(),
+            [](const ServerBrowserEntry& entry) { return !entry.isCoopNetOnline; }),
+        m_serverBrowserEntries.end());
+    if (m_selectedServerIndex >= static_cast<int>(m_serverBrowserEntries.size()))
+        m_selectedServerIndex = -1;
 
     CoopProtocol::ServerQueryPacket packet = {};
     packet.sequence = CoopSerialSequence::Advance(m_controlSequence);
@@ -39300,8 +40338,13 @@ void ModMain::HandleServerAdvertisement(
     const CoopProtocol::ServerAdvertisementPacket& packet,
     uint32_t fromAddress)
 {
-    if (packet.nonce != m_serverBrowserNonce || packet.gamePort == 0 || packet.hostAccountToken == 0)
+    if (packet.nonce != m_serverBrowserNonce ||
+        packet.gamePort == 0 ||
+        packet.hostAccountToken == 0 ||
+        (packet.flags & CoopProtocol::kServerAdvertisementLanVisible) == 0)
+    {
         return;
+    }
     const float now = GetNowSeconds();
     auto it = std::find_if(
         m_serverBrowserEntries.begin(),
@@ -39335,6 +40378,7 @@ void ModMain::HandleServerAdvertisement(
 
 void ModMain::TickServerBrowser()
 {
+    TickCoopNetBrowser();
     if (m_serverBrowserSocket == kInvalidNetworkSocket)
         return;
     for (int index = 0; index < 64; ++index)
@@ -39368,15 +40412,31 @@ void ModMain::TickServerBrowser()
     }
 
     const float now = GetNowSeconds();
+    for (ServerBrowserEntry& entry : m_serverBrowserEntries)
+    {
+        if (!entry.isCoopNetOnline && entry.favorite &&
+            entry.lastSeenTime >= 0.0f && now - entry.lastSeenTime > 15.0f)
+        {
+            entry.lastSeenTime = -1.0f;
+            entry.hostAccountToken = 0;
+            entry.playerCount = 0;
+            entry.maxPlayers = 0;
+            entry.pingMs = -1;
+            entry.levelName = "offline";
+            entry.passworded = false;
+        }
+    }
     m_serverBrowserEntries.erase(
         std::remove_if(
             m_serverBrowserEntries.begin(),
             m_serverBrowserEntries.end(),
             [now](const ServerBrowserEntry& entry)
             {
-                return entry.lastSeenTime >= 0.0f && now - entry.lastSeenTime > 15.0f && !entry.favorite;
+                return !entry.isCoopNetOnline && entry.lastSeenTime >= 0.0f && now - entry.lastSeenTime > 15.0f && !entry.favorite;
             }),
         m_serverBrowserEntries.end());
+    if (m_selectedServerIndex >= static_cast<int>(m_serverBrowserEntries.size()))
+        m_selectedServerIndex = -1;
 }
 
 void ModMain::HandleServerQuery(
@@ -39794,6 +40854,13 @@ void ModMain::TickAutoLoadFromEnvironment(float frameTime)
         " ticks=" + std::to_string(m_autoLoadStartupTicks) +
         " gameReady=" + std::to_string(IsGameReady() ? 1 : 0) +
         " framework=1");
+    struct ScopedAuthorizedClientLoad
+    {
+        bool& flag;
+        bool previous;
+        explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ScopedAuthorizedClientLoad() { flag = previous; }
+    } allowClientLoad(m_allowAuthorizedClientLoadGame);
     const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(savePath.c_str(), false, true);
     if (result == eLGR_Ok || result == eLGR_Streaming)
     {
@@ -40260,6 +41327,7 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << " serverBrowser=" << m_serverBrowserEntries.size()
             << "/" << onlineServerBrowserCount
             << "/" << (m_serverBrowserSocket == kInvalidNetworkSocket ? 0 : 1)
+        << " coopNet=" << StatusToken(BuildCoopNetStatusToken())
         << " localLevel=" << StatusToken(m_localLevelName)
         << " remoteLevel=" << StatusToken(m_remoteLevelName.empty() ? "-" : m_remoteLevelName)
         << " localEpoch=" << m_localWorldEpoch
@@ -40732,6 +41800,7 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << " runtimeTransitionCleanup=" << (m_runtimeTransitionCleanupPrepared ? 1 : 0) << "/" << m_runtimeTransitionCleanupCount << "/" << m_runtimeTransitionCleanupEntities << "/" << m_runtimeTransitionCleanupFailures
         << " visualTransition=" << m_visualPerceptionAcquireEntries << "/" << m_visualPerceptionAcquireSuppressions << "/" << m_visualPerceptionAcquireSkips << "/" << m_transitionVisualUnregisterSkips
         << " abilityOwnerGuard=" << m_arkNpcAbilityOwnerRemovalGuardChecks << "/" << m_arkNpcAbilityOwnerRemovalGuardSkips
+        << " hashMapNullGuard=" << m_arkHashMapNullBucketGuardChecks << "/" << m_arkHashMapNullBucketGuardSkips
         << " abilityOwnerGuardLast=" << StatusToken(m_lastArkNpcAbilityOwnerRemovalGuardEvent)
         << " runtimeTransitionLast=" << StatusToken(m_lastRuntimeTransitionCleanupEvent)
         << " nativeLifecycle=" << (m_nativeEntityLifecycleTraceEnabled ? 1 : 0) << "/" << m_nativeEntityLifecycleTraceTarget << "/" << m_nativeEntityLifecycleTraceEvents
@@ -40756,6 +41825,10 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << "/" << m_remoteEnemyAuthorityRagdollClears
         << "/" << m_remoteEnemyAuthorityRagdollFailures
         << " enemyRagdollGateLast=" << StatusToken(m_lastRemoteEnemyRagdollEvent)
+        << " enemyWalkMix=" << m_enemyWalkMixMoveOverrides
+        << "/" << m_enemyWalkMixIdleOverrides
+        << "/" << m_enemyWalkMixMotionParamOverrides
+        << "/" << m_enemyNativeShiftFxApplies
         << " poseAction=" << StatusToken(m_lastPoseActionEvent)
         << " fx=" << m_proxyWeaponMuzzleEffectTriggers
         << "/" << m_proxyWeaponMuzzleEffectClears
@@ -40958,6 +42031,14 @@ std::string ModMain::BuildRuntimeControlStatus() const
         << " areaJournalLast=" << StatusToken(areaJournalLastEvent)
         << " downedLocal=" << (m_localPlayerDowned ? 1 : 0)
         << " downedRemote=" << (m_remotePlayerDowned ? 1 : 0)
+        << " downedUi="
+            << (m_localDownedInteractionPromptDisabled ? 1 : 0) << "/"
+            << (m_localDownedReviveMovementLocked ? 1 : 0) << "/"
+            << static_cast<int>(std::lround(m_localBeingRevivedProgress * 100.0f)) << "/"
+            << (m_remoteReviveHoldState.holding ? 1 : 0) << "/"
+            << static_cast<int>(std::lround(m_remoteReviveHoldProgress * 100.0f)) << "/"
+            << (ArkPlayer::GetInstancePtr() ? ArkPlayer::GetInstance().m_interaction.m_disableInteractionPromptCount : -1) << "/"
+            << (ArkPlayer::GetInstancePtr() ? (ArkPlayer::GetInstance().m_movementFSM.m_bMovementRestricted ? 1 : 0) : -1)
         << " deathFeedback=" << (m_nativeDeathFeedbackActive ? 1 : 0)
             << "/" << m_nativeDeathFeedbackRemainingSeconds
             << "/" << (m_teamWipe ? 1 : 0)
@@ -41320,11 +42401,20 @@ bool ModMain::DebugExportLocalPlayerJsonl(std::string& detail)
             const char* extensionNames[] = { "ArkSpeaker", "ArkSpeakerExtension" };
             for (const char* extensionName : extensionNames)
             {
-                TryGuardedCall(
-                    "dump interaction speaker extension",
-                    [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-                    extension,
-                    &interactionReason);
+                IGameObjectSystem::ExtensionID extensionId = 0;
+                if (TryGuardedCall(
+                        "dump interaction speaker GetExtensionId",
+                        [gameObject, extensionName]() { return gameObject->GetExtensionId(extensionName); },
+                        extensionId,
+                        &interactionReason) &&
+                    extensionId != 0)
+                {
+                    TryGuardedCall(
+                        "dump interaction speaker extension",
+                        [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
+                        extension,
+                        &interactionReason);
+                }
                 if (extension)
                     break;
             }
@@ -42788,6 +43878,11 @@ bool ModMain::DebugExportEnemyRegistryJsonl(std::string& detail)
                 << ",\"remoteLegBlendAngle\":" << authorityState->remoteLegBlendAngle
                 << ",\"remoteLegBlendOwned\":"
                 << (authorityState->remoteLegBlendOwned ? "true" : "false")
+                << ",\"walkActive\":"
+                << (authorityState->remoteWalkMix.walkActive ? "true" : "false")
+                << ",\"walkSpeed\":" << authorityState->remoteWalkMix.smoothedSpeed
+                << ",\"walkLocalX\":" << authorityState->remoteWalkMix.localVelX
+                << ",\"walkLocalY\":" << authorityState->remoteWalkMix.localVelY
                 << ",\"remoteVisualMotionFlags\":" << authorityState->remoteVisualMotionFlags
                 << ",\"remoteVisualMotionSeconds\":" << authorityState->remoteVisualMotionSeconds
                 << ",\"remoteVisualSpeed\":" << authorityState->remoteVisualSpeed
@@ -46476,9 +47571,57 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             if (parsedPort >= 1 && parsedPort <= 65535)
                 m_networkPort = parsedPort;
         }
+        m_hostOnlineCoopNet = false;
         SavePersistentConfig("start host");
         StartHost();
         action = "start_host";
+    }
+    else if (command == "coop_start_host_online")
+    {
+        m_hostOnlineCoopNet = true;
+        m_hostOnlinePublic = false;
+        if (!args.empty())
+        {
+            if (args[0] == "public")
+                m_hostOnlinePublic = true;
+            else if (args[0] == "private")
+                m_hostOnlinePublic = false;
+            else
+                m_serverName = args[0];
+        }
+        if (args.size() >= 2)
+        {
+            std::string name;
+            for (size_t idx = 1; idx < args.size(); ++idx)
+            {
+                if (!name.empty())
+                    name += ' ';
+                name += args[idx];
+            }
+            if (!name.empty())
+                m_serverName = name;
+        }
+        SavePersistentConfig("start host online");
+        StartHost();
+        action = "start_host_online";
+    }
+    else if (command == "coop_join_room")
+    {
+        action = "join_room";
+        if (args.empty())
+        {
+            ok = false;
+            m_networkStatus = "join room failed: missing 6-char room code";
+        }
+        else
+        {
+            StartClientRoom(args[0]);
+        }
+    }
+    else if (command == "coop_list_rooms")
+    {
+        RefreshCoopNetBrowser(true);
+        action = "list_rooms";
     }
     else if (command == "coop_start_client")
     {
@@ -46535,12 +47678,14 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 m_serverAccessMode = 2;
                 m_serverAllowlist = args[1];
             }
+            else if (mode == "friends")
+            {
+                m_serverAccessMode = 3;
+            }
             else
             {
                 ok = false;
-                m_networkStatus = mode == "friends"
-                    ? "friends-only hosting requires a platform provider"
-                    : "host access failed: missing credential or allowlist";
+                m_networkStatus = "host access failed: expected open, password, allowlist, or friends";
             }
             if (ok)
             {
@@ -47000,12 +48145,30 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 ok = false;
                 action = "load_game_no_save";
             }
+            else if (!IsOnMainThread())
+            {
+                {
+                    std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+                    m_pendingMainThreadRuntimeLoadPath = savePath;
+                }
+                m_lastSaveLoadEvent = "deferred runtime load game to main thread: " + savePath;
+                LogCoop(m_lastSaveLoadEvent);
+                ok = true;
+                action = "load_game_deferred_main_thread";
+            }
             else
             {
                 m_lastSaveLoadEvent = "runtime load game requested: " + savePath;
                 if (m_networkMode == CoopNetworkMode::Host && m_hasRemoteEndpoint)
                     m_pendingHostSaveLoadBroadcastAfterLoad = true;
 
+                struct ScopedAuthorizedClientLoad
+                {
+                    bool& flag;
+                    bool previous;
+                    explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+                    ~ScopedAuthorizedClientLoad() { flag = previous; }
+                } allowClientLoad(m_allowAuthorizedClientLoadGame);
                 const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(savePath.c_str(), false, true);
                 ok = result == eLGR_Ok || result == eLGR_Streaming;
                 action = ok ? "load_game" : ("load_game_failed_" + std::to_string(static_cast<int>(result)));
@@ -50845,6 +52008,279 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             action + "_state_" + std::to_string(parsedState) +
             "_detail_" + StatusToken(detail.empty() ? std::string("usage_state_bits_0_15") : detail);
     }
+    else if (command == "coop_goo_electrical_probe")
+    {
+        action = "goo_electrical_probe";
+        const std::string subcmd = args.empty() ? std::string() : args[0];
+        if (!IsGameReady() || m_saveLoadGuardActive)
+        {
+            ok = false;
+            commandDetail = "not_ready_or_load_guard";
+        }
+        else
+        {
+        IEntity* bestBoxEntity = nullptr;
+        ArkElectricalBox* bestBox = nullptr;
+        Vec3 boxPos(ZERO);
+        float bestDistSq = 1e30f;
+        Vec3 playerPos(ZERO);
+        if (ArkPlayer::GetInstance().GetEntity())
+            playerPos = ArkPlayer::GetInstance().GetEntity()->GetWorldPos();
+        if (gEnv && gEnv->pEntitySystem)
+        {
+            IEntityIt* rawIt = gEnv->pEntitySystem->GetEntityIterator();
+            if (rawIt)
+            {
+                IEntityItPtr it = rawIt;
+                it->MoveFirst();
+                while (!it->IsEnd())
+                {
+                    IEntity* ent = it->Next();
+                    if (!ent)
+                        continue;
+                    IEntityClass* cls = ent->GetClass();
+                    const char* clsName = cls ? cls->GetName() : nullptr;
+                    if (!clsName || std::strcmp(clsName, "ArkElectricalBox") != 0)
+                        continue;
+                    const Vec3 p = ent->GetWorldPos();
+                    const float dSq = (p - playerPos).GetLengthSquared();
+                    if (dSq < bestDistSq)
+                    {
+                        bestDistSq = dSq;
+                        bestBoxEntity = ent;
+                        boxPos = p;
+                    }
+                }
+            }
+        }
+        if (bestBoxEntity && gEnv && gEnv->pGame && gEnv->pGame->GetIGameFramework())
+        {
+            IGameFramework* framework = gEnv->pGame->GetIGameFramework();
+            IGameObject* gameObject = nullptr;
+            IGameObjectSystem::ExtensionID extensionId = 0;
+            IGameObjectExtension* extension = nullptr;
+            const EntityId boxEntityId = bestBoxEntity->GetId();
+            if (TryGuardedCall("goo probe GetGameObject", [framework, boxEntityId]() { return framework->GetGameObject(boxEntityId); }, gameObject, nullptr) &&
+                gameObject &&
+                TryGuardedCall("goo probe GetExtensionId", [gameObject]() { return gameObject->GetExtensionId("ArkElectricalBox"); }, extensionId, nullptr) &&
+                extensionId != 0 &&
+                TryGuardedCall("goo probe QueryExtension id", [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); }, extension, nullptr) &&
+                extension)
+            {
+                bestBox = static_cast<ArkElectricalBox*>(extension);
+            }
+        }
+        auto countGoo = [&boxPos](int& outTotal, int& outNearby, EntityId& outFirstNearby)
+        {
+            outTotal = 0;
+            outNearby = 0;
+            outFirstNearby = INVALID_ENTITYID;
+            if (!gEnv || !gEnv->pEntitySystem)
+                return;
+            IEntityIt* rawIt = gEnv->pEntitySystem->GetEntityIterator();
+            if (!rawIt)
+                return;
+            IEntityItPtr it = rawIt;
+            it->MoveFirst();
+            while (!it->IsEnd())
+            {
+                IEntity* ent = it->Next();
+                if (!ent)
+                    continue;
+                const EntityId entId = ent->GetId();
+                CArkProjectileGoo* goo = nullptr;
+                if (!TryGuardedCall("goo probe GetProjectileGooFromEntityId", [entId]() { return CArkProjectileGoo::GetProjectileGooFromEntityId(entId); }, goo, nullptr) ||
+                    !goo)
+                {
+                    continue;
+                }
+                ++outTotal;
+                Vec3 gooPos = ent->GetWorldPos();
+                TryGuardedCall("goo probe finalPos", [goo]() -> Vec3 { return goo->m_finalPosition; }, gooPos, nullptr);
+                if (!IsFiniteVec3Trace(gooPos) || gooPos.GetLengthSquared() <= 0.0001f)
+                    gooPos = ent->GetWorldPos();
+                if ((gooPos - boxPos).GetLengthSquared() <= 3.5f * 3.5f)
+                {
+                    ++outNearby;
+                    if (outFirstNearby == INVALID_ENTITYID)
+                        outFirstNearby = entId;
+                }
+            }
+        };
+        if (!bestBox || !bestBoxEntity)
+        {
+            ok = false;
+            commandDetail = "box=missing";
+        }
+        else
+        {
+            int totalBefore = 0, nearbyBefore = 0;
+            EntityId firstNearbyBefore = INVALID_ENTITYID;
+            countGoo(totalBefore, nearbyBefore, firstNearbyBefore);
+            EntityId spawnedId = INVALID_ENTITYID;
+            bool spawnOk = false;
+            bool explodeOk = false;
+            bool gooOpOk = false;
+            if (subcmd == "spawn_near_box")
+            {
+                QuatT sparkLoc;
+                sparkLoc.SetIdentity();
+                sparkLoc.t = boxPos;
+                TryGuardedCall("goo probe spark loc", [bestBox]() -> QuatT { return bestBox->GetSparkLoc(); }, sparkLoc, nullptr);
+                const Vec3 spawnPos = IsFiniteVec3Trace(sparkLoc.t) && sparkLoc.t.GetLengthSquared() > 0.0001f ? sparkLoc.t : boxPos;
+                CArkProjectileGoo::ArkGooSpawnParameters params;
+                params.m_projectileId = 0;
+                params.m_weaponClassName = "ArkWeaponGooGun";
+                params.m_hitPhysicsId = 0;
+                params.m_spawnerId = ArkPlayer::GetInstance().GetEntity() ? ArkPlayer::GetInstance().GetEntity()->GetId() : 0u;
+                params.m_ownerId = params.m_spawnerId;
+                params.m_finalPoint = spawnPos;
+                params.m_spawnDirection = Vec3(0.0f, 0.0f, 1.0f);
+                params.m_partId = 0;
+                params.m_spawnSize = 0.85f;
+                params.m_speedScale = 1.0f;
+                params.m_surfaceIndex = 0;
+                params.m_attachedPhysicsId = 0;
+                params.m_bTerrain = false;
+                CArkProjectileGoo* spawned = nullptr;
+                spawnOk = TryGuardedCall(
+                    "goo probe SpawnProjectileGoo",
+                    [&params]() -> CArkProjectileGoo* { return CArkProjectileGoo::SpawnProjectileGoo(params, false); },
+                    spawned,
+                    nullptr) && spawned != nullptr;
+                if (spawnOk)
+                {
+                    spawnedId = ResolveProjectileEntityId(spawned, "goo probe spawned GetEntity");
+                    TryGuardedVoidCall(
+                        "goo probe commit static goo",
+                        [spawned, spawnPos]()
+                        {
+                            spawned->UpdateFinalPosition(spawnPos);
+                            spawned->m_finalScale = 0.85f;
+                            spawned->m_currentScale = 0.85f;
+                            spawned->SetCurrentScale(0.85f, false);
+                            spawned->ChangeState(CArkProjectileGoo::EArkGooState::locked);
+                            spawned->StopScalingAndMoving();
+                            spawned->SwitchToStaticPhysics();
+                            spawned->SendOutMaxGooPackage(0.85f);
+                        },
+                        nullptr);
+                }
+            }
+            else if (subcmd == "explode")
+            {
+                explodeOk = TryGuardedVoidCall(
+                    "goo probe ExplodeNearbyGoo",
+                    [bestBox]() { bestBox->ExplodeNearbyGoo(); },
+                    nullptr);
+            }
+            else if (subcmd == "apply_goo")
+            {
+                gooOpOk = TryGuardedVoidCall(
+                    "goo probe UpdateGooAccumulation",
+                    [bestBox]()
+                    {
+                        bestBox->UpdateGooAccumulation(2.0f);
+                        bestBox->UpdateArcs();
+                    },
+                    nullptr);
+            }
+            else if (subcmd == "clear_goo")
+            {
+                gooOpOk = TryGuardedVoidCall(
+                    "goo probe ClearGooAccumulation",
+                    [bestBox]()
+                    {
+                        bestBox->ClearGooAccumulation();
+                        bestBox->UpdateArcs();
+                    },
+                    nullptr);
+            }
+            int totalAfter = 0, nearbyAfter = 0;
+            EntityId firstNearbyAfter = INVALID_ENTITYID;
+            countGoo(totalAfter, nearbyAfter, firstNearbyAfter);
+            ok = subcmd.empty()
+                ? true
+                : (subcmd == "spawn_near_box"
+                    ? spawnOk
+                    : (subcmd == "explode"
+                        ? explodeOk
+                        : ((subcmd == "apply_goo" || subcmd == "clear_goo") ? gooOpOk : false)));
+            std::ostringstream detail;
+            detail
+                << "sub=" << (subcmd.empty() ? "probe" : subcmd)
+                << ",box=" << bestBoxEntity->GetId()
+                << ",guid=" << bestBoxEntity->GetGuid()
+                << ",pos=" << FormatVec3Trace(boxPos)
+                << ",powered=" << (bestBox->m_bPowered ? 1 : 0)
+                << ",broken=" << (bestBox->m_repairable.m_bBroken ? 1 : 0)
+                << ",disrupted=" << (bestBox->m_disruptable.m_bDisrupted ? 1 : 0)
+                << ",gooAccum=" << bestBox->m_gooAccumulation
+                << ",arcsCount=" << bestBox->m_arcs.size()
+                << ",totalBefore=" << totalBefore
+                << ",nearbyBefore=" << nearbyBefore
+                << ",totalAfter=" << totalAfter
+                << ",nearbyAfter=" << nearbyAfter
+                << ",firstNearby=" << firstNearbyAfter
+                << ",spawned=" << spawnedId
+                << ",spawnOk=" << (spawnOk ? 1 : 0)
+                << ",explodeOk=" << (explodeOk ? 1 : 0)
+                << ",gooOpOk=" << (gooOpOk ? 1 : 0);
+            commandDetail = detail.str();
+        }
+        }
+        m_networkStatus = (ok ? "goo_electrical_probe_ok_" : "goo_electrical_probe_failed_") + StatusToken(commandDetail);
+    }
+    else if (command == "coop_player_roll_probe")
+    {
+        action = "player_roll_probe";
+        if (!IsGameReady())
+        {
+            ok = false;
+            commandDetail = "game_not_ready";
+        }
+        else
+        {
+            ArkPlayer& player = ArkPlayer::GetInstance();
+            IEntity* playerEntity = player.GetEntity();
+            const std::string subcmd = args.empty() ? std::string() : args[0];
+            if (subcmd == "inject" && args.size() >= 2)
+            {
+                float degrees = 0.0f;
+                if (TryParseFloat(args[1], degrees))
+                {
+                    const float radians = degrees * (3.14159265f / 180.0f);
+                    const Quat current = player.GetViewRotation();
+                    const Quat rolled = (current * Quat::CreateRotationY(radians)).GetNormalized();
+                    player.SetViewRotation(rolled);
+                    player.m_movementFSM.m_cameraRoll = radians * 0.5f;
+                    player.m_camera.m_leanAmount = 0.5f;
+                    ok = true;
+                }
+            }
+            else
+            {
+                ok = subcmd.empty();
+            }
+            bool zeroG = false;
+            TryGuardedCall("roll probe IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr);
+            const Quat viewRot = player.GetViewRotation();
+            const Quat bodyRot = playerEntity ? playerEntity->GetWorldRotation() : Quat::CreateIdentity();
+            std::ostringstream detail;
+            detail
+                << "sub=" << (subcmd.empty() ? "probe" : subcmd)
+                << ",zeroG=" << (zeroG ? 1 : 0)
+                << ",state=" << static_cast<int>(player.m_movementFSM.m_currentStateId)
+                << ",camMode=" << static_cast<int>(player.m_camera.m_mode)
+                << ",viewRightZ=" << viewRot.GetColumn0().z
+                << ",bodyRightZ=" << bodyRot.GetColumn0().z
+                << ",cameraRoll=" << player.m_movementFSM.m_cameraRoll
+                << ",leanAmount=" << player.m_camera.m_leanAmount
+                << ",transRemain=" << player.m_camera.m_transitionTimeRemain;
+            commandDetail = detail.str();
+        }
+        m_networkStatus = (ok ? "player_roll_probe_ok_" : "player_roll_probe_failed_") + StatusToken(commandDetail);
+    }
     else if (command == "coop_hazard_repairable")
     {
         uint64_t parsedState = 0;
@@ -51414,6 +52850,101 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             "_detail_" + StatusToken(detail.empty() ? std::string("-") : detail) +
             "_reason_" + StatusToken(reason.empty() ? std::string("-") : reason);
     }
+    else if (command == "coop_shared_storage_open_test" ||
+        command == "coop_shared_storage_close_test")
+    {
+        const bool openMode = command == "coop_shared_storage_open_test";
+        EntityId entityId = INVALID_ENTITYID;
+        uint64_t guid = 0;
+        float distance = -1.0f;
+        std::string detail;
+        std::string reason;
+        ArkPlayer* player = ArkPlayer::GetInstancePtr();
+        ArkPDAComponent* pda = player ? player->m_playerComponent.m_pPDAComponent.get() : nullptr;
+        CArkExternalInventoryUI* externalUi = pda ? pda->m_pExternalInventory.get() : nullptr;
+        if (!player || !pda || !externalUi)
+        {
+            ok = false;
+            action = openMode ? "shared_storage_open_test_no_pda" : "shared_storage_close_test_no_pda";
+        }
+        else if (openMode)
+        {
+            const std::string target = args.empty() ? std::string("nearest") : args[0];
+            ArkInventory* inventory = nullptr;
+            if (target == "nearest")
+            {
+                inventory = FindNearestArkInventoryForCoop(&entityId, &guid, &distance, &detail);
+            }
+            else if (target.rfind("guid:", 0) == 0)
+            {
+                uint64_t parsedGuid = 0;
+                if (TryParseUint64(std::string_view(target).substr(5), parsedGuid) && parsedGuid != 0)
+                {
+                    inventory = ResolveSharedStorageInventory(parsedGuid, &entityId, detail);
+                    guid = parsedGuid;
+                }
+            }
+            if (!inventory || guid == 0)
+            {
+                ok = false;
+                action = "shared_storage_open_test_missing";
+            }
+            else
+            {
+                ok = TryGuardedVoidCall(
+                    "runtime shared storage OpenExternalInventory",
+                    [pda, inventory]() { pda->OpenExternalInventory(inventory); },
+                    &reason);
+                action = ok ? "shared_storage_open_test" : "shared_storage_open_test_failed";
+            }
+        }
+        else
+        {
+            if (externalUi->m_bIsOpen)
+            {
+                ok = TryGuardedVoidCall(
+                    "runtime shared storage TogglePDA close",
+                    [pda]() { pda->TogglePDA(true, false); },
+                    &reason);
+            }
+            else
+            {
+                RestoreOrphanedExternalInventoryMenuIfNeeded("runtime close test");
+                ok = true;
+            }
+            action = ok ? "shared_storage_close_test" : "shared_storage_close_test_failed";
+        }
+
+        const bool externalOpen = externalUi && externalUi->m_bIsOpen;
+        const bool pdaOpened = pda && pda->m_bPDAOpened;
+        int inputMode = -1;
+        size_t inputDepth = 0;
+        bool rotInhib = false;
+        if (player)
+        {
+            inputDepth = player->m_input.m_modeStack.size();
+            if (!player->m_input.m_modeStack.empty())
+                inputMode = static_cast<int>(player->m_input.m_modeStack.back().m_mode);
+            rotInhib = player->m_input.m_bRotationInhibited;
+        }
+        const uint64_t activeGuid = m_activeSharedStorageGuid;
+        const auto activeIt = activeGuid != 0 ? m_sharedStorages.find(activeGuid) : m_sharedStorages.find(guid);
+        const uint64_t leaseOwner = activeIt != m_sharedStorages.end() ? activeIt->second.leaseOwnerHash : 0;
+        m_networkStatus =
+            action +
+            "_guid_" + std::to_string(guid) +
+            "_entity_" + std::to_string(entityId) +
+            "_externalOpen_" + std::to_string(externalOpen ? 1 : 0) +
+            "_pdaOpened_" + std::to_string(pdaOpened ? 1 : 0) +
+            "_inputMode_" + std::to_string(inputMode) +
+            "_inputDepth_" + std::to_string(inputDepth) +
+            "_rotInhib_" + std::to_string(rotInhib ? 1 : 0) +
+            "_pendingGuid_" + std::to_string(m_pendingSharedStorageGuid) +
+            "_activeGuid_" + std::to_string(activeGuid) +
+            "_owner_" + std::to_string(leaseOwner) +
+            "_last_" + StatusToken(m_lastSharedStorageEvent) +
+            "_reason_" + StatusToken(reason.empty() ? std::string("-") : reason);
+    }
     else if (command == "coop_area_container_probe" || command == "coop_area_container_set")
     {
         const bool setMode = command == "coop_area_container_set";
@@ -51904,13 +53435,21 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                     if (IEntity* entity = ResolveRuntimeEntityTarget(args[1], targetDetail))
                     {
                         entityId = entity->GetId();
-                        guid = entity->GetGuid();
+                        std::string guidReason;
+                        guid = ResolveLivePropTrackingGuid(*entity, entityId == carry.m_pickedUpEntityId, guidReason);
+                        if (guid == 0)
+                            guid = entity->GetGuid();
                     }
                 }
                 else if (entityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
                 {
                     if (IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId))
-                        guid = entity->GetGuid();
+                    {
+                        std::string guidReason;
+                        guid = ResolveLivePropTrackingGuid(*entity, true, guidReason);
+                        if (guid == 0)
+                            guid = entity->GetGuid();
+                    }
                 }
                 const auto stateIt = guid != 0 ? m_liveProps.find(guid) : m_liveProps.end();
                 const bool tracked = stateIt != m_liveProps.end();
@@ -51949,7 +53488,10 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
                 else
                 {
                     const EntityId entityId = entity->GetId();
-                    const uint64_t guid = entity->GetGuid();
+                    std::string guidReason;
+                    uint64_t guid = ResolveLivePropTrackingGuid(*entity, true, guidReason);
+                    if (guid == 0)
+                        guid = entity->GetGuid();
                     if (carry.m_pickedUpEntityId != INVALID_ENTITYID &&
                         carry.m_pickedUpEntityId != entityId)
                     {
@@ -51967,6 +53509,16 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             }
             LogCoop(m_lastRuntimeInteropEvent);
         }
+    }
+    else if (command == "coop_remote_marker_probe")
+    {
+        action = "remote_marker_probe";
+        m_nametagRenderer.RequestDepthProbe();
+        m_lastRuntimeInteropEvent = m_lastRemoteMarkerProbeSummary.empty()
+            ? std::string("marker_probe_empty")
+            : m_lastRemoteMarkerProbeSummary;
+        LogCoop(m_lastRuntimeInteropEvent);
+        ok = true;
     }
     else if (command == "coop_load_level")
     {
@@ -54708,6 +56260,59 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
             }
         }
     }
+    else if (command == "coop_enemy_ragdoll_trigger")
+    {
+        uint64_t enemyNetId = 0;
+        float durationSeconds = 2.0f;
+        if (args.size() >= 2)
+            TryParseFloat(args[1], durationSeconds);
+        durationSeconds = std::clamp(durationSeconds, 0.25f, 8.0f);
+        if (args.empty() || !TryParseUint64(args[0], enemyNetId) || enemyNetId == 0)
+        {
+            ok = false;
+            action = "enemy_ragdoll_trigger_bad_net";
+            commandDetail = "expected enemy net id";
+        }
+        else
+        {
+            EnemyAuthorityState* state = FindEnemyAuthorityByNetId(enemyNetId);
+            IEntity* entity = state && gEnv && gEnv->pEntitySystem
+                ? gEnv->pEntitySystem->GetEntity(state->entityId)
+                : nullptr;
+            ArkNpc* npc = entity ? EntityUtils::GetArkNpc(entity) : nullptr;
+            if (!state || !entity || !npc)
+            {
+                ok = false;
+                action = "enemy_ragdoll_trigger_missing";
+                commandDetail = "net=" + std::to_string(enemyNetId);
+            }
+            else
+            {
+                bool nativeResult = false;
+                const ArkInterval<float> interval{durationSeconds, durationSeconds};
+                TryGuardedCall(
+                    "enemy ragdoll trigger native Ragdoll",
+                    [npc, interval]() { return npc->Ragdoll(interval); },
+                    nativeResult,
+                    nullptr);
+                bool afterRagdoll = false;
+                TryGuardedCall(
+                    "enemy ragdoll trigger IsRagdolled",
+                    [npc]() { return npc->IsRagdolled(); },
+                    afterRagdoll,
+                    nullptr);
+                ok = nativeResult || afterRagdoll;
+                action = ok ? "enemy_ragdoll_trigger" : "enemy_ragdoll_trigger_failed";
+                commandDetail =
+                    "net=" + std::to_string(enemyNetId) +
+                    " entity=" + std::to_string(entity->GetId()) +
+                    " sec=" + std::to_string(durationSeconds) +
+                    " nativeResult=" + std::to_string(nativeResult ? 1 : 0) +
+                    " after=" + std::to_string(afterRagdoll ? 1 : 0);
+                m_networkStatus = action + " " + commandDetail;
+            }
+        }
+    }
     else if (command == "coop_anim_proxy_spawn" ||
         command == "coop_anim_proxy_archetype" ||
         command == "coop_anim_proxy_remove" ||
@@ -54796,6 +56401,13 @@ bool ModMain::HandleRuntimeControlCommand(const std::string& command, const std:
         m_pendingReviveRemote = true;
         m_networkStatus = "queued runtime remote revive";
         action = "revive_remote";
+    }
+    else if (command == "coop_revive_hold_test")
+    {
+        const std::string mode = args.empty() ? std::string("on") : ToLowerAscii(args.front());
+        m_debugForceReviveUseHeld = (mode == "on" || mode == "1" || mode == "true" || mode == "start");
+        action = m_debugForceReviveUseHeld ? "revive_hold_test_on" : "revive_hold_test_off";
+        m_networkStatus = m_debugForceReviveUseHeld ? "debug revive hold enabled" : "debug revive hold disabled";
     }
     else if (command == "coop_unstuck_to_remote")
     {
@@ -54895,6 +56507,8 @@ void ModMain::ResetWorldSyncControlState(const char* lastEvent)
     m_hasPendingHostWorldOffer = false;
     m_pendingHostSaveLoadBroadcastAfterLoad = false;
     m_hostManualLoadPreloadTransferStarted = false;
+    m_hostLoadAwaitingFullReloadContinuation = false;
+    m_hostLoadPendingFullReloadPath.clear();
     m_clientParallelHostLoadActive = false;
     m_clientParallelHostLoadConfirmed = false;
     m_pendingHostWorldLoadAfterPlayerState = false;
@@ -54924,6 +56538,12 @@ void ModMain::ResetSaveTransferState(const char* lastEvent)
     m_saveTransferStarted = false;
     m_saveTransferComplete = false;
     m_saveTransferSnapshotPending = false;
+    m_hostPeerSaveTransfers.clear();
+    m_hostPackagedSaveBytes.clear();
+    m_hostPackagedSavePath.clear();
+    m_hostPackagedSaveEpoch = 0;
+    m_hostPackagedSaveChecksum = 0;
+    m_hostPackagedSaveTransferId = 0;
     m_pendingHostWorldLoadAfterPlayerState = false;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
@@ -55301,11 +56921,13 @@ void ModMain::ResetAreaObjectEventState(const char* lastEvent, bool preserveArea
 
 void ModMain::StartHost()
 {
+    m_hostInNativeMainMenu = !IsGameReady() && !m_saveLoadGuardActive;
+    m_clientReturningToHostMainMenu = false;
     if (m_multiplayerRestartRequired && !m_sharedDropDeliveryRecoveryRequired && !m_saveLoadGuardActive && !IsGameReady())
         m_multiplayerRestartRequired = false;
     if (m_hostInventorySession == HostInventorySession::LoadingCheckpoint ||
         m_hostInventorySession == HostInventorySession::CheckpointLoadFailed ||
-        m_saveLoadGuardActive || m_pendingPostLoadResync || !IsGameReady())
+        m_saveLoadGuardActive || m_pendingPostLoadResync)
     {
         m_networkStatus = "load a save successfully before hosting";
         QueueCoopHudFeedback("LOAD A SAVE BEFORE HOSTING", 4.0f);
@@ -55497,6 +57119,8 @@ void ModMain::StartHost()
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();
@@ -55593,7 +57217,7 @@ void ModMain::StartHost()
     else if (!m_lastSaveLoadPath.empty() && m_lastSaveLoadPath != "-")
         SetCurrentHostSaveStateKey(BuildHostSaveStateKey(m_lastSaveLoadPath), false);
     OpenHostPlayerStateTimeline(m_lastSaveLoadPath, false);
-    if (m_currentHostTimelineId == 0)
+    if (IsGameReady() && m_currentHostTimelineId == 0)
     {
         StopNetwork();
         m_networkStatus = "host inventory checkpoint unavailable";
@@ -55707,10 +57331,16 @@ void ModMain::StartHost()
     m_pendingReviveLocalMaxHealth = 0.0f;
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedAttentionClearAccumulator = 0.0f;
     m_localDownedFocusCleanupAccumulator = 0.0f;
     m_localDownedAttentionScanCursor = 0;
@@ -55719,6 +57349,8 @@ void ModMain::StartHost()
     m_localPlayerStanceWritesDisabled = false;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
     m_localDownedEquipmentWritesDisabled = false;
     m_localDownedSavedPsiPowers = false;
     m_localDownedSavedSelectedPower = 15;
@@ -55779,9 +57411,29 @@ void ModMain::StartHost()
     m_lastRuntimeCleanupRemoteAccountToken = 0;
     RemoveStaleCoopRuntimeEntities();
     m_networkStatus = "host listening on UDP " + std::to_string(m_networkPort);
-    m_sessionStatus = "waiting for client session";
-    QueueCoopHudFeedback("COOP HOST STARTED", 3.0f);
+    m_sessionStatus = IsGameReady() ? "waiting for client session" : "lobby open in main menu; load a save to start";
+    StartCoopNetHostSessionIfEnabled();
+    QueueCoopHudFeedback(m_hostOnlineCoopNet ? "COOP HOST STARTED (ONLINE)" : "COOP HOST STARTED", 3.0f);
     LogCoop(m_networkStatus);
+}
+
+void ModMain::StartClientRoom(const std::string& roomCode)
+{
+    const std::string normalized = CoopNetTransport::NormalizeRoomCode(roomCode);
+    if (normalized.empty())
+    {
+        m_networkStatus = "invalid room code (expected 6 letters/digits)";
+        m_sessionStatus = "invalid room code";
+        QueueCoopHudFeedback("INVALID ROOM CODE", 3.0f);
+        LogCoop(m_networkStatus);
+        return;
+    }
+    m_joinRoomCode = normalized;
+    m_clientUsesCoopNet = true;
+    m_coopNetClientPendingStart = true;
+    m_coopNetClientJoinPending = false;
+    m_coopNetClientJoined = false;
+    StartClient();
 }
 
 void ModMain::StartClient()
@@ -55804,10 +57456,14 @@ void ModMain::StartClient()
         return;
     }
 
+    const bool preserveClientUsesCoopNet = m_clientUsesCoopNet;
+    const std::string preservedJoinRoomCode = m_joinRoomCode;
     StopNetwork();
+    m_clientUsesCoopNet = preserveClientUsesCoopNet;
+    m_joinRoomCode = preservedJoinRoomCode;
     DisablePauseOnFocusLoss();
 
-    if (m_networkPort < 1 || m_networkPort > 65535)
+    if (!m_clientUsesCoopNet && (m_networkPort < 1 || m_networkPort > 65535))
     {
         m_networkStatus = "port must be 1..65535";
         LogCoop(m_networkStatus);
@@ -55821,6 +57477,8 @@ void ModMain::StartClient()
     m_pendingHostInventoryLoadPath.clear();
     if (m_hostInventorySession == HostInventorySession::Continuing)
         m_hostInventorySession = HostInventorySession::NeedsCheckpointRestore;
+    if (m_clientUsesCoopNet)
+        StartCoopNetClientSession();
     m_localRuntimeSessionNonce = CreateRuntimeSessionNonce(this);
     m_sessionHostAccountToken = 0;
     m_clientConnectStartTime = GetNowSeconds();
@@ -55954,6 +57612,8 @@ void ModMain::StartClient()
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();
@@ -56150,10 +57810,16 @@ void ModMain::StartClient()
     m_pendingReviveLocalMaxHealth = 0.0f;
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedAttentionClearAccumulator = 0.0f;
     m_localDownedFocusCleanupAccumulator = 0.0f;
     m_localDownedAttentionScanCursor = 0;
@@ -56162,6 +57828,8 @@ void ModMain::StartClient()
     m_localPlayerStanceWritesDisabled = false;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
     m_localDownedEquipmentWritesDisabled = false;
     m_localDownedSavedPsiPowers = false;
     m_localDownedSavedSelectedPower = 15;
@@ -56226,6 +57894,9 @@ void ModMain::StartClient()
 
 void ModMain::StopNetwork()
 {
+    m_hostInNativeMainMenu = false;
+    m_clientReturningToHostMainMenu = false;
+    m_allowAuthorizedClientLoadGame = false;
     const bool preserveHostInventoryWorld = HasContinuingHostInventoryWorld();
     if (!preserveHostInventoryWorld)
         ResetPendingHostCheckpointSave();
@@ -56334,6 +58005,20 @@ void ModMain::StopNetwork()
         CleanupClientCoopLevelStateBridge("network stop");
     if (m_networkMode != CoopNetworkMode::Off)
         QueueNetworkRuntimeCleanup("network stop");
+    m_coopNetSession.Close();
+    m_activeRoomCode.clear();
+    m_hostCoopNetPendingStart = false;
+    m_hostCoopNetRoomPending = false;
+    m_hasPublishedRoomMetadata = false;
+    m_lastPublishedRoomName.clear();
+    m_lastPublishedRoomDescription.clear();
+    m_lastPublishedRoomMaxPlayers = 0;
+    m_lastPublishedRoomPublic = false;
+    m_clientUsesCoopNet = false;
+    m_coopNetClientPendingStart = false;
+    m_coopNetClientJoinPending = false;
+    m_coopNetClientJoined = false;
+    m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
     CloseUdpSocket();
     CloseServerBrowserSocket();
 
@@ -56567,6 +58252,8 @@ void ModMain::StopNetwork()
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();
@@ -56660,16 +58347,24 @@ void ModMain::StopNetwork()
     m_pendingReviveLocalMaxHealth = 0.0f;
     m_pendingReviveRemote = false;
     m_pendingUnstuckToRemote = false;
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteReviveDistance = 0.0f;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+    m_debugForceReviveUseHeld = false;
     m_localDownedAttentionClearAccumulator = 0.0f;
     m_localPlayerHealthWritesDisabled = false;
     m_internalPlayerHealthWrite = false;
     m_localPlayerStanceWritesDisabled = false;
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
     m_localDownedEquipmentWritesDisabled = false;
     m_localDownedSavedPsiPowers = false;
     m_localDownedSavedSelectedPower = 15;
@@ -56715,6 +58410,7 @@ void ModMain::TickNetwork(float frameTime)
 
     FlushPendingStoryEvents();
     ApplyPendingCoralQuestScans();
+    TickCoopNetSession();
 
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ? "host receive failed" : "client receive failed");
     if (m_networkMode == CoopNetworkMode::Off)
@@ -56769,6 +58465,7 @@ void ModMain::TickNetwork(float frameTime)
     else if (m_networkMode == CoopNetworkMode::Host)
         TickHostSend(frameTime);
 
+    SyncLocalPlayerTurretTyphonHostility("gameplay tick sync", false);
     TickLivePropSync(frameTime);
     TickSharedStorage(frameTime);
     TickDialogueLease(frameTime);
@@ -56776,16 +58473,27 @@ void ModMain::TickNetwork(float frameTime)
 
 void ModMain::TickLoadControlNetwork(float frameTime)
 {
-    if (m_loadControlNetworkPumpRunning ||
-        m_networkMode == CoopNetworkMode::Off ||
+    if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
         !m_saveLoadGuardActive)
     {
         return;
     }
+    if (m_loadControlNetworkPumpRunning.exchange(true, std::memory_order_acq_rel))
+        return;
 
-    m_loadControlNetworkPumpRunning = true;
-    m_loadControlNetworkPumpActive = true;
+    struct ScopedLoadControlPumpGuard
+    {
+        bool& active;
+        std::atomic<bool>& running;
+        ScopedLoadControlPumpGuard(bool& a, std::atomic<bool>& r) : active(a), running(r) { active = true; }
+        ~ScopedLoadControlPumpGuard()
+        {
+            active = false;
+            running.store(false, std::memory_order_release);
+        }
+    } pumpGuard(m_loadControlNetworkPumpActive, m_loadControlNetworkPumpRunning);
+    TickCoopNetSession();
     TickReceivePackets(m_networkMode == CoopNetworkMode::Host ?
         "host load-control receive failed" : "client load-control receive failed");
     if (m_networkMode == CoopNetworkMode::Client && m_primaryRemotePeerToken != 0)
@@ -56799,9 +58507,12 @@ void ModMain::TickLoadControlNetwork(float frameTime)
         TickReliableTransport(frameTime);
         TickSaveTransfer(frameTime);
         TickPlayerStateTransfer(frameTime);
+        if (m_networkMode == CoopNetworkMode::Host)
+        {
+            TickAreaLease(frameTime);
+            TickAreaJournalTransfer(frameTime);
+        }
     }
-    m_loadControlNetworkPumpActive = false;
-    m_loadControlNetworkPumpRunning = false;
 }
 
 void ModMain::TickSessionSend(float frameTime)
@@ -56817,16 +58528,16 @@ void ModMain::TickSessionSend(float frameTime)
 
     if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        uint32_t targetAddr = 0;
+        uint16_t targetPort = 0;
+        if (!ResolveClientTargetEndpoint(targetAddr, targetPort))
         {
-            m_networkStatus = "invalid host IPv4 address";
+            if (!m_clientUsesCoopNet)
+                m_networkStatus = "invalid host IPv4 address";
             return;
         }
 
-        SendSessionHelloTo(targetAddress.sin_addr.s_addr, targetAddress.sin_port, "client session send failed");
+        SendSessionHelloTo(targetAddr, targetPort, "client session send failed");
     }
     else if (m_networkMode == CoopNetworkMode::Host && !m_remotePeers.empty())
     {
@@ -56851,14 +58562,18 @@ void ModMain::TickClientSend(float frameTime)
     const float elapsedTime = m_networkTickAccumulator;
     m_networkTickAccumulator = 0.0f;
 
-    sockaddr_in targetAddress = {};
-    targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
     {
-        m_networkStatus = "invalid host IPv4 address";
+        if (!m_clientUsesCoopNet)
+            m_networkStatus = "invalid host IPv4 address";
         return;
     }
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::PlayerPosePacket packet = {};
     if (!BuildLocalPosePacket(packet, elapsedTime))
@@ -57234,6 +58949,8 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
     }
     if (localHacking)
         packet.flags |= CoopProtocol::kPlayerPoseFlagHacking;
+    if (!m_localPlayerDowned && m_remoteReviveHoldState.holding)
+        packet.flags |= CoopProtocol::kPlayerPoseFlagReviving;
     if (localZeroG)
         packet.flags |= CoopProtocol::kPlayerPoseFlagZeroG;
     if (m_localPlayerDowned)
@@ -57331,7 +59048,8 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
                 ammoLoaded >= 0 &&
                 ammoLoaded < m_lastLocalPoseFireAmmoLoaded)
             {
-                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, 0.20f);
+                const float impulse = SupportsPoseSustainedFireAnimation(weaponClass) ? 0.10f : 0.20f;
+                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, impulse);
                 m_localPoseFireSerial = NextPoseActionSerial(m_localPoseFireSerial);
                 m_lastPoseActionEvent =
                     "local_pose_action fire_ammo class=" + std::to_string(weaponClass) +
@@ -57340,9 +59058,9 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
             }
             else if (SupportsPoseSustainedFireAnimation(weaponClass) &&
                 isAttacking &&
-                m_localPoseFireImpulseSeconds <= 0.03f)
+                m_localPoseFireImpulseSeconds <= 0.05f)
             {
-                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, 0.12f);
+                m_localPoseFireImpulseSeconds = std::max(m_localPoseFireImpulseSeconds, 0.10f);
                 m_localPoseFireSerial = NextPoseActionSerial(m_localPoseFireSerial);
                 m_lastPoseActionEvent =
                     "local_pose_action fire_sustained class=" + std::to_string(weaponClass);
@@ -57582,6 +59300,177 @@ bool ModMain::BuildLocalPosePacket(CoopProtocol::PlayerPosePacket& packet, float
         m_localPoseMinDownwardSpeed = std::min(m_localPoseMinDownwardSpeed, packet.vz);
     }
 
+    if (ArkPlayer* vitalsPlayer = ArkPlayer::GetInstancePtr())
+    {
+        float localHealth = 0.0f;
+        float localMaxHealth = 0.0f;
+        float localSuitIntegrity = 100.0f;
+        bool localShowArmor = false;
+        float localPsi = 0.0f;
+        float localMaxPsi = 0.0f;
+        bool localPsiVisible = false;
+        const bool healthOk =
+            TryGuardedCall("build local pose GetHealth", [vitalsPlayer]() { return vitalsPlayer->GetHealth(); }, localHealth, nullptr) &&
+            TryGuardedCall("build local pose GetMaxHealth", [vitalsPlayer]() { return vitalsPlayer->GetMaxHealth(); }, localMaxHealth, nullptr);
+        ArkPlayerStatusComponent& statusComponent = vitalsPlayer->m_playerComponent.GetStatusComponent();
+        const bool showArmorOk =
+            TryGuardedCall("build local pose m_bShowArmor", [vitalsPlayer]() { return vitalsPlayer->m_bShowArmor; }, localShowArmor, nullptr);
+        const ArkTraumaBase* suitTrauma = nullptr;
+        TryGuardedCall(
+            "build local pose GetTraumaForStatus SuitIntegrity",
+            [&statusComponent]() { return statusComponent.GetTraumaForStatus(EArkPlayerStatus::SuitIntegrity); },
+            suitTrauma,
+            nullptr);
+        bool armorOk = showArmorOk;
+        if (suitTrauma)
+        {
+            float maxSuitDmg = 0.0f;
+            float curSuitDmg = 0.0f;
+            const bool suitMaxOk = TryGuardedCall(
+                "build local pose suit GetMaxDamageThreshold",
+                [suitTrauma]() { return suitTrauma->m_desc.GetMaxDamageThreshold(); },
+                maxSuitDmg,
+                nullptr);
+            const bool suitCurOk = TryGuardedCall(
+                "build local pose suit m_currentAmount",
+                [suitTrauma]() { return suitTrauma->m_currentAmount; },
+                curSuitDmg,
+                nullptr);
+            if (suitMaxOk && suitCurOk && maxSuitDmg > 0.0f)
+            {
+                localSuitIntegrity = std::clamp(1.0f - (curSuitDmg / maxSuitDmg), 0.0f, 1.0f) * 100.0f;
+                armorOk = true;
+            }
+        }
+        CArkPsiComponent& psiComponent = vitalsPlayer->m_playerComponent.GetPsiComponent();
+        const bool psiOk =
+            TryGuardedCall("build local pose psi GetPoints", [&psiComponent]() { return psiComponent.GetPoints(); }, localPsi, nullptr) &&
+            TryGuardedCall("build local pose psi GetMaxPoints", [&psiComponent]() { return psiComponent.GetMaxPoints(); }, localMaxPsi, nullptr) &&
+            TryGuardedCall("build local pose psi IsPsiMeterVisible", [&psiComponent]() { return psiComponent.IsPsiMeterVisible(); }, localPsiVisible, nullptr);
+
+        if (healthOk || armorOk || psiOk)
+        {
+            packet.flags |= CoopProtocol::kPlayerPoseFlagVitalsValid;
+            if (healthOk)
+            {
+                packet.healthTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localHealth);
+                packet.maxHealthTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localMaxHealth);
+            }
+            if (armorOk)
+            {
+                packet.armorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localSuitIntegrity);
+                packet.maxArmorTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(100.0f);
+                if (localShowArmor)
+                    packet.flags |= CoopProtocol::kPlayerPoseFlagArmorVisible;
+            }
+            if (psiOk)
+            {
+                packet.psiTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localPsi);
+                packet.maxPsiTenths = CoopRemoteMarkerPolicy::QuantizeVitalTenths(localMaxPsi);
+                if (localPsiVisible || localMaxPsi > 0.0f)
+                    packet.flags |= CoopProtocol::kPlayerPoseFlagPsiVisible;
+            }
+        }
+
+        int localNeuromodsUsed = 0;
+        ArkAbilityComponent& abilityComponent = vitalsPlayer->m_playerComponent.GetAbilityComponent();
+        if (TryGuardedCall(
+                "build local pose GetNumNeuromodsUsed",
+                [&abilityComponent]() { return abilityComponent.GetNumNeuromodsUsed(); },
+                localNeuromodsUsed,
+                nullptr))
+        {
+            packet.neuromodsUsed = static_cast<uint16_t>(std::clamp(localNeuromodsUsed, 0, 65535));
+        }
+
+        uint32_t badgesMask = 0;
+        auto isStatusActive = [&statusComponent](EArkPlayerStatus status) -> bool
+        {
+            bool active = false;
+            TryGuardedCall(
+                "build local pose IsStatusActive",
+                [&statusComponent, status]() { return statusComponent.IsStatusActive(status); },
+                active,
+                nullptr);
+            return active;
+        };
+
+        float radPercent = 0.0f;
+        ArkPlayerRadiationComponent& radiation = vitalsPlayer->m_playerComponent.GetRadiationComponent();
+        const bool radOk = TryGuardedCall(
+            "build local pose GetRadiationPercent",
+            [&radiation]() { return radiation.GetRadiationPercent(); },
+            radPercent,
+            nullptr);
+        if ((radOk && radPercent > 0.01f) ||
+            static_cast<int>(radiation.m_currentLevel) > 0 ||
+            isStatusActive(EArkPlayerStatus::Radiation))
+        {
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeRadiation;
+        }
+
+        int suitLevel = -1;
+        if (suitTrauma)
+        {
+            TryGuardedCall(
+                "build local pose suit m_currentLevel",
+                [suitTrauma]() { return suitTrauma->m_currentLevel; },
+                suitLevel,
+                nullptr);
+        }
+        if (isStatusActive(EArkPlayerStatus::SuitIntegrity) || suitLevel >= 0)
+        {
+            if (suitLevel >= 2)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeSuitRed;
+            else if (suitLevel == 1)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeSuitOrange;
+            else
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeSuitYellow;
+        }
+
+        if (isStatusActive(EArkPlayerStatus::Bleeding))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeBleeding;
+        if (isStatusActive(EArkPlayerStatus::Burning))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeBurns;
+        if (isStatusActive(EArkPlayerStatus::Concussion))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeConcussion;
+        if (isStatusActive(EArkPlayerStatus::Crippled))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeCrippled;
+        if (isStatusActive(EArkPlayerStatus::Blind))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeBlind;
+        if (isStatusActive(EArkPlayerStatus::Fear))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeFear;
+        if (isStatusActive(EArkPlayerStatus::Disruption))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeDisruption;
+        if (isStatusActive(EArkPlayerStatus::PsychoShock))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgePsychoShock;
+        if (isStatusActive(EArkPlayerStatus::Exhausted))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeExhausted;
+        if (isStatusActive(EArkPlayerStatus::Drunk))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeDrunkNeg;
+        if (isStatusActive(EArkPlayerStatus::GoodDrunk))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeDrunkPos;
+        if (isStatusActive(EArkPlayerStatus::WellFed))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeWellFed;
+        if (isStatusActive(EArkPlayerStatus::Oxygen))
+            badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeLowOxygen;
+
+        ArkTyphonStatus typhonStatus = ArkTyphonStatus::None;
+        if (TryGuardedCall(
+                "build local pose GetTyphonStatus",
+                [&abilityComponent]() { return abilityComponent.GetTyphonStatus(); },
+                typhonStatus,
+                nullptr))
+        {
+            if (typhonStatus == ArkTyphonStatus::Full)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeTyphonFull;
+            else if (typhonStatus == ArkTyphonStatus::Partial)
+                badgesMask |= CoopProtocol::kPlayerPoseStatusBadgeTyphonPartial;
+        }
+
+        packet.statusBadgesMask = badgesMask;
+    }
+
     return true;
 }
 
@@ -57596,7 +59485,9 @@ bool ModMain::BuildSessionHelloPacket(CoopProtocol::SessionHelloPacket& packet)
     packet.modelArchetypeId = m_identityConfig.Data().selectedModelArchetypeId;
     packet.modBuild = CoopProtocol::kModBuild;
     packet.levelId = m_localLevelId;
-    packet.worldEpoch = m_localWorldEpoch;
+    packet.worldEpoch = m_networkMode == CoopNetworkMode::Host
+        ? GetHostActiveSessionWorldEpoch()
+        : m_localWorldEpoch;
     packet.levelEpoch = m_localLevelEpoch;
     if (ArkPlayer::GetInstancePtr() && ArkPlayer::GetInstance().GetEntity())
     {
@@ -57618,6 +59509,14 @@ bool ModMain::BuildSessionHelloPacket(CoopProtocol::SessionHelloPacket& packet)
         packet.flags |= CoopProtocol::kSessionFlagHostAuthority;
     if (m_networkMode == CoopNetworkMode::Host && m_identityConfig.Data().friendlyFire)
         packet.flags |= CoopProtocol::kSessionFlagFriendlyFire;
+    if (m_networkMode == CoopNetworkMode::Host &&
+        m_hostInNativeMainMenu &&
+        !IsGameReady() &&
+        !m_saveLoadGuardActive &&
+        !m_hostManualLoadPreloadTransferStarted)
+    {
+        packet.flags |= CoopProtocol::kSessionFlagHostInMainMenu;
+    }
     if (m_networkMode == CoopNetworkMode::Client &&
         (m_pendingHostWorldRequest ||
             (m_remoteWorldEpoch != 0 && m_localWorldEpoch != m_remoteWorldEpoch)))
@@ -57649,7 +59548,7 @@ bool ModMain::BuildAreaLeasePacket(CoopProtocol::AreaLeasePacket& packet, CoopPr
     packet.type = static_cast<uint16_t>(CoopProtocol::PacketType::AreaLease);
     packet.sequence = CoopSerialSequence::Advance(m_areaLeaseSequence);
     packet.command = static_cast<uint32_t>(command);
-    packet.worldEpoch = m_localWorldEpoch;
+    packet.worldEpoch = GetHostActiveSessionWorldEpoch();
     packet.leaseEpoch = m_areaLeaseEpoch;
     packet.areaLevelEpoch = m_areaLeaseLevelEpoch;
     packet.areaId = m_areaLeaseAreaId;
@@ -57735,7 +59634,7 @@ bool ModMain::BuildRemotePlayerDamagePacket(CoopProtocol::RemotePlayerDamagePack
     return true;
 }
 
-bool ModMain::BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth)
+bool ModMain::BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth, uint64_t targetAccountToken)
 {
     packet.magic = CoopProtocol::kPacketMagic;
     packet.version = CoopProtocol::kProtocolVersion;
@@ -57753,6 +59652,7 @@ bool ModMain::BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, 
     packet.maxHealth = maxHealth;
     packet.flags = flags;
     packet.reason = reason;
+    packet.targetAccountToken = targetAccountToken;
 
     return true;
 }
@@ -57956,6 +59856,11 @@ bool ModMain::TryCorrectRemoteGooFinalTransform(CArkProjectileGoo* goo, EntityId
     if (!isRemoteGoo)
         return false;
 
+    bool isDestroying = false;
+    TryGuardedCall("remote goo final transform read destroying", [goo]() -> bool { return goo->m_isDestroying; }, isDestroying, nullptr);
+    if (isDestroying)
+        return false;
+
     Vec3 finalPosition(ZERO);
     std::string guardReason;
     if (!TryGuardedCall(
@@ -58079,12 +59984,35 @@ void ModMain::ClearNetworkOriginatedGooDestroy(EntityId gooEntityId)
         m_networkOriginatedGooDestroyEntityIds.erase(static_cast<EntityId>(sourceIt->second));
 }
 
-void ModMain::QueueLocalGooDestroyForHook(EntityId projectileEntityId, EntityId ownerEntityId, const char* reason)
+bool ModMain::IsTrackedRemoteGooEntity(EntityId entityId) const
+{
+    if (entityId == INVALID_ENTITYID || entityId == 0)
+        return false;
+    return m_remoteGooResultEntityIds.find(entityId) != m_remoteGooResultEntityIds.end() ||
+        m_remoteGooEntityToSourceIds.find(entityId) != m_remoteGooEntityToSourceIds.end();
+}
+
+void ModMain::ForgetSentLocalGooDestroySource(EntityId entityId)
+{
+    if (entityId == INVALID_ENTITYID || entityId == 0)
+        return;
+    m_sentLocalGooDestroySourceEntityIds.erase(entityId);
+}
+
+void ModMain::QueueLocalGooDestroyForHook(
+    EntityId projectileEntityId,
+    EntityId ownerEntityId,
+    const char* reason,
+    const GooSpawnContext* preCapturedContext)
 {
     if (m_networkMode == CoopNetworkMode::Off ||
         m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
         !IsSessionGameplayReady() ||
+        m_saveLoadGuardActive ||
+        m_hostInNativeMainMenu ||
+        m_arkLevelTransitionLoadActive ||
+        !IsGameReady() ||
         projectileEntityId == INVALID_ENTITYID)
     {
         return;
@@ -58111,18 +60039,61 @@ void ModMain::QueueLocalGooDestroyForHook(EntityId projectileEntityId, EntityId 
     Vec3 position(ZERO);
     Vec3 direction(0.0f, 1.0f, 0.0f);
     float spawnSize = 1.0f;
+    auto applyFallbackContext = [&](const GooSpawnContext& ctx)
+    {
+        if (sourceGuid == 0 && ctx.sourceGuid != 0)
+            sourceGuid = ctx.sourceGuid;
+        if (position.GetLengthSquared() <= 0.0001f && IsFiniteVec3Trace(ctx.position) && ctx.position.GetLengthSquared() > 0.0001f)
+            position = ctx.position;
+        if (direction.GetLengthSquared() <= 0.0001f && IsFiniteVec3Trace(ctx.direction) && ctx.direction.GetLengthSquared() > 0.0001f)
+            direction = ctx.direction;
+        if (spawnSize <= 0.001f && std::isfinite(ctx.scale) && ctx.scale > 0.001f)
+            spawnSize = ctx.scale;
+    };
     if (IEntity* gooEntity = gEnv && gEnv->pEntitySystem ? gEnv->pEntitySystem->GetEntity(projectileEntityId) : nullptr)
     {
         TryGuardedCall("goo destroy source guid", [gooEntity]() -> EntityGUID { return gooEntity->GetGuid(); }, sourceGuid, nullptr);
-        position = gooEntity->GetWorldPos();
-        direction = gooEntity->GetWorldRotation().GetColumn1();
+        Vec3 entityPos(ZERO);
+        if (TryGuardedCall("goo destroy entity pos", [gooEntity]() -> Vec3 { return gooEntity->GetWorldPos(); }, entityPos, nullptr) &&
+            IsFiniteVec3Trace(entityPos) && entityPos.GetLengthSquared() > 0.0001f)
+        {
+            position = entityPos;
+        }
+        Vec3 entityDir(0.0f, 1.0f, 0.0f);
+        if (TryGuardedCall("goo destroy entity dir", [gooEntity]() -> Vec3 { return gooEntity->GetWorldRotation().GetColumn1(); }, entityDir, nullptr) &&
+            IsFiniteVec3Trace(entityDir) && entityDir.GetLengthSquared() > 0.0001f)
+        {
+            direction = entityDir;
+        }
     }
     if (CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(projectileEntityId))
     {
-        TryGuardedCall("goo destroy final position", [goo]() -> Vec3 { return goo->m_finalPosition; }, position, nullptr);
-        TryGuardedCall("goo destroy normal", [goo]() -> Vec3 { return goo->GetWorldInitialNormal(); }, direction, nullptr);
-        TryGuardedCall("goo destroy scale", [goo]() -> float { return goo->m_currentScale; }, spawnSize, nullptr);
+        Vec3 finalPos(ZERO);
+        if (TryGuardedCall("goo destroy final position", [goo]() -> Vec3 { return goo->m_finalPosition; }, finalPos, nullptr) &&
+            IsFiniteVec3Trace(finalPos) && finalPos.GetLengthSquared() > 0.0001f)
+        {
+            position = finalPos;
+        }
+        Vec3 normal(0.0f, 1.0f, 0.0f);
+        if (TryGuardedCall("goo destroy normal", [goo]() -> Vec3 { return goo->GetWorldInitialNormal(); }, normal, nullptr) &&
+            IsFiniteVec3Trace(normal) && normal.GetLengthSquared() > 0.0001f)
+        {
+            direction = normal;
+        }
+        float scale = 0.0f;
+        if (TryGuardedCall("goo destroy scale", [goo]() -> float { return goo->m_currentScale; }, scale, nullptr) &&
+            std::isfinite(scale) && scale > 0.001f)
+        {
+            spawnSize = scale;
+        }
     }
+    if (preCapturedContext)
+        applyFallbackContext(*preCapturedContext);
+    GooSpawnContext cachedContext;
+    if (TryGetLocalGooSpawnContext(projectileEntityId, cachedContext))
+        applyFallbackContext(cachedContext);
+    if (sourceProjectileId != projectileEntityId && TryGetLocalGooSpawnContext(sourceProjectileId, cachedContext))
+        applyFallbackContext(cachedContext);
     if (!IsFiniteVec3Trace(position))
         position = Vec3(ZERO);
     if (!IsFiniteVec3Trace(direction))
@@ -58655,8 +60626,35 @@ void ModMain::QueueLocalTurretFireEventForHook(
         authorityIt->second.confirmed &&
         authorityIt->second.ownerAccountToken == GetLocalAccountToken() &&
         !authorityIt->second.fallbackHostAuthority;
-    if (!hostFallback && !localOwns)
+
+    EntityId localPlayerEntityId = INVALID_ENTITYID;
+    if (ArkPlayer* localPlayer = ArkPlayer::GetInstancePtr())
+    {
+        IEntity* localPlayerEntity = nullptr;
+        if (TryGuardedCall(
+                "turret fire local player entity",
+                [localPlayer]() { return localPlayer->GetEntity(); },
+                localPlayerEntity,
+                nullptr) &&
+            localPlayerEntity)
+        {
+            localPlayerEntityId = localPlayerEntity->GetId();
+        }
+    }
+    const bool targetIsLocalPlayer =
+        localPlayerEntityId != INVALID_ENTITYID &&
+        targetEntityId != INVALID_ENTITYID &&
+        targetEntityId != 0 &&
+        targetEntityId == localPlayerEntityId;
+
+    if (!CoopTurretTyphonPolicy::ShouldEmitTurretFireFx(
+            m_networkMode == CoopNetworkMode::Host,
+            localOwns,
+            hostFallback,
+            targetIsLocalPlayer))
+    {
         return;
+    }
 
     CoopProtocol::EnemyAbilityFxEventPacket packet = {};
     packet.magic = CoopProtocol::kPacketMagic;
@@ -58669,9 +60667,13 @@ void ModMain::QueueLocalTurretFireEventForHook(
     packet.enemyArchetypeId = turretArchetypeId;
     packet.abilityKind = CoopProtocol::kEnemyAbilityFxTurretFire;
     packet.flags = CoopProtocol::kEnemyAbilityFxFlagWorldEvent;
-    packet.authorityOwnerAccountToken = authorityIt != m_turretAuthorities.end()
-        ? authorityIt->second.ownerAccountToken
-        : GetLocalAccountToken();
+    if (targetIsLocalPlayer)
+        packet.flags |= CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget;
+    packet.authorityOwnerAccountToken = targetIsLocalPlayer
+        ? GetLocalAccountToken()
+        : (authorityIt != m_turretAuthorities.end()
+            ? authorityIt->second.ownerAccountToken
+            : GetLocalAccountToken());
     packet.authorityEpoch = authorityIt != m_turretAuthorities.end()
         ? authorityIt->second.epoch
         : 1;
@@ -58686,15 +60688,38 @@ void ModMain::QueueLocalTurretFireEventForHook(
     packet.dy = safeDirection.y;
     packet.dz = safeDirection.z;
 
-    const bool sent = m_networkMode == CoopNetworkMode::Host
-        ? SendEnemyAbilityFxEventTo(packet, m_remoteAddress, m_remotePort, "turret fire event send failed")
-        : SendReliablePayloadTo(
+    bool sent = false;
+    if (m_networkMode == CoopNetworkMode::Host)
+    {
+        bool sentToAnyPeer = false;
+        for (const auto& entry : m_remotePeers)
+        {
+            const RemotePeerSession& peer = entry.second;
+            if (peer.address == 0 || peer.port == 0 || !peer.sessionReady ||
+                !IsKnownSameLevel(m_localLevelName, peer.levelName))
+            {
+                continue;
+            }
+            sentToAnyPeer = SendEnemyAbilityFxEventTo(
+                packet,
+                peer.address,
+                peer.port,
+                "turret fire event broadcast failed") || sentToAnyPeer;
+        }
+        if (!sentToAnyPeer && m_remoteAddress != 0 && m_remotePort != 0)
+            sentToAnyPeer = SendEnemyAbilityFxEventTo(packet, m_remoteAddress, m_remotePort, "turret fire event send failed");
+        sent = sentToAnyPeer;
+    }
+    else
+    {
+        sent = SendReliablePayloadTo(
             static_cast<uint16_t>(CoopProtocol::PacketType::EnemyAbilityFxEvent),
             &packet,
             sizeof(packet),
             m_remoteAddress,
             m_remotePort,
             "turret fire request send failed");
+    }
     if (sent)
     {
         if (m_networkMode == CoopNetworkMode::Client)
@@ -59549,6 +61574,111 @@ void ModMain::OnNativeTurretInitializedForHook(ArkTurret* turret, const char* re
         ApplyTurretNativeAiAuthorityPolicy(*entity, reason);
 }
 
+void ModMain::SyncLocalPlayerTurretTyphonHostility(const char* reason, bool force)
+{
+    ArkPlayer* player = ArkPlayer::GetInstancePtr();
+    if (!player || !gEnv || !gEnv->pGame)
+        return;
+
+    IEntity* playerEntity = nullptr;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "turret typhon sync local player entity",
+            [player]() { return player->GetEntity(); },
+            playerEntity,
+            &guardReason) ||
+        !playerEntity)
+    {
+        return;
+    }
+
+    const EntityId playerEntityId = playerEntity->GetId();
+    if (playerEntityId == INVALID_ENTITYID || playerEntityId == 0)
+        return;
+
+    int typhonStatus = CoopTurretTyphonPolicy::kArkTyphonStatusNone;
+    if (!TryGuardedCall(
+            "turret typhon sync GetTyphonStatus",
+            [player]() -> int
+            {
+                return static_cast<int>(player->m_playerComponent.GetAbilityComponent().GetTyphonStatus());
+            },
+            typhonStatus,
+            &guardReason))
+    {
+        return;
+    }
+
+    if (!force &&
+        typhonStatus == m_lastSyncedLocalTurretTyphonStatus &&
+        m_localLevelId == m_lastSyncedLocalTurretLevelId)
+    {
+        return;
+    }
+
+    IArkFactionManager* factionInterface = gEnv->pGame->GetIArkFactionManager();
+    if (!factionInterface)
+        return;
+
+    ArkFactionManager* factionManager = static_cast<ArkFactionManager*>(factionInterface);
+    const uint64_t turretGuid = CoopTurretTyphonPolicy::kArkTurretDefaultFactionGuid;
+    const unsigned turretDefaultFaction = factionInterface->GetFactionIndex(turretGuid);
+    const unsigned playerFaction = factionInterface->GetEntityFaction(playerEntityId);
+    if (!factionManager->IsValidFaction(turretDefaultFaction) ||
+        !factionManager->IsValidFaction(playerFaction))
+    {
+        return;
+    }
+
+    const bool shouldBeHostile =
+        CoopTurretTyphonPolicy::ShouldDefaultTurretsBeHostileToLocalPlayer(typhonStatus);
+    bool applied = false;
+    if (TryGuardedVoidCall(
+            "turret typhon sync faction disposition",
+            [factionInterface, factionManager, turretDefaultFaction, playerFaction, playerEntityId, shouldBeHostile]()
+            {
+                if (shouldBeHostile)
+                {
+                    ArkTurret::OnNeuromodUsed();
+                    factionInterface->SetFactionDispositionToFaction(
+                        turretDefaultFaction,
+                        playerFaction,
+                        EArkDisposition::hostile,
+                        true);
+                }
+                else
+                {
+                    factionInterface->SetFactionDispositionToFaction(
+                        turretDefaultFaction,
+                        playerFaction,
+                        EArkDisposition::friendly,
+                        true);
+                    factionManager->RemoveFactionDispositionToEntity(
+                        turretDefaultFaction,
+                        playerEntityId,
+                        true,
+                        true);
+                    factionManager->EndFactionHostilityWithEntity(
+                        turretDefaultFaction,
+                        playerEntityId,
+                        true);
+                }
+            },
+            &guardReason))
+    {
+        applied = true;
+        m_lastSyncedLocalTurretTyphonStatus = typhonStatus;
+        m_lastSyncedLocalTurretLevelId = m_localLevelId;
+    }
+
+    LogCoop(
+        "synced local player turret typhon hostility typhonStatus=" + std::to_string(typhonStatus) +
+        " hostile=" + std::to_string(shouldBeHostile ? 1 : 0) +
+        " applied=" + std::to_string(applied ? 1 : 0) +
+        " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-")) +
+        (guardReason.empty() ? std::string() : (" guard=" + StatusToken(guardReason))));
+}
+
 bool ModMain::SuppressClientTurretProjectileForHook(EntityId turretEntityId, const char* reason)
 {
     if (m_networkMode == CoopNetworkMode::Off || !IsSessionGameplayReady() ||
@@ -59566,15 +61696,60 @@ bool ModMain::SuppressClientTurretProjectileForHook(EntityId turretEntityId, con
         authorityIt->second.confirmed &&
         authorityIt->second.ownerAccountToken == GetLocalAccountToken() &&
         !authorityIt->second.fallbackHostAuthority;
-    if (localOwns || (m_networkMode == CoopNetworkMode::Host && fallbackHost))
-        return false;
 
-    if (m_networkMode == CoopNetworkMode::Client && fallbackHost)
+    EntityId currentTargetId = 0;
+    ArkTurret* turret = nullptr;
+    if (TryGuardedCall(
+            "turret suppress GetArkTurret",
+            [entity]() { return EntityUtils::GetArkTurret(entity); },
+            turret,
+            nullptr) &&
+        turret)
+    {
+        TryGuardedCall(
+            "turret suppress m_targetEntityId",
+            [turret]() { return turret->m_fsm.m_targetEntityId; },
+            currentTargetId,
+            nullptr);
+    }
+
+    EntityId localPlayerEntityId = INVALID_ENTITYID;
+    if (ArkPlayer* localPlayer = ArkPlayer::GetInstancePtr())
+    {
+        IEntity* localPlayerEntity = nullptr;
+        if (TryGuardedCall(
+                "turret suppress local player entity",
+                [localPlayer]() { return localPlayer->GetEntity(); },
+                localPlayerEntity,
+                nullptr) &&
+            localPlayerEntity)
+        {
+            localPlayerEntityId = localPlayerEntity->GetId();
+        }
+    }
+
+    const bool targetIsLocalPlayer =
+        localPlayerEntityId != INVALID_ENTITYID &&
+        currentTargetId != 0 &&
+        currentTargetId == localPlayerEntityId;
+    const CoopTurretTyphonPolicy::TurretProjectileSuppressionDecision decision =
+        CoopTurretTyphonPolicy::EvaluateTurretProjectileSuppression(
+            m_networkMode == CoopNetworkMode::Host,
+            localOwns,
+            fallbackHost,
+            targetIsLocalPlayer);
+
+    if (decision.requestAuthorityClaim)
         QueueLocalTurretAuthorityClaimRequest(*entity, "native turret target acquired");
+
+    if (!decision.suppressProjectile)
+        return false;
 
     ++m_suppressedClientTurretProjectiles;
     m_lastEnemyAbilityFxEvent =
         "suppressed_client_turret_projectile entity=" + std::to_string(turretEntityId) +
+        " target=" + std::to_string(currentTargetId) +
+        " localPlayer=" + std::to_string(localPlayerEntityId) +
         " count=" + std::to_string(m_suppressedClientTurretProjectiles) +
         " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
     AppendEnemySyncTrace("enemy_ability_fx", m_lastEnemyAbilityFxEvent);
@@ -61361,6 +63536,25 @@ bool ModMain::BuildWorldSyncPacket(CoopProtocol::WorldSyncPacket& packet, CoopPr
     return true;
 }
 
+bool ModMain::BuildSaveTransferPacketForSlot(
+    CoopProtocol::SaveTransferPacket& packet,
+    CoopProtocol::SaveTransferCommand command,
+    const CoopSaveTransferPolicy::PeerSaveTransferSlot& slot)
+{
+    packet.magic = CoopProtocol::kPacketMagic;
+    packet.version = CoopProtocol::kProtocolVersion;
+    packet.type = static_cast<uint16_t>(CoopProtocol::PacketType::SaveTransfer);
+    packet.sequence = CoopSerialSequence::Advance(m_saveTransferSequence);
+    packet.command = static_cast<uint32_t>(command);
+    packet.transferId = slot.transferId;
+    packet.worldEpoch = slot.worldEpoch != 0 ? slot.worldEpoch : m_localWorldEpoch;
+    packet.totalBytes = slot.totalBytes;
+    packet.chunkCount = slot.chunkCount;
+    packet.checksum = slot.checksum;
+    CopyFixedString(packet.levelName, sizeof(packet.levelName), m_localLevelName);
+    return true;
+}
+
 bool ModMain::BuildSaveTransferPacket(CoopProtocol::SaveTransferPacket& packet, CoopProtocol::SaveTransferCommand command, uint32_t transferId)
 {
     packet.magic = CoopProtocol::kPacketMagic;
@@ -61405,7 +63599,9 @@ bool ModMain::BuildAreaJournalTransferPacket(CoopProtocol::AreaJournalTransferPa
     packet.sequence = CoopSerialSequence::Advance(m_areaJournalTransferSequence);
     packet.command = static_cast<uint32_t>(command);
     packet.transferId = transferId;
-    packet.worldEpoch = m_localWorldEpoch;
+    packet.worldEpoch = m_networkMode == CoopNetworkMode::Host
+        ? GetHostActiveSessionWorldEpoch()
+        : m_localWorldEpoch;
     packet.totalBytes = m_areaJournalTransferTotalBytes;
     packet.chunkCount = m_areaJournalTransferChunkCount;
     packet.checksum = m_areaJournalTransferChecksum;
@@ -61852,6 +64048,392 @@ bool ModMain::BuildAreaObjectEventPacket(
     return packet.eventId != 0;
 }
 
+bool ModMain::ResolveClientTargetEndpoint(uint32_t& outAddress, uint16_t& outPort) const
+{
+    if (m_clientUsesCoopNet)
+    {
+        if (!m_coopNetSession.IsOpen() || !m_coopNetClientJoined)
+            return false;
+        outAddress = CoopNetTransport::MakeVirtualAddress();
+        outPort = CoopNetTransport::MakeVirtualPort(COOPNET_HOST_PEER_ID);
+        return true;
+    }
+
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
+    if (targetAddress.sin_port == 0 ||
+        inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    {
+        return false;
+    }
+    outAddress = targetAddress.sin_addr.s_addr;
+    outPort = targetAddress.sin_port;
+    return true;
+}
+
+void ModMain::StartCoopNetHostSessionIfEnabled()
+{
+    if (!m_hostOnlineCoopNet)
+        return;
+    if (!CoopNetTransport::HasConfiguredEndpoint())
+    {
+        LogCoop("coopnet host skipped: no endpoint configured");
+        m_networkStatus = "host online skipped: no coop-forwarder endpoint configured";
+        return;
+    }
+    m_hostCoopNetPendingStart = true;
+    m_hostCoopNetRoomPending = false;
+    m_activeRoomCode.clear();
+    m_coopNetConnState = COOPNET_STATE_CONNECTING;
+    m_coopNetResolver.StartAsync();
+    m_networkStatus = "host online: resolving forwarder";
+    LogCoop(m_networkStatus);
+}
+
+void ModMain::StartCoopNetClientSession()
+{
+    if (!CoopNetTransport::HasConfiguredEndpoint())
+    {
+        LogCoop("coopnet client failed: no endpoint configured");
+        m_networkStatus = "online connect failed: no coop-forwarder endpoint configured";
+        m_sessionStatus = "no forwarder endpoint";
+        m_clientUsesCoopNet = false;
+        m_coopNetClientPendingStart = false;
+        return;
+    }
+    m_coopNetClientPendingStart = true;
+    m_coopNetClientJoinPending = false;
+    m_coopNetClientJoined = false;
+    m_activeRoomCode.clear();
+    m_coopNetConnState = COOPNET_STATE_CONNECTING;
+    m_coopNetResolver.StartAsync();
+    m_networkStatus = "joining room " + m_joinRoomCode + ": resolving forwarder";
+    m_sessionStatus = "resolving forwarder";
+    LogCoop(m_networkStatus);
+}
+
+void ModMain::TickCoopNetSession()
+{
+    if (m_hostCoopNetPendingStart)
+    {
+        std::string host;
+        uint16_t port = 0;
+        bool ok = false;
+        if (m_coopNetResolver.PollResolved(host, port, ok))
+        {
+            m_hostCoopNetPendingStart = false;
+            if (!ok || !m_coopNetSession.Open(host, port, COOPNET_MOD_GAME_ID))
+            {
+                m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
+                m_networkStatus = "host online failed: forwarder unavailable";
+                LogCoop(m_networkStatus);
+            }
+            else
+            {
+                const uint8_t maxPlayers = static_cast<uint8_t>(std::clamp(m_maxSessionPlayers, 2, 16));
+                const uint32_t req = m_coopNetSession.CreateRoom(
+                    maxPlayers,
+                    m_hostOnlinePublic,
+                    m_serverName,
+                    BuildOnlineRoomDescription());
+                m_hostCoopNetRoomPending = req != 0;
+                m_networkStatus = req != 0
+                    ? ("host online: creating room via " + m_coopNetSession.ServerEndpoint())
+                    : "host online failed: invalid room parameters";
+                LogCoop(m_networkStatus);
+            }
+        }
+    }
+
+    if (m_coopNetClientPendingStart)
+    {
+        std::string host;
+        uint16_t port = 0;
+        bool ok = false;
+        if (m_coopNetResolver.PollResolved(host, port, ok))
+        {
+            m_coopNetClientPendingStart = false;
+            if (!ok || !m_coopNetSession.Open(host, port, COOPNET_MOD_GAME_ID))
+            {
+                m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
+                m_networkStatus = "online join failed: forwarder unavailable";
+                m_sessionStatus = "forwarder unavailable";
+                LogCoop(m_networkStatus);
+            }
+            else
+            {
+                const uint32_t req = m_coopNetSession.JoinRoom(m_joinRoomCode);
+                m_coopNetClientJoinPending = req != 0;
+                m_networkStatus = req != 0
+                    ? ("joining room " + m_joinRoomCode + " via " + m_coopNetSession.ServerEndpoint())
+                    : "online join failed: invalid room code";
+                m_sessionStatus = "joining room " + m_joinRoomCode;
+                LogCoop(m_networkStatus);
+            }
+        }
+    }
+
+    if (!m_coopNetSession.IsOpen())
+        return;
+
+    m_coopNetSession.Tick();
+    coopnet_event_t ev = {};
+    while (m_coopNetSession.PollEvent(ev))
+        HandleCoopNetSessionEvent(ev);
+
+    if (m_networkMode == CoopNetworkMode::Host && m_hasPublishedRoomMetadata && !m_activeRoomCode.empty())
+    {
+        const std::string safeName = CoopNetTransport::SanitizeRoomText(
+            m_serverName, COOPNET_MAX_ROOM_NAME_LEN, "Prey Coop");
+        const std::string desc = BuildOnlineRoomDescription();
+        const int maxPlayers = std::clamp(m_maxSessionPlayers, 2, 16);
+        uint8_t mask = 0;
+        if (maxPlayers != m_lastPublishedRoomMaxPlayers)
+            mask |= COOPNET_UPDATE_MAX_PLAYERS;
+        if (m_hostOnlinePublic != m_lastPublishedRoomPublic)
+            mask |= COOPNET_UPDATE_IS_PUBLIC;
+        if (safeName != m_lastPublishedRoomName)
+            mask |= COOPNET_UPDATE_ROOM_NAME;
+        if (desc != m_lastPublishedRoomDescription)
+            mask |= COOPNET_UPDATE_DESCRIPTION;
+        if (mask != 0 &&
+            m_coopNetSession.UpdateRoom(mask, static_cast<uint8_t>(maxPlayers), m_hostOnlinePublic, safeName, desc) != 0)
+        {
+            m_lastPublishedRoomMaxPlayers = maxPlayers;
+            m_lastPublishedRoomPublic = m_hostOnlinePublic;
+            m_lastPublishedRoomName = safeName;
+            m_lastPublishedRoomDescription = desc;
+        }
+    }
+
+    m_coopNetConnState = m_coopNetSession.GetConnectionState();
+}
+
+void ModMain::HandleCoopNetSessionEvent(const coopnet_event_t& event)
+{
+    switch (event.type)
+    {
+    case COOPNET_EVENT_ROOM_CREATED:
+        m_hostCoopNetRoomPending = false;
+        m_activeRoomCode = event.room_code;
+        m_lastPublishedRoomName = CoopNetTransport::SanitizeRoomText(
+            m_serverName, COOPNET_MAX_ROOM_NAME_LEN, "Prey Coop");
+        m_lastPublishedRoomDescription = BuildOnlineRoomDescription();
+        m_lastPublishedRoomMaxPlayers = std::clamp(m_maxSessionPlayers, 2, 16);
+        m_lastPublishedRoomPublic = m_hostOnlinePublic;
+        m_hasPublishedRoomMetadata = true;
+        m_networkStatus = "online room ready code=" + m_activeRoomCode +
+            " (" + (m_hostOnlinePublic ? "public" : "private") + ")";
+        QueueCoopHudFeedback("COOP ROOM CODE: " + FormatDisplayRoomCode(m_activeRoomCode), 8.0f);
+        LogCoop("coopnet room created code=" + m_activeRoomCode +
+            " public=" + (m_hostOnlinePublic ? "1" : "0") +
+            " endpoint=" + m_coopNetSession.ServerEndpoint());
+        break;
+    case COOPNET_EVENT_ROOM_UPDATED:
+        LogCoop("coopnet room updated code=" + m_activeRoomCode);
+        break;
+    case COOPNET_EVENT_ROOM_JOINED:
+        m_coopNetClientJoinPending = false;
+        m_coopNetClientJoined = true;
+        m_activeRoomCode = event.room_code;
+        m_coopNetConnState = m_coopNetSession.GetConnectionState();
+        m_sessionStatus = "connecting to host in room " + m_activeRoomCode;
+        m_networkStatus = "joined room " + m_activeRoomCode + " (" +
+            std::string(CoopNetTransport::ConnectionStateLabel(m_coopNetConnState)) + ")";
+        m_sessionTickAccumulator = kSessionTickSeconds;
+        QueueClientHostWorldRequest();
+        LogCoop("coopnet room joined code=" + m_activeRoomCode +
+            " endpoint=" + m_coopNetSession.ServerEndpoint());
+        break;
+    case COOPNET_EVENT_PEER_JOINED:
+        LogCoop("coopnet peer joined id=" + std::to_string(event.peer_id));
+        break;
+    case COOPNET_EVENT_PEER_LEFT:
+        LogCoop("coopnet peer left id=" + std::to_string(event.peer_id) +
+            " reason=" + std::to_string(static_cast<int>(event.leave_reason)));
+        if (m_networkMode == CoopNetworkMode::Client && event.peer_id == COOPNET_HOST_PEER_ID)
+        {
+            m_coopNetClientJoined = false;
+            m_sessionStatus = "host closed room";
+            m_networkStatus = "host closed online room " + m_activeRoomCode;
+            QueueCoopHudFeedback("HOST CLOSED ONLINE ROOM", 4.0f);
+        }
+        break;
+    case COOPNET_EVENT_PEER_STATE_CHANGED:
+        LogCoop("coopnet peer=" + std::to_string(event.peer_id) +
+            " state=" + std::string(CoopNetTransport::ConnectionStateLabel(event.state)));
+        if (m_networkMode == CoopNetworkMode::Client && event.peer_id == COOPNET_HOST_PEER_ID)
+        {
+            m_coopNetConnState = event.state;
+            m_networkStatus = "room " + m_activeRoomCode + " (" +
+                std::string(CoopNetTransport::ConnectionStateLabel(event.state)) + ")";
+        }
+        break;
+    case COOPNET_EVENT_ERROR:
+        m_hostCoopNetRoomPending = false;
+        m_coopNetClientJoinPending = false;
+        m_networkStatus = "coopnet error: " + std::string(CoopNetTransport::ErrorLabel(event.error));
+        if (m_networkMode == CoopNetworkMode::Client && !m_coopNetClientJoined)
+            m_sessionStatus = m_networkStatus;
+        QueueCoopHudFeedback("COOPNET ERROR: " + std::string(CoopNetTransport::ErrorLabel(event.error)), 4.0f);
+        LogCoop(m_networkStatus);
+        break;
+    default:
+        break;
+    }
+}
+
+void ModMain::RefreshCoopNetBrowser(bool force)
+{
+    if ((!force && !m_onlineCoopAccepted) || !CoopNetTransport::HasConfiguredEndpoint())
+        return;
+    m_coopNetBrowserRefreshPending = true;
+    m_coopNetResolver.StartAsync();
+}
+
+void ModMain::TickCoopNetBrowser()
+{
+    if (m_coopNetBrowserRefreshPending)
+    {
+        std::string host;
+        uint16_t port = 0;
+        bool ok = false;
+        if (m_coopNetResolver.PollResolved(host, port, ok))
+        {
+            m_coopNetBrowserRefreshPending = false;
+            if (ok && (m_coopNetBrowser.IsOpen() || m_coopNetBrowser.Open(host, port, COOPNET_MOD_GAME_ID)))
+            {
+                m_serverBrowserEntries.erase(
+                    std::remove_if(
+                        m_serverBrowserEntries.begin(),
+                        m_serverBrowserEntries.end(),
+                        [](const ServerBrowserEntry& entry) { return entry.isCoopNetOnline; }),
+                    m_serverBrowserEntries.end());
+                m_coopNetBrowser.ListRooms(0);
+            }
+            else
+            {
+                LogCoop("coopnet browser unavailable");
+            }
+        }
+    }
+
+    if (!m_coopNetBrowser.IsOpen())
+        return;
+
+    m_coopNetBrowser.Tick();
+    coopnet_event_t ev = {};
+    while (m_coopNetBrowser.PollEvent(ev))
+    {
+        if (ev.type == COOPNET_EVENT_ROOM_LIST_ENTRY)
+        {
+            const std::string code = ev.room_info.room_code;
+            auto it = std::find_if(
+                m_serverBrowserEntries.begin(),
+                m_serverBrowserEntries.end(),
+                [&](const ServerBrowserEntry& entry)
+                {
+                    return entry.isCoopNetOnline && entry.roomCode == code;
+                });
+            if (it == m_serverBrowserEntries.end())
+            {
+                m_serverBrowserEntries.emplace_back();
+                it = std::prev(m_serverBrowserEntries.end());
+            }
+            ServerBrowserEntry& entry = *it;
+            entry.isCoopNetOnline = true;
+            entry.roomCode = code;
+            entry.serverName = ev.room_info.room_name;
+            entry.description = ev.room_info.description;
+            entry.hostUsername = "Online Host";
+            entry.levelName = entry.description.empty() ? "online" : entry.description;
+            entry.playerCount = ev.room_info.current_players;
+            entry.maxPlayers = ev.room_info.max_players;
+            entry.modBuild = CoopProtocol::kModBuild;
+            entry.address = CoopNetTransport::MakeVirtualAddress();
+            entry.port = CoopNetTransport::MakeVirtualPort(COOPNET_HOST_PEER_ID);
+            entry.lastSeenTime = GetNowSeconds();
+            entry.pingMs = -1;
+            entry.passworded = entry.description.find("Locked") != std::string::npos;
+            LogCoop("coopnet room listed code=" + code +
+                " players=" + std::to_string(entry.playerCount) + "/" + std::to_string(entry.maxPlayers) +
+                " name=" + entry.serverName);
+        }
+        else if (ev.type == COOPNET_EVENT_ROOM_LIST_DONE)
+        {
+            LogCoop("coopnet room list done total=" + std::to_string(ev.total_rooms));
+        }
+        else if (ev.type == COOPNET_EVENT_ERROR)
+        {
+            LogCoop("coopnet browser error=" + std::string(CoopNetTransport::ErrorLabel(ev.error)));
+        }
+    }
+}
+
+std::string ModMain::BuildOnlineRoomDescription() const
+{
+    std::string desc;
+    if (!IsGameReady())
+    {
+        desc = "Main Menu";
+    }
+    else
+    {
+        std::string area = NormalizeLevelName(m_localLevelName);
+        const size_t slash = area.find_last_of('/');
+        if (slash != std::string::npos)
+            area = area.substr(slash + 1);
+        std::string pretty;
+        bool capNext = true;
+        for (char ch : area)
+        {
+            if (ch == '_' || ch == '-')
+            {
+                pretty.push_back(' ');
+                capNext = true;
+            }
+            else if (capNext)
+            {
+                pretty.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(ch))));
+                capNext = false;
+            }
+            else
+            {
+                pretty.push_back(ch);
+            }
+        }
+        desc = pretty.empty() || pretty == "Unknown" ? "In-Game" : ("In-Game - " + pretty);
+    }
+    if (m_serverAccessMode != 0)
+        desc += " - Locked";
+    return CoopNetTransport::SanitizeRoomText(desc, COOPNET_MAX_DESC_LEN, "In-Game");
+}
+
+std::string ModMain::FormatDisplayRoomCode(const std::string& code) const
+{
+    if (code.empty())
+        return {};
+    if (m_censorRoomCode)
+        return std::string(code.size(), '*');
+    return code;
+}
+
+std::string ModMain::BuildCoopNetStatusToken() const
+{
+    const char* role = "-";
+    if (m_hostCoopNetPendingStart || m_hostCoopNetRoomPending || (m_networkMode == CoopNetworkMode::Host && m_coopNetSession.IsOpen()))
+        role = "host";
+    else if (m_clientUsesCoopNet)
+        role = "client";
+    const std::string code = m_activeRoomCode.empty() ? "-" : m_activeRoomCode;
+    const std::string endpoint = m_coopNetSession.IsOpen()
+        ? m_coopNetSession.ServerEndpoint()
+        : m_coopNetResolver.StatusLabel();
+    return std::string(CoopNetTransport::ConnectionStateLabel(m_coopNetConnState)) +
+        "/" + role + "/" + code + "/" + endpoint;
+}
+
 bool ModMain::SendPacketTo(const void* packet, int packetSize, uint32_t address, uint16_t port, const char* failurePrefix)
 {
     uint16_t packetType = 0;
@@ -61867,6 +64449,18 @@ bool ModMain::SendPacketTo(const void* packet, int packetSize, uint32_t address,
         return false;
     const uint32_t attemptedBytes = packetSize > 0 ? static_cast<uint32_t>(packetSize) : 0;
     m_networkTelemetry.RecordWireSendAttempt(packetType, attemptedBytes);
+
+    if (CoopNetTransport::IsVirtualEndpoint(address, port))
+    {
+        const uint16_t peerId = CoopNetTransport::PeerIdFromVirtualPort(port);
+        if (!m_coopNetSession.SendPacket(peerId, packet, static_cast<size_t>(packetSize > 0 ? packetSize : 0)))
+        {
+            m_networkTelemetry.RecordWireSendFailure(packetType, attemptedBytes);
+            return false;
+        }
+        m_networkTelemetry.RecordWireSendSuccess(packetType, attemptedBytes);
+        return true;
+    }
 
     sockaddr_in targetAddress = {};
     targetAddress.sin_family = AF_INET;
@@ -62185,9 +64779,29 @@ bool ModMain::SendAreaJournalTransferTo(const CoopProtocol::AreaJournalTransferP
 
 bool ModMain::SendGooResultTo(const CoopProtocol::GooResultPacket& packet, uint32_t address, uint16_t port, const char* failurePrefix)
 {
-    const bool directOk = SendPacketTo(&packet, sizeof(packet), address, port, failurePrefix);
-    const bool reliableOk = SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::GooResult), &packet, sizeof(packet), address, port, failurePrefix);
-    if (!directOk && !reliableOk)
+    bool sent = false;
+    bool anyOk = false;
+    if (m_networkMode == CoopNetworkMode::Host && !m_remotePeers.empty())
+    {
+        for (const auto& entry : m_remotePeers)
+        {
+            const RemotePeerSession& peer = entry.second;
+            if (peer.address == 0 || peer.port == 0 || !peer.sessionReady)
+                continue;
+            sent = true;
+            const bool directOk = SendPacketTo(&packet, sizeof(packet), peer.address, peer.port, failurePrefix);
+            const bool reliableOk = SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::GooResult), &packet, sizeof(packet), peer.address, peer.port, failurePrefix);
+            if (directOk || reliableOk)
+                anyOk = true;
+        }
+    }
+    if (!sent)
+    {
+        const bool directOk = SendPacketTo(&packet, sizeof(packet), address, port, failurePrefix);
+        const bool reliableOk = SendReliablePayloadTo(static_cast<uint16_t>(CoopProtocol::PacketType::GooResult), &packet, sizeof(packet), address, port, failurePrefix);
+        anyOk = directOk || reliableOk;
+    }
+    if (!anyOk)
         return false;
 
     ++m_sentGooResultPackets;
@@ -67140,7 +69754,8 @@ bool ModMain::QueueLocalAreaObjectEventForHook(
 
     if (m_socket == kInvalidNetworkSocket ||
         !m_hasRemoteEndpoint ||
-        !IsSessionGameplayReady())
+        !(IsSessionGameplayReady() ||
+            (m_networkMode == CoopNetworkMode::Client && IsClientAreaAuthorityActive())))
     {
         m_lastAreaObjectEvent =
             "journaled_area_object_event_kind_" + std::to_string(eventKind) +
@@ -72152,6 +74767,23 @@ void ModMain::HandleAreaObjectEvent(const CoopProtocol::AreaObjectEventPacket& p
 {
     ++m_receivedAreaObjectEventPackets;
 
+    if (m_networkMode == CoopNetworkMode::Host)
+    {
+        const bool wrongLiveLevel =
+            packet.levelId != 0 && m_localLevelId != 0 && packet.levelId != m_localLevelId;
+        if (!IsSessionGameplayReady() || wrongLiveLevel)
+        {
+            const std::string sourceLevel = NormalizeLevelName(m_remoteLevelName);
+            if (!sourceLevel.empty() &&
+                sourceLevel != "unknown" &&
+                (packet.levelId == 0 || HashLevelName(sourceLevel) == packet.levelId))
+            {
+                if (RecordHostLiveShadowAreaObjectEvent(sourceLevel, packet))
+                    return;
+            }
+        }
+    }
+
     if (!IsSessionGameplayReady())
     {
         ++m_droppedAreaObjectEventPackets;
@@ -72448,9 +75080,12 @@ ReliableSemanticKey BuildReliableSemanticKey(uint16_t payloadType, const void* p
             break;
         constexpr uint32_t transientFlags =
             CoopProtocol::kPlayerStatusFlagTeleport |
-            CoopProtocol::kPlayerStatusFlagUnreachableRecovery;
+            CoopProtocol::kPlayerStatusFlagUnreachableRecovery |
+            CoopProtocol::kPlayerStatusFlagReviveInProgress;
         if ((packet.flags & transientFlags) != 0)
             break;
+        key.primary = packet.sourceAccountToken;
+        key.secondary = packet.targetAccountToken;
         key.kind = payloadType;
         key.valid = true;
         break;
@@ -72702,7 +75337,8 @@ bool ModMain::QueueReliablePayloadToEndpoint(
         }
     }
 
-    if (m_reliableSendQueue.size() >= kReliableMaxQueuedPackets)
+    const size_t endpointQueued = CountQueuedReliableForEndpoint(address, port);
+    if (!CoopSaveTransferPolicy::CanEnqueueReliableForEndpoint(endpointQueued, m_reliableSendQueue.size()))
     {
         ++m_reliableDroppedPackets;
         m_networkTelemetry.RecordReliableDrop();
@@ -72765,7 +75401,10 @@ bool ModMain::SendReliableEnvelopeNow(PendingReliablePacket& pending, bool resen
     if (!SendPacketTo(&packet, static_cast<int>(wireSize), pending.address, pending.port, pending.failurePrefix.c_str()))
         return false;
 
-    pending.lastSendTime = GetNowSeconds();
+    const float sendNow = GetNowSeconds();
+    if (pending.sendAttempts == 0)
+        pending.firstSendTime = sendNow;
+    pending.lastSendTime = sendNow;
     ++pending.sendAttempts;
     ++m_reliableSentPackets;
     if (resend)
@@ -72864,40 +75503,43 @@ void ModMain::TickReliableTransport(float frameTime)
     if (m_debugPauseReliableSends)
         return;
 
-    std::unordered_set<uint64_t> queuedEndpoints;
+    std::unordered_set<uint64_t> relayedEndpoints;
     for (const PendingReliablePacket& pending : m_reliableSendQueue)
-        queuedEndpoints.insert(MakeEndpointKey(pending.address, pending.port));
-    const int perEndpointSendBudget = std::max(
-        1,
-        kReliableMaxSendsPerFrame /
-            std::max(1, static_cast<int>(queuedEndpoints.size())));
+    {
+        if (!IsEndpointDirectP2P(pending.address, pending.port))
+            relayedEndpoints.insert(MakeEndpointKey(pending.address, pending.port));
+    }
+    const size_t activeRelayedCount = relayedEndpoints.size();
 
     std::unordered_map<uint64_t, size_t> endpointOrdinals;
     std::unordered_map<uint64_t, int> endpointSends;
-    int sendsThisFrame = 0;
+    int relayedSendsThisFrame = 0;
     for (PendingReliablePacket& pending : m_reliableSendQueue)
     {
-        if (sendsThisFrame >= kReliableMaxSendsPerFrame)
-            break;
         const uint64_t endpointKey = MakeEndpointKey(pending.address, pending.port);
+        const bool isDirect = IsEndpointDirectP2P(pending.address, pending.port);
+        if (!isDirect && relayedSendsThisFrame >= CoopSaveTransferPolicy::kTotalRelayedSendsPerFrame)
+            continue;
         size_t& endpointOrdinal = endpointOrdinals[endpointKey];
         if (endpointOrdinal++ >= kReliableSendWindow)
             continue;
-        if (endpointSends[endpointKey] >= perEndpointSendBudget)
+        const int endpointBudget =
+            CoopSaveTransferPolicy::ComputeEndpointSendBudgetPerFrame(isDirect, activeRelayedCount);
+        if (endpointSends[endpointKey] >= endpointBudget)
             continue;
+        const ReliableEndpointState& endpointState = m_reliableEndpointStates[endpointKey];
         const bool resend = pending.sendAttempts > 0;
-        const uint32_t backoffShift = pending.sendAttempts > 0
-            ? std::min<uint32_t>(pending.sendAttempts - 1, 4)
-            : 0;
-        const float resendDelay = std::min(
-            kReliableMaxResendSeconds,
-            kReliableResendSeconds * static_cast<float>(1u << backoffShift));
+        const float resendDelay = CoopSaveTransferPolicy::ComputeAdaptiveResendSeconds(
+            endpointState.smoothedRttSeconds,
+            endpointState.hasRttSample,
+            pending.sendAttempts);
         if (!resend || now - pending.lastSendTime >= resendDelay)
         {
             if (SendReliableEnvelopeNow(pending, resend))
             {
-                ++sendsThisFrame;
                 ++endpointSends[endpointKey];
+                if (!isDirect)
+                    ++relayedSendsThisFrame;
             }
         }
     }
@@ -72934,12 +75576,20 @@ void ModMain::HandleReliableAck(
         endpointState.ackedSequence = packet.ackSequence;
     m_reliableAckedSequence = endpointState.ackedSequence;
 
+    const float ackNow = GetNowSeconds();
     for (auto it = m_reliableSendQueue.begin(); it != m_reliableSendQueue.end();)
     {
         if (it->address == fromAddress &&
             it->port == fromPort &&
             CoopSerialSequence::IsAtOrBefore(it->sequence, packet.ackSequence))
         {
+            if (it->sendAttempts == 1 && it->firstSendTime > 0.0f)
+            {
+                CoopSaveTransferPolicy::UpdateSmoothedRtt(
+                    endpointState.smoothedRttSeconds,
+                    endpointState.hasRttSample,
+                    ackNow - it->firstSendTime);
+            }
             it = m_reliableSendQueue.erase(it);
         }
         else
@@ -73091,7 +75741,10 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         ? sourcePeerIt->second.levelName
         : m_remoteLevelName;
     const bool oldWorldPayload =
-        packet.worldEpoch != 0 && packet.worldEpoch != m_localWorldEpoch;
+        packet.worldEpoch != 0 &&
+        packet.worldEpoch != (m_networkMode == CoopNetworkMode::Host
+            ? GetHostActiveSessionWorldEpoch()
+            : m_localWorldEpoch);
     const bool knownAreaMismatch =
         isAreaScopedPayload &&
         !m_localLevelName.empty() && m_localLevelName != "unknown" &&
@@ -73124,6 +75777,13 @@ void ModMain::HandleReliableEnvelope(const CoopProtocol::ReliableEnvelopePacket&
         ++m_reliableReceivedPackets;
         m_networkTelemetry.RecordReliablePayloadReceive(packet.payloadType, packet.payloadSize);
         SendReliableAckTo(endpointState.recvSequence, fromAddress, fromPort, "reliable remote-area route ack failed");
+        if (static_cast<CoopProtocol::PacketType>(packet.payloadType) == CoopProtocol::PacketType::AreaObjectEvent &&
+            packet.payloadSize == sizeof(CoopProtocol::AreaObjectEventPacket))
+        {
+            CoopProtocol::AreaObjectEventPacket areaPacket = {};
+            std::memcpy(&areaPacket, packet.payload, sizeof(areaPacket));
+            RecordHostLiveShadowAreaObjectEvent(payloadRemoteLevel, areaPacket);
+        }
         RelayReliablePayloadToPeers(packet, fromAddress, fromPort);
         m_lastReliableEvent =
             "routed reliable remote-area payload seq " +
@@ -73351,7 +76011,7 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::PlayerStatus:
     {
-        if (payloadSize != sizeof(CoopProtocol::PlayerStatusPacket) || !IsSessionGameplayReady())
+        if (payloadSize != sizeof(CoopProtocol::PlayerStatusPacket) || !HasConnectedWorldSession())
             return;
 
         CoopProtocol::PlayerStatusPacket packet = {};
@@ -73523,7 +76183,8 @@ void ModMain::HandleReliablePayload(uint16_t payloadType, const uint8_t* payload
     }
     case CoopProtocol::PacketType::AreaObjectEvent:
     {
-        if (payloadSize != sizeof(CoopProtocol::AreaObjectEventPacket) || !IsSessionGameplayReady())
+        if (payloadSize != sizeof(CoopProtocol::AreaObjectEventPacket) ||
+            (m_networkMode != CoopNetworkMode::Host && !IsSessionGameplayReady()))
             return;
 
         CoopProtocol::AreaObjectEventPacket packet = {};
@@ -73956,6 +76617,15 @@ void ModMain::RetireRemotePeerProxyForAreaChange(RemotePeerSession& peer, const 
     peer.weaponVisualLowCrouched = false;
     peer.weaponVisualZeroG = false;
     peer.weaponVisualPath.clear();
+    ClearAdditionalProxyWeaponMuzzleEffects(peer, reason);
+    peer.lastPoseFireSerial = 0;
+    peer.lastPoseReloadSerial = 0;
+    peer.lastPoseMeleeSerial = 0;
+    peer.lastPoseSwitchSerial = 0;
+    peer.lastPosePsiSerial = 0;
+    peer.lastPosePsiImpactSerial = 0;
+    peer.poseFireCooldownSeconds = 0.0f;
+    peer.poseMimicActive = false;
     peer.downed = false;
     if (proxyId == INVALID_ENTITYID)
         return;
@@ -74014,7 +76684,9 @@ void ModMain::RelayReliablePayloadToPeers(
     {
         return;
     }
-    const bool sourceInHostArea = IsKnownSameLevel(sourcePeer->levelName, m_localLevelName);
+    const bool sourceInHostArea =
+        IsHostWorldReadyForSaveTransfer() &&
+        IsKnownSameLevel(sourcePeer->levelName, m_localLevelName);
     const bool remoteAreaAuthorityRequest =
         !sourceInHostArea &&
         (type == CoopProtocol::PacketType::EnemyDamageRequest ||
@@ -74057,9 +76729,16 @@ void ModMain::RelayReliablePayloadToPeers(
         else if (ability.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire)
         {
             const auto authorityIt = m_turretAuthorities.find(ability.enemyNetId);
-            relayShared = authorityIt != m_turretAuthorities.end() &&
-                authorityIt->second.ownerAccountToken == packet.sourceAccountToken &&
-                authorityIt->second.epoch == ability.authorityEpoch;
+            const bool hasAuthority = authorityIt != m_turretAuthorities.end();
+            const bool packetTargetsSourceLocalPlayer =
+                (ability.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0;
+            relayShared = CoopTurretTyphonPolicy::ShouldAcceptRemoteTurretFireFx(
+                hasAuthority,
+                hasAuthority && authorityIt->second.ownerAccountToken == packet.sourceAccountToken,
+                hasAuthority && authorityIt->second.epoch == ability.authorityEpoch,
+                ability.authorityOwnerAccountToken == packet.sourceAccountToken,
+                packetTargetsSourceLocalPlayer,
+                packet.sourceAccountToken != 0);
         }
     }
 
@@ -74072,8 +76751,9 @@ void ModMain::RelayReliablePayloadToPeers(
         const auto target = m_remotePeers.find(interaction.targetAccountToken);
         // The host routes but does not simulate this area. The destination
         // validates stable NPC identity and the current enemy lease itself.
-        if (target == m_remotePeers.end() || sourcePeer->worldEpoch != m_localWorldEpoch ||
-            !CoopInteractionPolicy::CanRelay(interaction, m_localWorldEpoch, CurrentHostSaveKeyHash(),
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
+        if (target == m_remotePeers.end() || sourcePeer->worldEpoch != activeHostEpoch ||
+            !CoopInteractionPolicy::CanRelay(interaction, activeHostEpoch, CurrentHostSaveKeyHash(),
                 packet.sourceAccountToken, sourcePeer->levelId, target->second.levelId))
             return;
         targetAccountToken = interaction.targetAccountToken;
@@ -74091,12 +76771,13 @@ void ModMain::RelayReliablePayloadToPeers(
     if (remoteEnemyAuthorityCandidate)
     {
         const RemotePeerSession* areaAuthorityPeer = nullptr;
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
         for (const auto& entry : m_remotePeers)
         {
             const RemotePeerSession& peer = entry.second;
             const bool worldReady =
                 (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
-                peer.worldEpoch != 0 && peer.worldEpoch == m_localWorldEpoch;
+                peer.worldEpoch != 0 && peer.worldEpoch == activeHostEpoch;
             if (!worldReady ||
                 !IsKnownSameLevel(sourcePeer->levelName, peer.levelName) ||
                 !peer.areaLeaseActive || !peer.areaLeaseLocalReady || !peer.areaLeasePeerReady ||
@@ -74121,12 +76802,13 @@ void ModMain::RelayReliablePayloadToPeers(
         return;
 
     const bool travelSafeStory = IsTravelSafeStoryPayload(packet.payloadType, packet.payload, packet.payloadSize);
+    const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
         const bool worldReady =
             (travelSafeStory || (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0) &&
-            peer.worldEpoch != 0 && peer.worldEpoch == m_localWorldEpoch;
+            peer.worldEpoch != 0 && peer.worldEpoch == activeHostEpoch;
         if (peer.address == 0 || peer.port == 0 || !worldReady ||
             (peer.address == fromAddress && peer.port == fromPort) ||
             (targetAccountToken != 0 && peer.accountToken != targetAccountToken) ||
@@ -74411,14 +77093,12 @@ bool ModMain::ResolveSessionHostEndpoint(uint32_t& address, uint16_t& port) cons
     // The configured join address is the one immutable route to the central
     // session Host. PeerPresence records intentionally do not carry usable
     // indirect endpoints, and the compatibility endpoint is mutable.
-    sockaddr_in configuredHost = {};
-    configuredHost.sin_family = AF_INET;
-    configuredHost.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (configuredHost.sin_port != 0 &&
-        inet_pton(AF_INET, m_hostAddress.c_str(), &configuredHost.sin_addr) == 1)
+    uint32_t configuredAddr = 0;
+    uint16_t configuredPort = 0;
+    if (ResolveClientTargetEndpoint(configuredAddr, configuredPort))
     {
-        address = configuredHost.sin_addr.s_addr;
-        port = configuredHost.sin_port;
+        address = configuredAddr;
+        port = configuredPort;
         return true;
     }
 
@@ -74725,6 +77405,22 @@ void ModMain::ApplyAdditionalRemotePose(
             return;
         peer.proxyEntityId = entity->GetId();
         peer.poseAnimationClip.clear();
+        peer.muzzleEffects.m_pOwnerEntity = nullptr;
+        peer.muzzleEffects.m_attachedEffects.clear();
+        peer.muzzleEffects.m_effectGeneratorId = 0;
+        peer.muzzleEffectIds.clear();
+        peer.muzzleEffectEntityId = INVALID_ENTITYID;
+        peer.muzzleEffectSeconds = 0.0f;
+        peer.muzzleEffectEmitSeconds = 0.0f;
+        peer.muzzleEffectKillOnClear = false;
+        peer.lastPoseFireSerial = 0;
+        peer.lastPoseReloadSerial = 0;
+        peer.lastPoseMeleeSerial = 0;
+        peer.lastPoseSwitchSerial = 0;
+        peer.lastPosePsiSerial = 0;
+        peer.lastPosePsiImpactSerial = 0;
+        peer.poseFireCooldownSeconds = 0.0f;
+        peer.poseMimicActive = false;
         spawned = true;
         MarkCoopRuntimeEntity(*entity, false);
         ForceEntityRenderable(*entity);
@@ -74781,7 +77477,8 @@ void ModMain::ApplyAdditionalRemotePose(
     ForceEntityRenderable(*entity);
     ApplyProxyNoPropCollision(*entity, "additional remote pose");
 
-    const bool downed = (packet.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+    const bool rawDowned = (packet.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+    const bool downed = rawDowned && peer.reviveSuppressDownedPoseSeconds <= 0.0f;
     peer.downed = downed;
     if (m_activeRemotePeerToken == peer.accountToken)
         m_remotePlayerDowned = downed;
@@ -74792,6 +77489,7 @@ void ModMain::ApplyAdditionalRemotePose(
     const bool moving = (packet.flags & CoopProtocol::kPlayerPoseFlagMoving) != 0;
     const bool running = (packet.flags & CoopProtocol::kPlayerPoseFlagRunning) != 0;
     const bool hacking = (packet.flags & CoopProtocol::kPlayerPoseFlagHacking) != 0;
+    const bool reviving = (packet.flags & CoopProtocol::kPlayerPoseFlagReviving) != 0;
     const bool zeroG = (packet.flags & CoopProtocol::kPlayerPoseFlagZeroG) != 0;
     const bool sliding = (packet.flags & CoopProtocol::kPlayerPoseFlagSlide) != 0;
     const int stance = static_cast<int>(packet.flags & CoopProtocol::kPlayerPoseStanceMask);
@@ -74804,6 +77502,48 @@ void ModMain::ApplyAdditionalRemotePose(
     const bool weaponEquipped = (packet.flags & CoopProtocol::kPlayerPoseFlagWeaponEquipped) != 0;
     const uint32_t weaponClass =
         (packet.flags & CoopProtocol::kPlayerPoseWeaponClassMask) >> CoopProtocol::kPlayerPoseWeaponClassShift;
+    const Vec3 remoteAimDirection = NormalizeDirectionOr(
+        Vec3(packet.aimDx, packet.aimDy, packet.aimDz),
+        rotation * Vec3(0.0f, 1.0f, 0.0f));
+    const bool remoteMimicActive = (packet.flags & CoopProtocol::kPlayerPoseFlagMimicActive) != 0;
+    const bool remoteFireSignal = (packet.flags & CoopProtocol::kPlayerPoseActionFire) != 0;
+    const bool remoteReloadSignal = (packet.flags & CoopProtocol::kPlayerPoseActionReload) != 0;
+    const bool remoteMeleeSignal = (packet.flags & CoopProtocol::kPlayerPoseActionMelee) != 0;
+    const bool remoteSwitchSignal = (packet.flags & CoopProtocol::kPlayerPoseActionSwitch) != 0;
+    const bool remotePsiSignal = (packet.flags & CoopProtocol::kPlayerPoseActionPsi) != 0;
+    const bool remotePsiImpactSignal = (packet.flags & CoopProtocol::kPlayerPoseActionPsiImpact) != 0;
+    const bool remoteFire = remoteFireSignal && packet.fireSerial != 0 && packet.fireSerial != peer.lastPoseFireSerial;
+    const bool remoteReload = remoteReloadSignal && packet.reloadSerial != 0 && packet.reloadSerial != peer.lastPoseReloadSerial;
+    const bool remoteMelee = remoteMeleeSignal && packet.meleeSerial != 0 && packet.meleeSerial != peer.lastPoseMeleeSerial;
+    const bool remoteSwitch = remoteSwitchSignal && packet.switchSerial != 0 && packet.switchSerial != peer.lastPoseSwitchSerial;
+    const bool remotePsi = remotePsiSignal && packet.psiSerial != 0 && packet.psiSerial != peer.lastPosePsiSerial;
+    const bool remotePsiImpact =
+        remotePsiImpactSignal &&
+        packet.psiImpactSerial != 0 &&
+        packet.psiImpactSerial != peer.lastPosePsiImpactSerial;
+    if (remoteFire)
+        peer.lastPoseFireSerial = packet.fireSerial;
+    if (remoteReload)
+        peer.lastPoseReloadSerial = packet.reloadSerial;
+    if (remoteMelee)
+        peer.lastPoseMeleeSerial = packet.meleeSerial;
+    if (remoteSwitch)
+        peer.lastPoseSwitchSerial = packet.switchSerial;
+    if (remotePsi)
+        peer.lastPosePsiSerial = packet.psiSerial;
+    if (remotePsiImpact)
+        peer.lastPosePsiImpactSerial = packet.psiImpactSerial;
+
+    if (remoteMimicActive != peer.poseMimicActive)
+    {
+        peer.poseMimicActive = remoteMimicActive;
+        TriggerWorldParticleEffect(
+            "Characters.Aliens.Mimic.Generic.MorphIntoObject_00",
+            position + Vec3(0.0f, 0.0f, 0.55f),
+            remoteAimDirection,
+            0.85f,
+            remoteMimicActive ? "additional remote psi mimic morph in visual" : "additional remote psi mimic morph out visual");
+    }
 
     ApplyAdditionalProxyWeaponVisual(
         peer,
@@ -74814,6 +77554,39 @@ void ModMain::ApplyAdditionalRemotePose(
         lowCrouched,
         zeroG,
         "additional remote pose");
+
+    if (!downed && !remoteMimicActive)
+    {
+        if (remotePsi)
+        {
+            TriggerAdditionalProxyPsiCastEffect(
+                peer,
+                *entity,
+                packet.psiFxKind,
+                packet.psiPowerId,
+                &remoteAimDirection,
+                "additional remote psi cast");
+        }
+        if (remotePsiImpact)
+        {
+            const Vec3 impactPosition(packet.psiImpactX, packet.psiImpactY, packet.psiImpactZ);
+            TriggerRemoteProxyPsiImpactEffect(
+                packet.psiImpactFxKind,
+                packet.psiImpactPowerId,
+                impactPosition,
+                &remoteAimDirection,
+                "additional remote psi impact");
+        }
+        if (remoteFire)
+        {
+            TriggerAdditionalProxyWeaponMuzzleEffect(
+                peer,
+                *entity,
+                weaponClass,
+                &remoteAimDirection,
+                "additional remote fire");
+        }
+    }
 
     if (zeroG)
     {
@@ -74836,10 +77609,15 @@ void ModMain::ApplyAdditionalRemotePose(
     // clips produces fear or ragdoll motion, not the requested player state.
     if (downed)
     {
-        clip = "combat_forceresist_front_out_empty";
-        animationBlend = 0.01f;
+        clip = "Relaxed_Ragdoll_Recovery_Front";
+        animationBlend = 0.02f;
         frozenPose = true;
-        frozenPoseTime = 0.25f;
+        frozenPoseTime = 0.50f;
+    }
+    else if (reviving)
+    {
+        clip = "SimulationLabs_Sq04_Mechanic_Working_2_Mechanic";
+        duration = 6.0f;
     }
     else if (hacking)
     {
@@ -74945,17 +77723,41 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
     const auto it = m_remotePeers.find(accountToken);
     if (it == m_remotePeers.end())
         return;
+    ClearAdditionalProxyWeaponMuzzleEffects(it->second, "remove remote peer");
     const RemotePeerSession peer = it->second;
+    const bool hadAreaLease = peer.areaLeaseActive;
+    const std::string leasedLevel = NormalizeLevelName(peer.areaLeaseLevelName);
     m_livePropSequencesBySource.erase(accountToken);
 
     // A host save transfer is shared by the active peer context, but its
     // completion state is still owned by the account it targets. Do not let
     // a completed transfer for a departed peer block that account's next
     // ClientNeedsHostWorld request (or affect another connected peer).
-    if (m_networkMode == CoopNetworkMode::Host &&
-        m_saveTransferAccountToken == accountToken)
+    if (m_networkMode == CoopNetworkMode::Host)
     {
-        ResetSaveTransferState("remote peer removed; save transfer reset");
+        m_hostPeerSaveTransfers.erase(accountToken);
+        if (m_saveTransferAccountToken == accountToken)
+        {
+            if (m_hostPeerSaveTransfers.empty() && !m_saveTransferSnapshotPending)
+                ResetSaveTransferState("remote peer removed; save transfer reset");
+            else
+                RefreshHostSaveTransferSummary();
+        }
+        if (m_playerStateTransferAccountToken == accountToken)
+        {
+            m_playerStateTransferSending = false;
+            m_playerStateTransferComplete = false;
+            m_playerStateTransferNextChunk = 0;
+            m_playerStateTransferBytes.clear();
+            m_hostPlayerStatePreloadSent = false;
+        }
+        if (m_pendingHostPlayerStateAccountToken == accountToken)
+        {
+            m_pendingHostPlayerStateSend = false;
+            m_pendingHostPlayerStateAccountToken = 0;
+            m_pendingHostPlayerStateReason.clear();
+            m_pendingHostPlayerStateSaveKey.clear();
+        }
     }
 
     std::vector<EntityId> reclaimedTurretEntities;
@@ -75044,6 +77846,35 @@ void ModMain::RemoveRemotePeer(uint64_t accountToken, const char* reason, bool a
     if (peer.runtimeSessionNonce != 0)
         m_retiredRuntimeSessionNonces[accountToken].insert(peer.runtimeSessionNonce);
     m_remotePeers.erase(it);
+    if (m_networkMode == CoopNetworkMode::Host &&
+        hadAreaLease &&
+        !leasedLevel.empty() &&
+        leasedLevel != "unknown")
+    {
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
+        bool otherPeerReadyInLevel = false;
+        for (const auto& entry : m_remotePeers)
+        {
+            const RemotePeerSession& remaining = entry.second;
+            if ((remaining.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+                remaining.worldEpoch != 0 &&
+                remaining.worldEpoch == activeHostEpoch &&
+                IsKnownSameLevel(remaining.levelName, leasedLevel))
+            {
+                otherPeerReadyInLevel = true;
+                break;
+            }
+        }
+        if (!otherPeerReadyInLevel &&
+            m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(leasedLevel))
+        {
+            FlushHostLiveShadowAreaJournalForLevel(
+                leasedLevel,
+                "client area authority disconnected",
+                IsHostWorldReadyForSaveTransfer() &&
+                    IsKnownSameLevel(leasedLevel, m_localLevelName));
+        }
+    }
     ReleaseSharedDropReservationsForPeer(accountToken);
     for (const EntityId entityId : reclaimedTurretEntities)
     {
@@ -75114,21 +77945,37 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
 
         char packetBuffer[CoopProtocol::kMaxPacketSize] = {};
         sockaddr_in fromAddress = {};
-        int fromLength = sizeof(fromAddress);
-        const int receivedBytes = recvfrom(
-            ToSocket(m_socket),
-            packetBuffer,
-            sizeof(packetBuffer),
-            0,
-            reinterpret_cast<sockaddr*>(&fromAddress),
-            &fromLength);
-
-        if (receivedBytes == SOCKET_ERROR)
+        int receivedBytes = 0;
+        if (m_coopNetSession.IsOpen())
         {
-            const int error = WSAGetLastError();
-            if (error != WSAEWOULDBLOCK)
-                m_networkStatus = WinsockStatus(failurePrefix, error);
-            return;
+            uint16_t peerId = 0;
+            const size_t coopBytes = m_coopNetSession.PollPacket(peerId, packetBuffer, sizeof(packetBuffer));
+            if (coopBytes > 0)
+            {
+                receivedBytes = static_cast<int>(coopBytes);
+                fromAddress.sin_family = AF_INET;
+                fromAddress.sin_addr.s_addr = CoopNetTransport::MakeVirtualAddress();
+                fromAddress.sin_port = CoopNetTransport::MakeVirtualPort(peerId);
+            }
+        }
+        if (receivedBytes == 0)
+        {
+            int fromLength = sizeof(fromAddress);
+            receivedBytes = recvfrom(
+                ToSocket(m_socket),
+                packetBuffer,
+                sizeof(packetBuffer),
+                0,
+                reinterpret_cast<sockaddr*>(&fromAddress),
+                &fromLength);
+
+            if (receivedBytes == SOCKET_ERROR)
+            {
+                const int error = WSAGetLastError();
+                if (error != WSAEWOULDBLOCK)
+                    m_networkStatus = WinsockStatus(failurePrefix, error);
+                return;
+            }
         }
 
         if (receivedBytes < static_cast<int>(sizeof(CoopProtocol::PacketHeader)))
@@ -75178,10 +78025,36 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
                 CoopProtocol::SessionRejectPacket packet = {};
                 std::memcpy(&packet, packetBuffer, sizeof(packet));
                 const std::string message = ReadFixedString(packet.message, sizeof(packet.message));
+                const bool wasPasswordReject =
+                    packet.reason == static_cast<uint16_t>(CoopProtocol::SessionRejectReason::WrongPassword) &&
+                    message == "incorrect server password";
+                const bool wasCoopNet = m_clientUsesCoopNet;
+                const std::string rejectedRoomCode = m_joinRoomCode;
+                const bool hadPassword = !m_joinPassword.empty();
                 StopNetwork();
                 m_networkStatus = message.empty() ? "connection rejected" : message;
                 m_sessionStatus = "rejected: " + m_networkStatus;
-                QueueCoopHudFeedback(m_sessionStatus, 5.0f);
+                if (wasPasswordReject)
+                {
+                    m_passwordPromptPending = true;
+                    m_passwordPromptUsesCoopNet = wasCoopNet;
+                    m_passwordPromptRoomCode = rejectedRoomCode;
+                    m_passwordPromptError = hadPassword
+                        ? "Incorrect password. Please try again."
+                        : "This server requires a password.";
+                    if (IsGameReady())
+                        OpenMultiplayerFromNativePauseMenu();
+                    else
+                        OpenMultiplayerFromNativeMainMenu();
+                }
+                else
+                {
+                    if (IsGameReady())
+                        OpenMultiplayerFromNativePauseMenu();
+                    else
+                        OpenMultiplayerFromNativeMainMenu();
+                    QueueCoopHudFeedback(m_sessionStatus, 5.0f);
+                }
             }
             continue;
         }
@@ -75352,10 +78225,18 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
                 packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire)
             {
                 const auto authorityIt = m_turretAuthorities.find(packet.enemyNetId);
-                if (!endpointPeer || authorityIt == m_turretAuthorities.end() ||
-                    endpointPeer->accountToken != packet.authorityOwnerAccountToken ||
-                    authorityIt->second.ownerAccountToken != packet.authorityOwnerAccountToken ||
-                    authorityIt->second.epoch != packet.authorityEpoch)
+                const bool hasAuthority = authorityIt != m_turretAuthorities.end();
+                const bool packetTargetsSourceLocalPlayer =
+                    (packet.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0;
+                const bool validTurretFire = endpointPeer &&
+                    CoopTurretTyphonPolicy::ShouldAcceptRemoteTurretFireFx(
+                        hasAuthority,
+                        hasAuthority && authorityIt->second.ownerAccountToken == packet.authorityOwnerAccountToken,
+                        hasAuthority && authorityIt->second.epoch == packet.authorityEpoch,
+                        endpointPeer->accountToken == packet.authorityOwnerAccountToken,
+                        packetTargetsSourceLocalPlayer,
+                        endpointPeer->accountToken != 0);
+                if (!validTurretFire)
                 {
                     ++m_droppedEnemyAbilityFxPackets;
                     continue;
@@ -75365,7 +78246,10 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
 
             const bool npcMimicryEvent =
                 packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryBegin ||
-                packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd;
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd ||
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph ||
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftBegin ||
+                packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftEnd;
             if (m_networkMode == CoopNetworkMode::Host && npcMimicryEvent)
             {
                 const EnemyAuthorityState* authorityState = FindEnemyAuthorityByNetId(packet.enemyNetId);
@@ -75582,8 +78466,34 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             }
             if (m_primaryRemotePeerToken == 0)
                 m_primaryRemotePeerToken = packet.sourceAccountToken;
+            auto applyPeerPoseVitals = [](RemotePeerSession& targetPeer, const CoopProtocol::PlayerPosePacket& posePacket)
+            {
+                targetPeer.lastPoseFlags = posePacket.flags;
+                const bool poseDowned = (posePacket.flags & CoopProtocol::kPlayerPoseFlagDowned) != 0;
+                if (!poseDowned || targetPeer.reviveSuppressDownedPoseSeconds <= 0.0f)
+                    targetPeer.downed = poseDowned;
+                if ((posePacket.flags & CoopProtocol::kPlayerPoseFlagVitalsValid) != 0)
+                {
+                    targetPeer.vitalsValid = true;
+                    targetPeer.health = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.healthTenths);
+                    targetPeer.maxHealth = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.maxHealthTenths);
+                    targetPeer.armor = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.armorTenths);
+                    targetPeer.maxArmor = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.maxArmorTenths);
+                    targetPeer.psi = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.psiTenths);
+                    targetPeer.maxPsi = CoopRemoteMarkerPolicy::DequantizeVitalTenths(posePacket.maxPsiTenths);
+                    targetPeer.armorVisible = (posePacket.flags & CoopProtocol::kPlayerPoseFlagArmorVisible) != 0;
+                    targetPeer.psiVisible = (posePacket.flags & CoopProtocol::kPlayerPoseFlagPsiVisible) != 0;
+                }
+                targetPeer.neuromodsUsed = posePacket.neuromodsUsed;
+                targetPeer.statusBadgesMask = posePacket.statusBadgesMask;
+            };
             if (packet.sourceAccountToken != m_primaryRemotePeerToken)
             {
+                if (sourcePeer.lastPoseSequence == 0 ||
+                    CoopSerialSequence::IsAfter(packet.sequence, sourcePeer.lastPoseSequence))
+                {
+                    applyPeerPoseVitals(sourcePeer, packet);
+                }
                 ApplyAdditionalRemotePose(sourcePeer, packet);
                 continue;
             }
@@ -75595,6 +78505,7 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             }
             CoopSerialSequence::Observe(packet.sequence, sourcePeer.lastPoseSequence);
             sourcePeer.location = Vec3(packet.px, packet.py, packet.pz);
+            applyPeerPoseVitals(sourcePeer, packet);
             m_lastPrimaryRemotePosePacket = packet;
             m_hasLastPrimaryRemotePosePacket = true;
 
@@ -75638,7 +78549,7 @@ void ModMain::TickReceivePackets(const char* failurePrefix)
             CoopProtocol::PlayerStatusPacket packet = {};
             std::memcpy(&packet, packetBuffer, sizeof(packet));
 
-            if (!IsSessionGameplayReady())
+            if (!HasConnectedWorldSession())
                 continue;
 
             HandlePlayerStatus(packet);
@@ -75846,9 +78757,8 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
                 token.erase(std::remove_if(token.begin(), token.end(), [](unsigned char ch) { return std::isspace(ch) != 0; }), token.end());
                 if (token.empty())
                     continue;
-                char* end = nullptr;
-                const uint64_t parsed = std::strtoull(token.c_str(), &end, 0);
-                if (end && *end == '\0' && parsed == packet.accountToken)
+                uint64_t parsed = 0;
+                if (CoopIdentityConfig::ParseAccountTokenOrId(token, parsed) && parsed == packet.accountToken)
                 {
                     allowlisted = true;
                     break;
@@ -75858,6 +78768,23 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
             {
                 SendSessionReject(CoopProtocol::SessionRejectReason::WrongPassword, "player is not on the allowlist", fromAddress, fromPort);
                 m_networkStatus = "rejected player not on allowlist";
+                admissionAuthorized = false;
+            }
+        }
+        else if (m_serverAccessMode == 3)
+        {
+            const auto& friends = m_identityConfig.Data().friends;
+            const bool isFriend = std::any_of(
+                friends.begin(),
+                friends.end(),
+                [&packet](const CoopFriendEntry& friendEntry)
+                {
+                    return friendEntry.accountToken == packet.accountToken;
+                });
+            if (!isFriend)
+            {
+                SendSessionReject(CoopProtocol::SessionRejectReason::WrongPassword, "host is in friends-only mode", fromAddress, fromPort);
+                m_networkStatus = "rejected non-friend in friends-only mode";
                 admissionAuthorized = false;
             }
         }
@@ -76081,6 +79008,23 @@ bool ModMain::HandleSessionHello(const CoopProtocol::SessionHelloPacket& packet,
         m_lastRuntimeCleanupRemoteUsername = m_lastRemoteUsername;
     }
 
+    if (m_networkMode == CoopNetworkMode::Client &&
+        m_clientParallelHostLoadActive &&
+        !m_clientParallelHostLoadConfirmed &&
+        packetWorldEpoch != 0 &&
+        packetWorldEpoch == m_saveTransferWorldEpoch &&
+        (peer.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0 &&
+        (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0)
+    {
+        m_clientParallelHostLoadConfirmed = true;
+        m_remoteHostLoadNoticeStartTime = -1.0f;
+        m_remoteHostLoadNoticeGraceUntil = -1.0f;
+        m_lastWorldSyncEvent = "confirmed parallel host load via host session hello";
+        LogCoop(m_lastWorldSyncEvent);
+        if (!m_saveLoadGuardActive && m_localWorldEpoch == packetWorldEpoch)
+            SendClientWorldReady();
+    }
+
     UpdateSessionGate();
     peer.sessionReady = m_sessionGameplayReady;
     StoreActiveRemotePeerContext();
@@ -76118,11 +79062,12 @@ void ModMain::HandleAreaLease(const CoopProtocol::AreaLeasePacket& packet)
     if (command == CoopProtocol::AreaLeaseCommand::Ready ||
         command == CoopProtocol::AreaLeaseCommand::Freeze)
     {
+        const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
         const bool validReady =
             m_networkMode == CoopNetworkMode::Host &&
             m_areaLeaseActive &&
             packet.worldEpoch != 0 &&
-            packet.worldEpoch == m_localWorldEpoch &&
+            packet.worldEpoch == activeHostEpoch &&
             packet.leaseEpoch == m_areaLeaseEpoch &&
             packet.areaId == m_areaLeaseAreaId &&
             packet.areaLevelEpoch == m_areaLeaseLevelEpoch &&
@@ -76192,6 +79137,9 @@ void ModMain::HandleAreaLease(const CoopProtocol::AreaLeasePacket& packet)
         return;
     }
 
+    const bool hostActiveInSameLevel =
+        (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+        IsKnownSameLevel(m_localLevelName, m_remoteLevelName);
     if (command != CoopProtocol::AreaLeaseCommand::Grant ||
         packet.areaId == 0 ||
         packet.areaLevelEpoch == 0 ||
@@ -76200,7 +79148,7 @@ void ModMain::HandleAreaLease(const CoopProtocol::AreaLeasePacket& packet)
         packet.areaId != m_localLevelId ||
         packet.areaLevelEpoch != m_localLevelEpoch ||
         !IsKnownSameLevel(levelName, m_localLevelName) ||
-        IsKnownSameLevel(m_localLevelName, m_remoteLevelName) ||
+        hostActiveInSameLevel ||
         (m_areaLeaseActive && packet.leaseEpoch < m_areaLeaseEpoch))
     {
         ++m_areaLeaseDroppedPackets;
@@ -76305,20 +79253,79 @@ void ModMain::HandleRemotePlayerDamage(const CoopProtocol::RemotePlayerDamagePac
 
 void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
 {
-    if (CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, m_lastPlayerStatusSequence))
-    {
-        m_networkStatus =
-            "ignored stale player status seq " + std::to_string(packet.sequence) +
-            " last " + std::to_string(m_lastPlayerStatusSequence) +
-            " flags " + std::to_string(packet.flags);
-        return;
-    }
-
     const bool downed = (packet.flags & CoopProtocol::kPlayerStatusFlagDowned) != 0;
     const bool revived = (packet.flags & CoopProtocol::kPlayerStatusFlagRevived) != 0;
     const bool teamWipe = (packet.flags & CoopProtocol::kPlayerStatusFlagTeamWipe) != 0;
     const bool teleport = (packet.flags & CoopProtocol::kPlayerStatusFlagTeleport) != 0;
     const bool targetLocalPlayer = (packet.flags & CoopProtocol::kPlayerStatusFlagTargetLocalPlayer) != 0;
+    const bool reviveInProgress = (packet.flags & CoopProtocol::kPlayerStatusFlagReviveInProgress) != 0;
+
+    const CoopRevivePolicy::PlayerStatusRoutingDecision routing =
+        CoopRevivePolicy::EvaluatePlayerStatusRouting(
+            m_networkMode == CoopNetworkMode::Host,
+            GetLocalAccountToken(),
+            packet.sourceAccountToken,
+            packet.targetAccountToken,
+            targetLocalPlayer,
+            reviveInProgress,
+            downed,
+            revived);
+
+    // Unreliable revive-in-progress heartbeats bypass m_lastPlayerStatusSequence
+    // so they never stall or get rejected by reliable Downed/Revived packets.
+    if (reviveInProgress)
+    {
+        if (routing.relayToTargetToken != 0)
+        {
+            const auto targetIt = m_remotePeers.find(routing.relayToTargetToken);
+            if (targetIt != m_remotePeers.end() && targetIt->second.address != 0 && targetIt->second.port != 0)
+            {
+                SendPacketTo(
+                    &packet,
+                    sizeof(packet),
+                    targetIt->second.address,
+                    targetIt->second.port,
+                    "relay revive progress failed");
+            }
+            return;
+        }
+
+        if (routing.applyLocally && m_localPlayerDowned)
+        {
+            const float progress = std::clamp(std::isfinite(packet.health) ? packet.health : 0.0f, 0.0f, 1.0f);
+            if (progress > 0.0f)
+            {
+                m_localBeingRevivedRemainingSeconds = CoopRevivePolicy::kReviveInProgressTimeoutSeconds;
+                m_localBeingRevivedProgress = progress;
+                m_localBeingRevivedByToken = packet.sourceAccountToken;
+            }
+            else if (m_localBeingRevivedByToken == 0 || m_localBeingRevivedByToken == packet.sourceAccountToken)
+            {
+                m_localBeingRevivedRemainingSeconds = 0.0f;
+                m_localBeingRevivedProgress = 0.0f;
+                m_localBeingRevivedByToken = 0;
+            }
+        }
+        return;
+    }
+
+    uint32_t* sequenceTracker = &m_lastPlayerStatusSequence;
+    if (packet.sourceAccountToken != 0 && packet.sourceAccountToken != m_activeRemotePeerToken)
+    {
+        auto sourcePeerIt = m_remotePeers.find(packet.sourceAccountToken);
+        if (sourcePeerIt != m_remotePeers.end())
+            sequenceTracker = &sourcePeerIt->second.lastPlayerStatusSequence;
+    }
+
+    if (CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, *sequenceTracker))
+    {
+        m_networkStatus =
+            "ignored stale player status seq " + std::to_string(packet.sequence) +
+            " last " + std::to_string(*sequenceTracker) +
+            " flags " + std::to_string(packet.flags);
+        return;
+    }
+
     const Vec3 position(packet.px, packet.py, packet.pz);
     const Quat rotation(packet.qw, packet.qx, packet.qy, packet.qz);
     if (!IsFiniteTransform(position, rotation))
@@ -76327,8 +79334,44 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
         return;
     }
 
-    CoopSerialSequence::Observe(packet.sequence, m_lastPlayerStatusSequence);
+    CoopSerialSequence::Observe(packet.sequence, *sequenceTracker);
+    if (sequenceTracker == &m_lastPlayerStatusSequence && m_activeRemotePeerToken != 0)
+    {
+        if (auto activeIt = m_remotePeers.find(m_activeRemotePeerToken); activeIt != m_remotePeers.end())
+            activeIt->second.lastPlayerStatusSequence = m_lastPlayerStatusSequence;
+    }
     ++m_receivedPlayerStatusPackets;
+
+    // Multi-peer Host relay: Client A reviving Client B.
+    if (routing.relayToTargetToken != 0)
+    {
+        const auto targetIt = m_remotePeers.find(routing.relayToTargetToken);
+        if (targetIt != m_remotePeers.end() && targetIt->second.address != 0 && targetIt->second.port != 0)
+        {
+            if (revived)
+            {
+                targetIt->second.downed = false;
+                targetIt->second.reviveSuppressDownedPoseSeconds = kPostReviveDownedGraceSeconds;
+                if (targetIt->second.proxyEntityId != INVALID_ENTITYID)
+                    UnregisterProxyReviveInteraction(targetIt->second.proxyEntityId);
+                if (routing.relayToTargetToken == m_activeRemotePeerToken)
+                {
+                    m_remotePlayerDowned = false;
+                    m_remoteReviveSuppressDownedPoseSeconds = kPostReviveDownedGraceSeconds;
+                }
+                RefreshHostTeamWipeState("relayed client revive");
+            }
+            SendPlayerStatusTo(packet, targetIt->second.address, targetIt->second.port, "relay player status failed");
+            for (int i = 0; i < 2; ++i)
+                SendPacketTo(&packet, sizeof(packet), targetIt->second.address, targetIt->second.port, "relay player status burst failed");
+            m_networkStatus = "relayed player status to target " + std::to_string(routing.relayToTargetToken);
+        }
+        return;
+    }
+
+    if (!routing.applyLocally)
+        return;
+
     const bool authoritativeTeamWipe =
         teamWipe &&
         m_networkMode == CoopNetworkMode::Client &&
@@ -76338,7 +79381,7 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
 
     if (targetLocalPlayer)
     {
-        if (teleport)
+        if (teleport && IsSessionGameplayReady())
             TeleportLocalPlayer(position, rotation);
 
         if (revived)
@@ -76363,49 +79406,99 @@ void ModMain::HandlePlayerStatus(const CoopProtocol::PlayerStatusPacket& packet)
         return;
     }
 
-    if (teleport)
+    const uint64_t statusPeerToken = packet.sourceAccountToken != 0 ? packet.sourceAccountToken : m_activeRemotePeerToken;
+    auto statusPeerIt = m_remotePeers.find(statusPeerToken);
+
+    if (teleport && IsSessionGameplayReady())
     {
-        m_remotePlayerLocation = position;
-        const auto peerIt = m_remotePeers.find(m_activeRemotePeerToken);
-        if (peerIt != m_remotePeers.end())
+        if (statusPeerToken == m_activeRemotePeerToken)
+            m_remotePlayerLocation = position;
+        if (statusPeerIt != m_remotePeers.end())
         {
-            peerIt->second.location = position;
-            ResetRemotePeerPoseSmoothing(peerIt->second, position, rotation, true);
-            peerIt->second.poseSmoothing.targetSequence = packet.sequence;
-            BeginRemotePeerPoseQuarantine(peerIt->second);
+            statusPeerIt->second.location = position;
+            ResetRemotePeerPoseSmoothing(statusPeerIt->second, position, rotation, true);
+            statusPeerIt->second.poseSmoothing.targetSequence = packet.sequence;
+            BeginRemotePeerPoseQuarantine(statusPeerIt->second);
         }
-        if (IEntity* proxyEntity = GetProxyEntity())
+        IEntity* proxyEntity = statusPeerIt != m_remotePeers.end() && statusPeerIt->second.proxyEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem
+            ? gEnv->pEntitySystem->GetEntity(statusPeerIt->second.proxyEntityId)
+            : GetProxyEntity();
+        if (proxyEntity)
         {
             const bool transformApplied = ApplyRemoteProxyTransform(
                 *proxyEntity,
                 position,
                 rotation,
                 "remote player status teleport");
-            if (transformApplied && peerIt != m_remotePeers.end())
+            if (transformApplied && statusPeerIt != m_remotePeers.end())
             {
-                peerIt->second.poseSmoothing.hardSnapPending = false;
+                statusPeerIt->second.poseSmoothing.hardSnapPending = false;
             }
-            ResetProxyHealthBaseline();
+            if (statusPeerToken == m_activeRemotePeerToken)
+                ResetProxyHealthBaseline();
         }
     }
     else if (downed || revived)
     {
         // Down/revive is a presentation reset as well as an animation edge;
         // do not carry the prior locomotion velocity through that transition.
-        const auto peerIt = m_remotePeers.find(m_activeRemotePeerToken);
-        if (peerIt != m_remotePeers.end())
+        if (statusPeerIt != m_remotePeers.end())
         {
-            peerIt->second.location = position;
-            ResetRemotePeerPoseSmoothing(peerIt->second, position, rotation, true);
-            peerIt->second.poseSmoothing.targetSequence = packet.sequence;
-            BeginRemotePeerPoseQuarantine(peerIt->second);
+            statusPeerIt->second.location = position;
+            ResetRemotePeerPoseSmoothing(statusPeerIt->second, position, rotation, true);
+            statusPeerIt->second.poseSmoothing.targetSequence = packet.sequence;
+            BeginRemotePeerPoseQuarantine(statusPeerIt->second);
         }
     }
 
-    if (revived)
-        SetRemotePlayerDowned(false);
-    else if (downed)
-        SetRemotePlayerDowned(true);
+    if (statusPeerIt != m_remotePeers.end())
+    {
+        if (packet.maxHealth > 0.0f && std::isfinite(packet.health) && std::isfinite(packet.maxHealth))
+        {
+            statusPeerIt->second.health = std::max(0.0f, packet.health);
+            statusPeerIt->second.maxHealth = packet.maxHealth;
+            statusPeerIt->second.vitalsValid = true;
+        }
+        if (revived)
+        {
+            statusPeerIt->second.downed = false;
+            statusPeerIt->second.reviveSuppressDownedPoseSeconds = 0.0f;
+            if (statusPeerIt->second.proxyEntityId != INVALID_ENTITYID)
+                UnregisterProxyReviveInteraction(statusPeerIt->second.proxyEntityId);
+        }
+        else if (downed && statusPeerIt->second.reviveSuppressDownedPoseSeconds <= 0.0f)
+        {
+            statusPeerIt->second.downed = true;
+            if (statusPeerIt->second.proxyEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            {
+                if (IEntity* peerProxy = gEnv->pEntitySystem->GetEntity(statusPeerIt->second.proxyEntityId))
+                    RegisterProxyReviveInteraction(*peerProxy);
+            }
+        }
+    }
+
+    if (statusPeerToken == m_activeRemotePeerToken)
+    {
+        if (revived)
+            SetRemotePlayerDowned(false);
+        else if (downed)
+            SetRemotePlayerDowned(true);
+    }
+    else if (downed || revived)
+    {
+        RefreshHostTeamWipeState(downed ? "remote peer downed" : "remote peer revived");
+    }
+
+    // Multi-peer Host broadcast: propagate peer downed/revived status to other Clients.
+    if (routing.broadcastToOtherPeers && m_remotePeers.size() > 1)
+    {
+        for (const auto& entry : m_remotePeers)
+        {
+            if (entry.first == statusPeerToken || entry.second.address == 0 || entry.second.port == 0)
+                continue;
+            SendPlayerStatusTo(packet, entry.second.address, entry.second.port, "broadcast peer status failed");
+        }
+    }
 
     if (m_networkMode == CoopNetworkMode::Host && downed && m_autoTeleportRemoteDownedToHost)
         TeleportRemoteProxyNearLocal(packet.reason);
@@ -77356,11 +80449,13 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
 
         bool removed = false;
         bool nativeBreak = false;
+        bool immediateDestroy = false;
         bool fallbackRemove = false;
         bool islandBreak = false;
         bool physicsRemove = false;
         bool guidMatch = false;
         bool nearestMatch = false;
+        bool stillExists = false;
         std::string removeReason;
         std::string identityReason;
         if (remoteGooEntityId != INVALID_ENTITYID &&
@@ -77398,7 +80493,9 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                 }
             }
         }
-        if (remoteGooEntityId == INVALID_ENTITYID && IsFiniteVec3Trace(destroyPosition))
+        if (remoteGooEntityId == INVALID_ENTITYID &&
+            IsFiniteVec3Trace(destroyPosition) &&
+            destroyPosition.GetLengthSquared() > 0.0001f)
         {
             EntityId nearestEntityId = INVALID_ENTITYID;
             std::string nearestDetail;
@@ -77439,6 +80536,21 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                     &removeReason);
             }
 
+            if (gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr)
+            {
+                if (CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId))
+                {
+                    immediateDestroy = TryGuardedVoidCall(
+                        "remote goo destroy projectile Destroy immediate",
+                        [goo]()
+                        {
+                            goo->Destroy(false, true);
+                        },
+                        removeReason.empty() ? &removeReason : nullptr);
+                }
+            }
+
+            stillExists = gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
             CGame* game = gEnv->pGame ? static_cast<CGame*>(gEnv->pGame) : nullptr;
             CArkProjectileGooPhysicsManager* gooPhysicsManager =
                 game && game->m_pArkProjectileGooPhysicsManager
@@ -77448,7 +80560,7 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                 game && game->m_pArkGlooIslandNavLinkManager
                     ? game->m_pArkGlooIslandNavLinkManager.get()
                     : nullptr;
-            if (!nativeBreak && glooIslandManager)
+            if (stillExists && glooIslandManager)
             {
                 islandBreak = TryGuardedVoidCall(
                     "remote goo destroy GlooIsland::Break",
@@ -77460,7 +80572,7 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             }
 
             const unsigned relatedEntityId = packet.ownerId != 0 ? packet.ownerId : INVALID_ENTITYID;
-            if (!nativeBreak && gooPhysicsManager)
+            if (stillExists && gooPhysicsManager)
             {
                 bool dynamicRemove = false;
                 bool staticRemove = false;
@@ -77549,8 +80661,7 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
 
             const bool stillExistsAfterBreak =
                 gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
-            if (((!nativeBreak && !islandBreak && !physicsRemove) || EnvFlagEnabled("COOP_GOO_REMOTE_DESTROY_FALLBACK_REMOVE")) &&
-                stillExistsAfterBreak)
+            if (stillExistsAfterBreak)
             {
                 fallbackRemove = TryGuardedVoidCall(
                     "remote goo destroy RemoveEntity fallback",
@@ -77561,37 +80672,8 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                     removeReason.empty() ? &removeReason : nullptr);
             }
 
-            removed =
-                nativeBreak ||
-                islandBreak ||
-                physicsRemove ||
-                fallbackRemove ||
-                gEnv->pEntitySystem->GetEntity(remoteGooEntityId) == nullptr;
-            if (!removed && CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId))
-            {
-                CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId);
-                fallbackRemove = TryGuardedVoidCall(
-                    "remote goo destroy projectile Destroy fallback",
-                    [goo]()
-                    {
-                        goo->Destroy(false, true);
-                    },
-                    removeReason.empty() ? &removeReason : nullptr);
-                removed = fallbackRemove ||
-                    gEnv->pEntitySystem->GetEntity(remoteGooEntityId) == nullptr;
-            }
-            if (!removed && gEnv->pEntitySystem->GetEntity(remoteGooEntityId))
-            {
-                fallbackRemove = TryGuardedVoidCall(
-                    "remote goo destroy RemoveEntity final fallback",
-                    [remoteGooEntityId]()
-                    {
-                        gEnv->pEntitySystem->RemoveEntity(remoteGooEntityId, true);
-                    },
-                    removeReason.empty() ? &removeReason : nullptr);
-                removed = fallbackRemove ||
-                    gEnv->pEntitySystem->GetEntity(remoteGooEntityId) == nullptr;
-            }
+            stillExists = gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
+            removed = !stillExists || fallbackRemove || immediateDestroy || nativeBreak;
             m_applyingRemoteGooResult = false;
             if (m_networkOriginatedGooDestroyDepth > 0)
                 --m_networkOriginatedGooDestroyDepth;
@@ -77602,6 +80684,9 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             m_remoteGooSourceToEntityIds.erase(packet.projectileId);
             m_remoteGooSourceToEntityIds.erase(remoteGooEntityId);
             m_remoteGooSourceToEnemyNetIds.erase(packet.projectileId);
+            ForgetLocalGooSpawnContext(remoteGooEntityId);
+            if (packet.projectileId != 0)
+                ForgetLocalGooSpawnContext(static_cast<EntityId>(packet.projectileId));
         }
 
         if (remoteGooEntityId == INVALID_ENTITYID &&
@@ -77624,7 +80709,20 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
                     },
                     &removeReason);
             }
-            if (!nativeBreak || EnvFlagEnabled("COOP_GOO_REMOTE_DESTROY_FALLBACK_REMOVE"))
+            if (gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr)
+            {
+                if (CArkProjectileGoo* goo = CArkProjectileGoo::GetProjectileGooFromEntityId(remoteGooEntityId))
+                {
+                    immediateDestroy = TryGuardedVoidCall(
+                        "remote goo destroy local source Destroy immediate",
+                        [goo]()
+                        {
+                            goo->Destroy(false, true);
+                        },
+                        removeReason.empty() ? &removeReason : nullptr);
+                }
+            }
+            if (gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr)
             {
                 fallbackRemove = TryGuardedVoidCall(
                     "remote goo destroy local source RemoveEntity fallback",
@@ -77637,7 +80735,8 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             m_applyingRemoteGooResult = false;
             if (m_networkOriginatedGooDestroyDepth > 0)
                 --m_networkOriginatedGooDestroyDepth;
-            removed = nativeBreak || fallbackRemove;
+            stillExists = gEnv->pEntitySystem->GetEntity(remoteGooEntityId) != nullptr;
+            removed = !stillExists || nativeBreak || immediateDestroy || fallbackRemove;
         }
 
         ++m_appliedGooDestroyPackets;
@@ -77648,6 +80747,8 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
             " guid=" + std::to_string(packet.sourceGuid) +
             " removed=" + std::to_string(removed ? 1 : 0) +
             " nativeBreak=" + std::to_string(nativeBreak ? 1 : 0) +
+            " immediateDestroy=" + std::to_string(immediateDestroy ? 1 : 0) +
+            " stillExists=" + std::to_string(stillExists ? 1 : 0) +
             " islandBreak=" + std::to_string(islandBreak ? 1 : 0) +
             " physicsRemove=" + std::to_string(physicsRemove ? 1 : 0) +
             " fallback=" + std::to_string(fallbackRemove ? 1 : 0) +
@@ -77796,11 +80897,31 @@ void ModMain::HandleGooResult(const CoopProtocol::GooResultPacket& packet)
         if (spawnedGooEntityId != INVALID_ENTITYID)
         {
             m_remoteGooResultEntityIds.insert(spawnedGooEntityId);
+            ForgetSentLocalGooDestroySource(spawnedGooEntityId);
             if (packet.projectileId != 0)
             {
                 m_remoteGooSourceToEntityIds[packet.projectileId] = spawnedGooEntityId;
                 m_remoteGooEntityToSourceIds[spawnedGooEntityId] = packet.projectileId;
+                ForgetSentLocalGooDestroySource(static_cast<EntityId>(packet.projectileId));
             }
+            GooSpawnContext remoteContext;
+            remoteContext.position = hardFinalPosition;
+            remoteContext.direction = direction;
+            remoteContext.scale = scale;
+            remoteContext.sourceGuid = packet.sourceGuid;
+            if (gEnv && gEnv->pEntitySystem)
+            {
+                if (IEntity* entity = gEnv->pEntitySystem->GetEntity(spawnedGooEntityId))
+                {
+                    uint64_t localGuid = 0;
+                    if (TryGuardedCall("remote goo context guid", [entity]() -> EntityGUID { return entity->GetGuid(); }, localGuid, nullptr) &&
+                        localGuid != 0)
+                    {
+                        remoteContext.sourceGuid = localGuid;
+                    }
+                }
+            }
+            RememberLocalGooSpawnContext(spawnedGooEntityId, remoteContext);
         }
     }
 
@@ -78328,9 +81449,15 @@ void ModMain::HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventP
     const bool turretStateEvent =
         packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretSnapshot ||
         packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretBrokenState;
+    const bool turretLocalPlayerFireEvent =
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire &&
+        (packet.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0;
+    const uint64_t abilitySeqKey = turretLocalPlayerFireEvent
+        ? (packet.enemyNetId ^ (packet.authorityOwnerAccountToken * 0x9e3779b97f4a7c15ULL))
+        : packet.enemyNetId;
     uint32_t& lastSequence = turretStateEvent
         ? m_turretStateLastSequences[packet.enemyNetId]
-        : m_enemyAbilityFxLastSequences[packet.enemyNetId];
+        : m_enemyAbilityFxLastSequences[abilitySeqKey];
     if (CoopSerialSequence::IsStaleOrDuplicate(packet.sequence, lastSequence))
         return;
 
@@ -78390,11 +81517,22 @@ void ModMain::HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventP
     if (packet.abilityKind == CoopProtocol::kEnemyAbilityFxTurretFire)
     {
         const auto authorityIt = m_turretAuthorities.find(packet.enemyNetId);
-        const bool validAuthority = authorityIt != m_turretAuthorities.end() &&
-            authorityIt->second.ownerAccountToken == packet.authorityOwnerAccountToken &&
-            authorityIt->second.epoch == packet.authorityEpoch &&
-            (m_activePacketSourceAccountToken == 0 ||
-                m_activePacketSourceAccountToken == packet.authorityOwnerAccountToken);
+        const bool hasAuthority = authorityIt != m_turretAuthorities.end();
+        const bool packetTargetsSourceLocalPlayer =
+            (packet.flags & CoopProtocol::kEnemyAbilityFxFlagTurretLocalPlayerTarget) != 0 &&
+            packet.authorityOwnerAccountToken != 0;
+        const bool sourceIsKnownPeerOrHost =
+            (m_networkMode == CoopNetworkMode::Client) ||
+            (m_activePacketSourceAccountToken != 0 &&
+                m_remotePeers.find(m_activePacketSourceAccountToken) != m_remotePeers.end());
+        const bool validAuthority = CoopTurretTyphonPolicy::ShouldAcceptRemoteTurretFireFx(
+            hasAuthority,
+            hasAuthority && authorityIt->second.ownerAccountToken == packet.authorityOwnerAccountToken,
+            hasAuthority && authorityIt->second.epoch == packet.authorityEpoch,
+            m_activePacketSourceAccountToken == 0 ||
+                m_activePacketSourceAccountToken == packet.authorityOwnerAccountToken,
+            packetTargetsSourceLocalPlayer,
+            sourceIsKnownPeerOrHost);
         if (!validAuthority)
         {
             ++m_droppedEnemyAbilityFxPackets;
@@ -78515,7 +81653,10 @@ void ModMain::HandleEnemyAbilityFxEvent(const CoopProtocol::EnemyAbilityFxEventP
 
     const bool npcMimicryEvent =
         packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryBegin ||
-        packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd;
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxNpcMimicryEnd ||
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph ||
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftBegin ||
+        packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftEnd;
     if (npcMimicryEvent)
     {
         const bool sourceMatchesPacket =
@@ -78866,29 +82007,152 @@ void ModMain::SendHostLoadStartingNotice(const char* reason)
     }
 }
 
+bool ModMain::IsHostWorldReadyForSaveTransfer() const
+{
+    return IsGameReady() &&
+        !m_saveLoadGuardActive &&
+        !m_waitingForPostLoadContinue &&
+        !m_pendingPostLoadResync;
+}
+
+bool ModMain::IsEndpointDirectP2P(uint32_t address, uint16_t port) const
+{
+    if (!CoopNetTransport::IsVirtualEndpoint(address, port))
+        return true;
+    const uint16_t peerId = CoopNetTransport::PeerIdFromVirtualPort(port);
+    return m_coopNetSession.IsOpen() &&
+        m_coopNetSession.GetPeerState(peerId) == COOPNET_STATE_DIRECT_P2P;
+}
+
+size_t ModMain::CountQueuedReliableForEndpoint(uint32_t address, uint16_t port) const
+{
+    size_t count = 0;
+    for (const PendingReliablePacket& pending : m_reliableSendQueue)
+    {
+        if (pending.address == address && pending.port == port)
+            ++count;
+    }
+    return count;
+}
+
+bool ModMain::AnyHostPeerSaveTransferSending() const
+{
+    for (const auto& entry : m_hostPeerSaveTransfers)
+    {
+        if (entry.second.sending)
+            return true;
+    }
+    return false;
+}
+
+bool ModMain::AnyHostPeerSaveTransferWaitingForSnapshot() const
+{
+    for (const auto& entry : m_hostPeerSaveTransfers)
+    {
+        if (entry.second.waitingForSnapshot)
+            return true;
+    }
+    return false;
+}
+
+void ModMain::RefreshHostSaveTransferSummary()
+{
+    if (m_networkMode != CoopNetworkMode::Host)
+        return;
+
+    const CoopSaveTransferPolicy::PeerSaveTransferSlot* summarySlot = nullptr;
+    if (m_activeRemotePeerToken != 0)
+    {
+        if (const auto it = m_hostPeerSaveTransfers.find(m_activeRemotePeerToken);
+            it != m_hostPeerSaveTransfers.end())
+        {
+            summarySlot = &it->second;
+        }
+    }
+    if (!summarySlot)
+    {
+        for (const auto& entry : m_hostPeerSaveTransfers)
+        {
+            if (entry.second.sending)
+            {
+                summarySlot = &entry.second;
+                break;
+            }
+        }
+    }
+    if (!summarySlot && !m_hostPeerSaveTransfers.empty())
+        summarySlot = &m_hostPeerSaveTransfers.begin()->second;
+
+    m_saveTransferSending = AnyHostPeerSaveTransferSending();
+    if (summarySlot)
+    {
+        m_saveTransferAccountToken = summarySlot->accountToken;
+        m_saveTransferAddress = summarySlot->address;
+        m_saveTransferPort = summarySlot->port;
+        m_saveTransferId = summarySlot->transferId;
+        m_saveTransferWorldEpoch = summarySlot->worldEpoch;
+        m_saveTransferTotalBytes = summarySlot->totalBytes;
+        m_saveTransferChunkCount = summarySlot->chunkCount;
+        m_saveTransferNextChunk = summarySlot->nextChunk;
+        m_saveTransferChecksum = summarySlot->checksum;
+        m_saveTransferStarted = summarySlot->started;
+        m_saveTransferComplete = summarySlot->complete;
+    }
+    else if (!m_saveTransferSnapshotPending)
+    {
+        m_saveTransferStarted = false;
+        m_saveTransferComplete = false;
+    }
+}
+
+bool ModMain::HasCompletedSaveTransferForCurrentEpoch(uint64_t accountToken) const
+{
+    if (accountToken != 0)
+    {
+        if (const auto it = m_hostPeerSaveTransfers.find(accountToken);
+            it != m_hostPeerSaveTransfers.end())
+        {
+            return it->second.started &&
+                it->second.complete &&
+                it->second.worldEpoch != 0 &&
+                it->second.worldEpoch == m_localWorldEpoch;
+        }
+    }
+    return m_saveTransferStarted &&
+        m_saveTransferComplete &&
+        m_saveTransferWorldEpoch != 0 &&
+        m_saveTransferWorldEpoch == m_localWorldEpoch &&
+        (accountToken == 0 || m_saveTransferAccountToken == accountToken);
+}
+
 void ModMain::SendHostWorldOffer(bool loadCommand)
 {
     if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket || !m_hasRemoteEndpoint)
         return;
 
-    if (loadCommand && !IsGameReady())
+    if (loadCommand && !IsHostWorldReadyForSaveTransfer())
     {
         m_hasPendingHostWorldOffer = true;
         m_lastWorldSyncEvent = "host load command deferred; host not game ready";
         return;
     }
 
-    if (loadCommand &&
-        (m_saveTransferSending || m_saveTransferSnapshotPending || m_hostInternalSnapshotSaveActive))
+    const uint64_t targetToken = GetRemoteAccountToken();
+    if (loadCommand && targetToken != 0)
     {
-        m_lastWorldSyncEvent = "host load command suppressed; save transfer busy";
-        LogCoop(m_lastWorldSyncEvent);
-        return;
+        if (const auto it = m_hostPeerSaveTransfers.find(targetToken);
+            it != m_hostPeerSaveTransfers.end() &&
+            (it->second.sending || it->second.waitingForSnapshot) &&
+            it->second.worldEpoch == m_localWorldEpoch)
+        {
+            m_lastWorldSyncEvent = "host load command suppressed; peer save transfer busy";
+            LogCoop(m_lastWorldSyncEvent);
+            return;
+        }
     }
 
     if (loadCommand &&
-        m_saveTransferStarted &&
-        m_saveTransferAccountToken == m_activeRemotePeerToken &&
+        HasCompletedSaveTransferForCurrentEpoch(targetToken) &&
         !m_sessionGameplayReady &&
         !m_pendingHostSaveLoadBroadcastAfterLoad)
     {
@@ -78974,6 +82238,19 @@ void ModMain::SendClientWorldReady()
         m_clientConnectStartTime = GetNowSeconds();
     }
 
+    if (m_clientParallelHostLoadActive &&
+        !m_clientParallelHostLoadConfirmed &&
+        m_hasRemoteSession &&
+        m_saveTransferWorldEpoch != 0 &&
+        m_remoteWorldEpoch == m_saveTransferWorldEpoch &&
+        (m_remoteSessionFlags & CoopProtocol::kSessionFlagHostAuthority) != 0 &&
+        (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0)
+    {
+        m_clientParallelHostLoadConfirmed = true;
+        m_lastWorldSyncEvent = "confirmed parallel host load from existing host session";
+        LogCoop(m_lastWorldSyncEvent);
+    }
+
     if (m_clientParallelHostLoadActive && !m_clientParallelHostLoadConfirmed)
     {
         m_lastWorldSyncEvent = "client load complete; waiting for host load confirmation";
@@ -78981,14 +82258,17 @@ void ModMain::SendClientWorldReady()
         return;
     }
 
-    sockaddr_in targetAddress = {};
-    targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
     {
-        m_lastWorldSyncEvent = "invalid host address for world ready";
+        m_lastWorldSyncEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for world ready";
         return;
     }
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::WorldSyncPacket packet = {};
     if (!BuildWorldSyncPacket(packet, CoopProtocol::WorldSyncCommand::ClientWorldReady, 0))
@@ -79027,8 +82307,7 @@ void ModMain::TickWorldSyncControl(float frameTime)
             return;
 
         const bool waitingForPreviousTransferAck =
-            m_saveTransferStarted &&
-            m_saveTransferComplete &&
+            HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) &&
             !m_sessionGameplayReady;
         if (waitingForPreviousTransferAck && !m_hasPendingHostWorldOffer)
             return;
@@ -79043,9 +82322,9 @@ void ModMain::TickWorldSyncControl(float frameTime)
                 return;
             m_worldSyncRequestAccumulator = 0.0f;
 
-            if (IsGameReady())
+            if (IsHostWorldReadyForSaveTransfer())
                 SendHostWorldOffer(true);
-            else
+            else if (!m_saveLoadGuardActive && !m_waitingForPostLoadContinue && !m_pendingPostLoadResync)
                 SendHostWorldOffer(false);
         }
         return;
@@ -79073,14 +82352,17 @@ void ModMain::TickWorldSyncControl(float frameTime)
 
     m_worldSyncRequestAccumulator = 0.0f;
 
-    sockaddr_in targetAddress = {};
-    targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
     {
-        m_lastWorldSyncEvent = "invalid host address for world request";
+        m_lastWorldSyncEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for world request";
         return;
     }
+    sockaddr_in targetAddress = {};
+    targetAddress.sin_family = AF_INET;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::WorldSyncPacket packet = {};
     if (!BuildWorldSyncPacket(packet, CoopProtocol::WorldSyncCommand::ClientNeedsHostWorld, 0))
@@ -79088,6 +82370,75 @@ void ModMain::TickWorldSyncControl(float frameTime)
 
     if (SendWorldSyncTo(packet, targetAddress.sin_addr.s_addr, targetAddress.sin_port, "client world request send failed"))
         m_lastWorldSyncEvent = "sent host world request";
+}
+
+bool ModMain::IsOnMainThread() const
+{
+    const uint32_t mainId = m_mainThreadId.load(std::memory_order_relaxed);
+    return mainId == 0 || mainId == static_cast<uint32_t>(GetCurrentThreadId());
+}
+
+void ModMain::DrainPendingMainThreadLoadGame()
+{
+    if (!IsOnMainThread())
+        return;
+    if (m_saveLoadGuardActive && !m_waitingForPostLoadContinue)
+        return;
+
+    bool runReceivedSaveLoad = false;
+    bool runHostWorldOffer = false;
+    CoopProtocol::WorldSyncPacket hostWorldOffer = {};
+    std::string runtimeLoadPath;
+    {
+        std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+        if (m_pendingMainThreadReceivedSaveLoad)
+        {
+            runReceivedSaveLoad = true;
+            m_pendingMainThreadReceivedSaveLoad = false;
+            m_pendingMainThreadHostWorldOfferValid = false;
+            m_pendingMainThreadRuntimeLoadPath.clear();
+        }
+        else if (m_pendingMainThreadHostWorldOfferValid)
+        {
+            runHostWorldOffer = true;
+            hostWorldOffer = m_pendingMainThreadHostWorldOffer;
+            m_pendingMainThreadHostWorldOfferValid = false;
+            m_pendingMainThreadRuntimeLoadPath.clear();
+        }
+        else if (!m_pendingMainThreadRuntimeLoadPath.empty())
+        {
+            runtimeLoadPath.swap(m_pendingMainThreadRuntimeLoadPath);
+        }
+    }
+
+    if (runReceivedSaveLoad)
+    {
+        LogCoop("draining deferred received host save load on main thread");
+        TryLoadReceivedHostSave();
+        return;
+    }
+    if (runHostWorldOffer)
+    {
+        LogCoop("draining deferred direct host save load on main thread");
+        TryLoadHostWorldSave(hostWorldOffer);
+        return;
+    }
+    if (!runtimeLoadPath.empty() && gEnv && gEnv->pGame && gEnv->pGame->GetIGameFramework())
+    {
+        m_lastSaveLoadEvent = "draining deferred runtime load game on main thread: " + runtimeLoadPath;
+        LogCoop(m_lastSaveLoadEvent);
+        if (m_networkMode == CoopNetworkMode::Host && m_hasRemoteEndpoint)
+            m_pendingHostSaveLoadBroadcastAfterLoad = true;
+
+        struct ScopedAuthorizedClientLoad
+        {
+            bool& flag;
+            bool previous;
+            explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+            ~ScopedAuthorizedClientLoad() { flag = previous; }
+        } allowClientLoad(m_allowAuthorizedClientLoadGame);
+        gEnv->pGame->GetIGameFramework()->LoadGame(runtimeLoadPath.c_str(), false, true);
+    }
 }
 
 bool ModMain::TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet)
@@ -79100,6 +82451,18 @@ bool ModMain::TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet)
     {
         m_lastWorldSyncEvent = "host world needs save transfer";
         return false;
+    }
+
+    if (!IsOnMainThread())
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+            m_pendingMainThreadHostWorldOffer = packet;
+            m_pendingMainThreadHostWorldOfferValid = true;
+        }
+        m_lastWorldSyncEvent = "deferred host save load to main thread " + savePath;
+        LogCoop(m_lastWorldSyncEvent);
+        return true;
     }
 
     if (!gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
@@ -79119,6 +82482,13 @@ bool ModMain::TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet)
     m_clientAwaitingHostPlayerState = true;
     m_joinOverlayStageOverride = "Loading host map";
 
+    struct ScopedAuthorizedClientLoad
+    {
+        bool& flag;
+        bool previous;
+        explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ScopedAuthorizedClientLoad() { flag = previous; }
+    } allowClientLoad(m_allowAuthorizedClientLoadGame);
     const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(savePath.c_str(), false, true);
     if (result == eLGR_Ok || result == eLGR_Streaming)
         return true;
@@ -79174,15 +82544,33 @@ bool ModMain::BeginHostManualLoadPreload(const std::string& savePath)
     if (targetWorldEpoch == 0)
         targetWorldEpoch = 1;
 
+    m_hostPeerSaveTransfers.clear();
+    size_t attachedPeers = 0;
+    for (auto& entry : m_remotePeers)
+    {
+        RemotePeerSession& peer = entry.second;
+        if (peer.address == 0 || peer.port == 0 || peer.accountToken == 0)
+            continue;
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+        slot = {};
+        slot.accountToken = peer.accountToken;
+        slot.address = peer.address;
+        slot.port = peer.port;
+        slot.transferId = transferId;
+        slot.worldEpoch = targetWorldEpoch;
+        slot.waitingForSnapshot = true;
+        slot.started = true;
+        ++attachedPeers;
+    }
+
     m_saveTransferAddress = m_remoteAddress;
     m_saveTransferPort = m_remotePort;
     m_saveTransferAccountToken = GetRemoteAccountToken();
     m_saveTransferWorldEpoch = targetWorldEpoch;
-    if (m_saveTransferAddress == 0 ||
-        m_saveTransferPort == 0 ||
-        m_saveTransferAccountToken == 0 ||
+    if (attachedPeers == 0 ||
         !StartHostSaveTransferFromFile(resolvedPath, transferId))
     {
+        m_hostPeerSaveTransfers.clear();
         m_saveTransferWorldEpoch = 0;
         LogCoop("peer preload at native host load start unavailable; keeping post-load fallback");
         return false;
@@ -79204,35 +82592,97 @@ bool ModMain::BeginHostManualLoadPreload(const std::string& savePath)
     return true;
 }
 
-bool ModMain::BeginHostSaveTransfer()
+bool ModMain::BeginHostSaveTransferForPeer(RemotePeerSession& peer)
 {
-    if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket || !m_hasRemoteEndpoint)
-        return false;
-
-    if (m_saveTransferSending || m_saveTransferSnapshotPending || m_hostInternalSnapshotSaveActive)
+    if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket ||
+        peer.address == 0 || peer.port == 0 || peer.accountToken == 0)
     {
-        m_lastSaveTransferEvent = "host save transfer already active";
-        LogCoop(m_lastSaveTransferEvent);
+        return false;
+    }
+
+    const auto existingIt = m_hostPeerSaveTransfers.find(peer.accountToken);
+    if (existingIt != m_hostPeerSaveTransfers.end() &&
+        existingIt->second.worldEpoch == m_localWorldEpoch &&
+        (existingIt->second.sending || existingIt->second.waitingForSnapshot))
+    {
+        m_lastSaveTransferEvent = "host save transfer already active for peer";
         return true;
     }
 
-    const uint32_t nextTransferId = m_saveTransferId == std::numeric_limits<uint32_t>::max() ? 1u : m_saveTransferId + 1u;
-    if (!IsGameReady() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
+    if (!IsHostWorldReadyForSaveTransfer() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
     {
         m_lastSaveTransferEvent = "waiting for host gameplay before live snapshot";
         LogCoop(m_lastSaveTransferEvent);
         return false;
     }
 
-    const char* snapshotName = "CoopHostSnapshot";
-    m_saveTransferAddress = m_remoteAddress;
-    m_saveTransferPort = m_remotePort;
-    m_saveTransferAccountToken = GetRemoteAccountToken();
-    if (m_saveTransferAddress == 0 || m_saveTransferPort == 0 || m_saveTransferAccountToken == 0)
+    // If a live snapshot for the current world epoch is already in progress,
+    // attach this peer to the same snapshot instead of stalling or dropping it.
+    if (m_saveTransferSnapshotPending || m_hostInternalSnapshotSaveActive)
     {
-        m_lastSaveTransferEvent = "host save transfer missing target peer";
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+        slot = {};
+        slot.accountToken = peer.accountToken;
+        slot.address = peer.address;
+        slot.port = peer.port;
+        slot.transferId = m_saveTransferId == 0 ? 1u : m_saveTransferId;
+        slot.worldEpoch = m_localWorldEpoch;
+        slot.waitingForSnapshot = true;
+        slot.started = true;
+        m_lastSaveTransferEvent = "attached peer to pending host live snapshot";
+        LogCoop(m_lastSaveTransferEvent + " token=" + Hex64(peer.accountToken));
+        RefreshHostSaveTransferSummary();
+        return true;
+    }
+
+    // If another peer is already streaming a fresh packaged snapshot for this
+    // exact world epoch, immediately start streaming the cached package to this
+    // peer in parallel with zero wait.
+    if (AnyHostPeerSaveTransferSending() &&
+        !m_hostPackagedSaveBytes.empty() &&
+        m_hostPackagedSaveEpoch == m_localWorldEpoch &&
+        m_hostPackagedSaveTransferId != 0)
+    {
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+        slot = {};
+        slot.accountToken = peer.accountToken;
+        slot.address = peer.address;
+        slot.port = peer.port;
+        slot.transferId = m_hostPackagedSaveTransferId;
+        slot.worldEpoch = m_hostPackagedSaveEpoch;
+        slot.sourcePath = m_hostPackagedSavePath;
+        slot.totalBytes = static_cast<uint32_t>(m_hostPackagedSaveBytes.size());
+        slot.chunkCount = (slot.totalBytes + static_cast<uint32_t>(CoopProtocol::kSaveTransferDataSize) - 1u) /
+            static_cast<uint32_t>(CoopProtocol::kSaveTransferDataSize);
+        slot.checksum = m_hostPackagedSaveChecksum;
+        slot.started = true;
+        if (StartHostPeerSaveTransferFromCachedPackage(slot))
+        {
+            m_lastSaveTransferEvent = "started parallel peer host save transfer";
+            LogCoop(m_lastSaveTransferEvent + " token=" + Hex64(peer.accountToken) +
+                " active=" + std::to_string(m_hostPeerSaveTransfers.size()));
+            RefreshHostSaveTransferSummary();
+            return true;
+        }
+        m_hostPeerSaveTransfers.erase(peer.accountToken);
         return false;
     }
+
+    const uint32_t nextTransferId = m_saveTransferId == std::numeric_limits<uint32_t>::max() ? 1u : m_saveTransferId + 1u;
+    CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = m_hostPeerSaveTransfers[peer.accountToken];
+    slot = {};
+    slot.accountToken = peer.accountToken;
+    slot.address = peer.address;
+    slot.port = peer.port;
+    slot.transferId = nextTransferId;
+    slot.worldEpoch = m_localWorldEpoch;
+    slot.waitingForSnapshot = true;
+    slot.started = true;
+
+    const char* snapshotName = "CoopHostSnapshot";
+    m_saveTransferAddress = peer.address;
+    m_saveTransferPort = peer.port;
+    m_saveTransferAccountToken = peer.accountToken;
     m_saveTransferId = nextTransferId;
     m_saveTransferWorldEpoch = m_localWorldEpoch;
     m_saveTransferSourcePath = snapshotName;
@@ -79246,8 +82696,24 @@ bool ModMain::BeginHostSaveTransfer()
     m_saveTransferSnapshotWaitSeconds = 0.0f;
     m_saveTransferStarted = true;
     m_saveTransferComplete = false;
-    m_saveTransferSending = false;
+    m_saveTransferSending = AnyHostPeerSaveTransferSending();
     return RequestHostSaveTransferSnapshot();
+}
+
+bool ModMain::BeginHostSaveTransfer()
+{
+    if (m_networkMode != CoopNetworkMode::Host || m_socket == kInvalidNetworkSocket || !m_hasRemoteEndpoint)
+        return false;
+
+    const uint64_t token = GetRemoteAccountToken();
+    if (token != 0)
+    {
+        if (auto it = m_remotePeers.find(token); it != m_remotePeers.end())
+            return BeginHostSaveTransferForPeer(it->second);
+    }
+
+    m_lastSaveTransferEvent = "host save transfer missing target peer";
+    return false;
 }
 
 bool ModMain::RequestHostSaveTransferSnapshot()
@@ -79261,7 +82727,7 @@ bool ModMain::RequestHostSaveTransferSnapshot()
         return false;
     }
 
-    if (!IsGameReady() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
+    if (!IsHostWorldReadyForSaveTransfer() || !gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
     {
         m_hostInternalSnapshotRetryPending = true;
         m_hostInternalSnapshotRetrySeconds = 0.0f;
@@ -79276,6 +82742,13 @@ bool ModMain::RequestHostSaveTransferSnapshot()
     m_hostInternalSnapshotObservedPath.clear();
     m_lastSaveTransferEvent = "host snapshot requested";
     LogCoop(m_lastSaveTransferEvent);
+
+    if (!m_lastSaveLoadPath.empty() &&
+        m_lastSaveLoadPath != "-" &&
+        m_lastSaveLoadPath != "CoopHostSnapshot")
+    {
+        SyncArkCampaignSlotFromSavePath(m_lastSaveLoadPath, "host snapshot save");
+    }
 
     const bool previousInternalSnapshotSaveActive = m_hostInternalSnapshotSaveActive;
     m_hostInternalSnapshotSaveActive = true;
@@ -79329,16 +82802,52 @@ bool ModMain::RequestHostSaveTransferSnapshot()
 
 bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint32_t transferId)
 {
+    const std::filesystem::path sourceSlotDir = CoopFilesystem::FromUtf8(sourcePath).parent_path();
+    std::vector<std::filesystem::path> fallbackLevelDirs;
+    if (!sourceSlotDir.empty() && sourceSlotDir.filename() == "CoopHostSnapshot")
+    {
+        int fallbackCampaignSlot = -1;
+        if (!m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-" &&
+            m_lastSaveLoadPath != "CoopHostSnapshot")
+        {
+            CoopSaveLevelStatePolicy::TryParseCampaignSlotFromSavePath(m_lastSaveLoadPath, fallbackCampaignSlot);
+        }
+        if (fallbackCampaignSlot < 0)
+        {
+            int identitySlot = -1;
+            uint64_t identityGuid = 0;
+            if (TryGetCurrentCampaignIdentity(identitySlot, identityGuid))
+                fallbackCampaignSlot = identitySlot;
+        }
+        if (fallbackCampaignSlot >= 0 && fallbackCampaignSlot <= 2)
+        {
+            const std::filesystem::path campaignTempDir = BuildPreyCampaignTempDirectory(fallbackCampaignSlot);
+            if (!campaignTempDir.empty())
+                fallbackLevelDirs.push_back(campaignTempDir);
+        }
+
+        std::string resolvedLoadedSlot;
+        if (!m_lastSaveLoadPath.empty() &&
+            m_lastSaveLoadPath != "-" &&
+            m_lastSaveLoadPath != "CoopHostSnapshot" &&
+            ResolveReadableSaveFile(m_lastSaveLoadPath, resolvedLoadedSlot))
+        {
+            const std::filesystem::path loadedSlotDir = CoopFilesystem::FromUtf8(resolvedLoadedSlot).parent_path();
+            if (!loadedSlotDir.empty())
+                fallbackLevelDirs.push_back(loadedSlotDir);
+        }
+    }
+
     std::string transferSourcePath;
     std::string packageSummary;
-    if (!BuildCoopSavePackageFromSlot(sourcePath, transferId, transferSourcePath, packageSummary))
+    if (!BuildCoopSavePackageFromSlot(sourcePath, transferId, transferSourcePath, packageSummary, fallbackLevelDirs))
     {
         m_lastSaveTransferEvent = "host save package failed: " + packageSummary;
         LogCoop(m_lastSaveTransferEvent);
         return false;
     }
 
-    const std::filesystem::path sourceSlotDir = CoopFilesystem::FromUtf8(sourcePath).parent_path();
     if (!sourceSlotDir.empty() && sourceSlotDir.filename() == "CoopHostSnapshot")
     {
         std::error_code cleanupError;
@@ -79363,9 +82872,25 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
         return false;
     }
 
+    std::vector<uint8_t> packagedBytes(fileSize);
+    {
+        std::ifstream packageStream(CoopFilesystem::FromUtf8(transferSourcePath), std::ios::binary);
+        if (!packageStream || !packageStream.read(reinterpret_cast<char*>(packagedBytes.data()), static_cast<std::streamsize>(fileSize)))
+        {
+            m_lastSaveTransferEvent = "host save package read failed";
+            return false;
+        }
+    }
+
     m_saveTransferId = transferId;
     if (m_saveTransferWorldEpoch == 0)
         m_saveTransferWorldEpoch = m_localWorldEpoch;
+
+    m_hostPackagedSaveBytes = std::move(packagedBytes);
+    m_hostPackagedSavePath = transferSourcePath;
+    m_hostPackagedSaveEpoch = m_saveTransferWorldEpoch;
+    m_hostPackagedSaveChecksum = checksum;
+    m_hostPackagedSaveTransferId = transferId;
 
     m_saveTransferSourcePath = transferSourcePath;
     m_saveTransferReceivePath.clear();
@@ -79376,7 +82901,6 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_saveTransferReceivedChunks = 0;
     m_saveTransferChecksum = checksum;
     m_saveTransferRunningChecksum = kFnv1aOffsetBasis;
-    m_saveTransferSending = true;
     m_saveTransferReceiving = false;
     m_saveTransferSnapshotPending = false;
     m_hostInternalSnapshotWriteCompleteReceived = false;
@@ -79386,87 +82910,166 @@ bool ModMain::StartHostSaveTransferFromFile(const std::string& sourcePath, uint3
     m_hostSnapshotConsecutiveTimeouts = 0;
     m_hostInternalSnapshotRetrySeconds = 0.0f;
     m_saveTransferSnapshotWaitSeconds = 0.0f;
-    m_saveTransferStarted = true;
-    m_saveTransferComplete = false;
-    m_lastSaveTransferEvent = "started host save slot transfer: " + packageSummary;
-    LogCoop(m_lastSaveTransferEvent + ": " + transferSourcePath);
 
-    CoopProtocol::SaveTransferPacket startPacket = {};
-    if (!BuildSaveTransferPacket(startPacket, CoopProtocol::SaveTransferCommand::Start, m_saveTransferId))
+    // Ensure at least the primary target peer has a waiting slot.
+    if (!AnyHostPeerSaveTransferWaitingForSnapshot() &&
+        m_saveTransferAccountToken != 0 &&
+        m_saveTransferAddress != 0 &&
+        m_saveTransferPort != 0)
+    {
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& fallbackSlot = m_hostPeerSaveTransfers[m_saveTransferAccountToken];
+        fallbackSlot = {};
+        fallbackSlot.accountToken = m_saveTransferAccountToken;
+        fallbackSlot.address = m_saveTransferAddress;
+        fallbackSlot.port = m_saveTransferPort;
+        fallbackSlot.waitingForSnapshot = true;
+    }
+
+    size_t startedPeers = 0;
+    for (auto& entry : m_hostPeerSaveTransfers)
+    {
+        CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = entry.second;
+        if (!slot.waitingForSnapshot)
+            continue;
+        slot.waitingForSnapshot = false;
+        slot.transferId = transferId;
+        slot.worldEpoch = m_saveTransferWorldEpoch;
+        slot.sourcePath = transferSourcePath;
+        slot.totalBytes = fileSize;
+        slot.chunkCount = m_saveTransferChunkCount;
+        slot.nextChunk = 0;
+        slot.checksum = checksum;
+        slot.started = true;
+        slot.complete = false;
+        if (StartHostPeerSaveTransferFromCachedPackage(slot))
+            ++startedPeers;
+    }
+
+    RefreshHostSaveTransferSummary();
+    m_lastSaveTransferEvent = "started host save slot transfer: " + packageSummary +
+        " peers=" + std::to_string(startedPeers);
+    LogCoop(m_lastSaveTransferEvent + ": " + transferSourcePath);
+    return startedPeers > 0;
+}
+
+bool ModMain::StartHostPeerSaveTransferFromCachedPackage(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot)
+{
+    if (slot.address == 0 || slot.port == 0 || slot.totalBytes == 0 || slot.chunkCount == 0)
         return false;
 
-    return SendSaveTransferTo(startPacket, m_saveTransferAddress, m_saveTransferPort, "save transfer start send failed");
+    slot.nextChunk = 0;
+    slot.sending = true;
+    slot.started = true;
+    slot.complete = false;
+
+    CoopProtocol::SaveTransferPacket startPacket = {};
+    if (!BuildSaveTransferPacketForSlot(startPacket, CoopProtocol::SaveTransferCommand::Start, slot))
+    {
+        slot.sending = false;
+        return false;
+    }
+
+    if (!SendSaveTransferTo(startPacket, slot.address, slot.port, "save transfer start send failed"))
+    {
+        slot.sending = false;
+        return false;
+    }
+    return true;
+}
+
+bool ModMain::QueueNextHostSaveTransferPacketForSlot(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot)
+{
+    if (!slot.sending || m_networkMode != CoopNetworkMode::Host ||
+        slot.address == 0 || slot.port == 0)
+        return false;
+
+    if (slot.nextChunk >= slot.chunkCount)
+    {
+        if (slot.complete)
+            return false;
+
+        CoopProtocol::SaveTransferPacket completePacket = {};
+        if (!BuildSaveTransferPacketForSlot(completePacket, CoopProtocol::SaveTransferCommand::Complete, slot))
+            return false;
+
+        if (!SendSaveTransferTo(completePacket, slot.address, slot.port, "save transfer complete send failed"))
+            return false;
+
+        slot.sending = false;
+        slot.complete = true;
+        m_lastSaveTransferEvent = "queued host save transfer complete";
+        RefreshHostSaveTransferSummary();
+        return true;
+    }
+
+    const size_t offset = static_cast<size_t>(slot.nextChunk) * CoopProtocol::kSaveTransferDataSize;
+    CoopProtocol::SaveTransferPacket chunkPacket = {};
+    if (!BuildSaveTransferPacketForSlot(chunkPacket, CoopProtocol::SaveTransferCommand::Chunk, slot))
+        return false;
+
+    chunkPacket.chunkIndex = slot.nextChunk;
+    size_t count = 0;
+    if (slot.sourcePath == m_hostPackagedSavePath && offset < m_hostPackagedSaveBytes.size())
+    {
+        count = std::min(CoopProtocol::kSaveTransferDataSize, m_hostPackagedSaveBytes.size() - offset);
+        std::memcpy(chunkPacket.data, m_hostPackagedSaveBytes.data() + offset, count);
+    }
+    else
+    {
+        std::ifstream stream(CoopFilesystem::FromUtf8(slot.sourcePath), std::ios::binary);
+        if (!stream)
+        {
+            m_lastSaveTransferEvent = "host save chunk open failed";
+            slot.sending = false;
+            RefreshHostSaveTransferSummary();
+            return false;
+        }
+        stream.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!stream)
+        {
+            m_lastSaveTransferEvent = "host save chunk seek failed";
+            slot.sending = false;
+            RefreshHostSaveTransferSummary();
+            return false;
+        }
+        stream.read(reinterpret_cast<char*>(chunkPacket.data), static_cast<std::streamsize>(CoopProtocol::kSaveTransferDataSize));
+        const std::streamsize readCount = stream.gcount();
+        if (readCount <= 0)
+        {
+            m_lastSaveTransferEvent = "host save chunk read failed";
+            slot.sending = false;
+            RefreshHostSaveTransferSummary();
+            return false;
+        }
+        count = static_cast<size_t>(readCount);
+    }
+
+    chunkPacket.chunkBytes = static_cast<uint16_t>(count);
+    if (!SendSaveTransferTo(chunkPacket, slot.address, slot.port, "save transfer chunk send failed"))
+        return false;
+
+    ++slot.nextChunk;
+    if ((slot.nextChunk % 64u) == 0 || slot.nextChunk == slot.chunkCount)
+        m_lastSaveTransferEvent = "queued save chunk " + std::to_string(slot.nextChunk) + "/" + std::to_string(slot.chunkCount);
+    RefreshHostSaveTransferSummary();
+    return true;
 }
 
 bool ModMain::QueueNextHostSaveTransferPacket()
 {
-    if (!m_saveTransferSending || m_networkMode != CoopNetworkMode::Host ||
-        m_saveTransferAddress == 0 || m_saveTransferPort == 0)
-        return false;
-
-    if (m_saveTransferNextChunk >= m_saveTransferChunkCount)
+    for (auto& entry : m_hostPeerSaveTransfers)
     {
-        if (m_saveTransferComplete)
-            return false;
-
-        CoopProtocol::SaveTransferPacket completePacket = {};
-        if (!BuildSaveTransferPacket(completePacket, CoopProtocol::SaveTransferCommand::Complete, m_saveTransferId))
-            return false;
-
-        if (!SendSaveTransferTo(completePacket, m_saveTransferAddress, m_saveTransferPort, "save transfer complete send failed"))
-            return false;
-
-        m_saveTransferSending = false;
-        m_saveTransferComplete = true;
-        m_lastSaveTransferEvent = "queued host save transfer complete";
-        return true;
+        if (entry.second.sending)
+            return QueueNextHostSaveTransferPacketForSlot(entry.second);
     }
-
-    std::ifstream stream(CoopFilesystem::FromUtf8(m_saveTransferSourcePath), std::ios::binary);
-    if (!stream)
-    {
-        m_lastSaveTransferEvent = "host save chunk open failed";
-        m_saveTransferSending = false;
-        return false;
-    }
-
-    const uint32_t chunkIndex = m_saveTransferNextChunk;
-    const std::streamoff offset = static_cast<std::streamoff>(chunkIndex) *
-        static_cast<std::streamoff>(CoopProtocol::kSaveTransferDataSize);
-    stream.seekg(offset, std::ios::beg);
-    if (!stream)
-    {
-        m_lastSaveTransferEvent = "host save chunk seek failed";
-        m_saveTransferSending = false;
-        return false;
-    }
-
-    CoopProtocol::SaveTransferPacket chunkPacket = {};
-    if (!BuildSaveTransferPacket(chunkPacket, CoopProtocol::SaveTransferCommand::Chunk, m_saveTransferId))
-        return false;
-
-    chunkPacket.chunkIndex = chunkIndex;
-    stream.read(reinterpret_cast<char*>(chunkPacket.data), static_cast<std::streamsize>(CoopProtocol::kSaveTransferDataSize));
-    const std::streamsize count = stream.gcount();
-    if (count <= 0)
-    {
-        m_lastSaveTransferEvent = "host save chunk read failed";
-        m_saveTransferSending = false;
-        return false;
-    }
-
-    chunkPacket.chunkBytes = static_cast<uint16_t>(count);
-    if (!SendSaveTransferTo(chunkPacket, m_saveTransferAddress, m_saveTransferPort, "save transfer chunk send failed"))
-        return false;
-
-    ++m_saveTransferNextChunk;
-    if ((m_saveTransferNextChunk % 64u) == 0 || m_saveTransferNextChunk == m_saveTransferChunkCount)
-        m_lastSaveTransferEvent = "queued save chunk " + std::to_string(m_saveTransferNextChunk) + "/" + std::to_string(m_saveTransferChunkCount);
-    return true;
+    return false;
 }
 
 void ModMain::TickSaveTransfer(float frameTime)
 {
+    if (m_networkMode != CoopNetworkMode::Host)
+        return;
+
     if (m_saveTransferSnapshotPending)
     {
         m_saveTransferSnapshotWaitSeconds += std::max(0.0f, frameTime);
@@ -79493,6 +83096,8 @@ void ModMain::TickSaveTransfer(float frameTime)
                 return;
             }
 
+            if (!IsOnMainThread())
+                return;
             RequestHostSaveTransferSnapshot();
             return;
         }
@@ -79567,20 +83172,63 @@ void ModMain::TickSaveTransfer(float frameTime)
         return;
     }
 
-    if (!m_saveTransferSending)
-        return;
-
-    while (m_reliableSendQueue.size() < kSaveTransferQueueLowWater)
+    if (!AnyHostPeerSaveTransferSending())
     {
-        if (!QueueNextHostSaveTransferPacket())
-            break;
+        RefreshHostSaveTransferSummary();
+        return;
     }
+
+    size_t activeRelayedTransfers = 0;
+    for (const auto& entry : m_hostPeerSaveTransfers)
+    {
+        if (entry.second.sending && !IsEndpointDirectP2P(entry.second.address, entry.second.port))
+            ++activeRelayedTransfers;
+    }
+
+    // Stream chunks fairly across every active downloading peer in parallel.
+    // Direct P2P/LAN peers stay unthrottled (96-packet pipeline each); relayed
+    // peers share a fair bounded pipeline budget.
+    bool queuedAny = true;
+    int rounds = 0;
+    constexpr int kMaxRoundsPerTick = 32;
+    while (queuedAny && rounds < kMaxRoundsPerTick)
+    {
+        queuedAny = false;
+        ++rounds;
+        for (auto& entry : m_hostPeerSaveTransfers)
+        {
+            CoopSaveTransferPolicy::PeerSaveTransferSlot& slot = entry.second;
+            if (!slot.sending)
+                continue;
+            const bool isDirect = IsEndpointDirectP2P(slot.address, slot.port);
+            const size_t lowWater = CoopSaveTransferPolicy::ComputeSaveTransferQueueLowWater(
+                isDirect,
+                activeRelayedTransfers);
+            if (CountQueuedReliableForEndpoint(slot.address, slot.port) < lowWater)
+            {
+                if (QueueNextHostSaveTransferPacketForSlot(slot))
+                    queuedAny = true;
+            }
+        }
+    }
+    RefreshHostSaveTransferSummary();
 }
 
 bool ModMain::TryLoadReceivedHostSave()
 {
     if (m_networkMode != CoopNetworkMode::Client || m_saveTransferReceivePath.empty())
         return false;
+
+    if (!IsOnMainThread())
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_pendingMainThreadLoadGameMutex);
+            m_pendingMainThreadReceivedSaveLoad = true;
+        }
+        m_lastSaveTransferEvent = "deferred received host save load to main thread";
+        LogCoop(m_lastSaveTransferEvent + ": " + m_saveTransferReceivePath);
+        return true;
+    }
 
     if (!gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
     {
@@ -79597,6 +83245,13 @@ bool ModMain::TryLoadReceivedHostSave()
     m_clientAwaitingHostPlayerState = true;
     m_joinOverlayStageOverride = "Loading host map";
 
+    struct ScopedAuthorizedClientLoad
+    {
+        bool& flag;
+        bool previous;
+        explicit ScopedAuthorizedClientLoad(bool& f) : flag(f), previous(f) { flag = true; }
+        ~ScopedAuthorizedClientLoad() { flag = previous; }
+    } allowClientLoad(m_allowAuthorizedClientLoadGame);
     const ELoadGameResult result = gEnv->pGame->GetIGameFramework()->LoadGame(m_saveTransferReceivePath.c_str(), false, true);
     if (result == eLGR_Ok || result == eLGR_Streaming)
         return true;
@@ -80008,8 +83663,21 @@ bool ModMain::WriteDefaultHostPlayerStateFile(const std::string& path, const std
         ArkPlayer& player = ArkPlayer::GetInstance();
         if (IEntity* playerEntity = player.GetEntity())
         {
-            rotation = MakeUprightPlayerBodyRotation(playerEntity->GetWorldRotation());
-            viewRotation = player.GetViewRotation();
+            bool zeroG = false;
+            TryGuardedCall("default player state IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr);
+            const Quat rawBodyRot = playerEntity->GetWorldRotation();
+            const Quat rawViewRot = player.GetViewRotation();
+            rotation = zeroG ? rawBodyRot : MakeUprightPlayerBodyRotation(rawBodyRot);
+            if (zeroG)
+            {
+                viewRotation = rawViewRot;
+            }
+            else
+            {
+                const auto cleanView = CoopPlayerOrientationPolicy::MakeRollFreeViewQuat(
+                    CoopPlayerOrientationPolicy::QuatLike{rawViewRot.w, rawViewRot.v.x, rawViewRot.v.y, rawViewRot.v.z});
+                viewRotation = Quat(cleanView.w, cleanView.x, cleanView.y, cleanView.z);
+            }
             // A fresh joining profile starts at the host's exact feet position.
             // Keep view rotation separate so looking up/down is not copied into
             // the body transform that must remain perpendicular to the ground.
@@ -81919,16 +85587,11 @@ bool ModMain::StartPlayerStateTransferFromFile(const std::string& sourcePath, co
     }
     else if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        if (!ResolveClientTargetEndpoint(address, port))
         {
-            m_lastPlayerStateTransferEvent = "invalid host address for player state";
+            m_lastPlayerStateTransferEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for player state";
             return false;
         }
-        address = targetAddress.sin_addr.s_addr;
-        port = targetAddress.sin_port;
     }
     else
     {
@@ -82583,6 +86246,16 @@ bool ModMain::ExportAreaJournalTransferFile(const std::string& levelName, uint32
         m_lastAreaJournalTransferEvent = "area object journal export failed";
         return false;
     }
+    if (m_networkMode == CoopNetworkMode::Host &&
+        (!IsHostWorldReadyForSaveTransfer() || !IsKnownSameLevel(normalizedLevel, m_localLevelName)) &&
+        m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(normalizedLevel))
+    {
+        if (!m_hostLiveShadowAreaObjectJournal.ExportLevelJsonl(normalizedLevel, output))
+        {
+            m_lastAreaJournalTransferEvent = "host shadow area object journal export failed";
+            return false;
+        }
+    }
 
     return true;
 }
@@ -82756,16 +86429,11 @@ bool ModMain::StartAreaJournalTransferFromFile(const std::string& sourcePath, co
     }
     else if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        if (!ResolveClientTargetEndpoint(address, port))
         {
-            m_lastAreaJournalTransferEvent = "invalid host address for area journal";
+            m_lastAreaJournalTransferEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for area journal";
             return false;
         }
-        address = targetAddress.sin_addr.s_addr;
-        port = targetAddress.sin_port;
     }
     else
     {
@@ -82932,10 +86600,16 @@ void ModMain::TickAreaJournalTransferForActivePeer(float frameTime)
     if (EnvFlagEnabled("COOP_DISABLE_AREA_JOURNAL_TRANSFER"))
         return;
 
-    if (m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive || !IsGameReady())
+    const bool hostLoadControlPump =
+        m_networkMode == CoopNetworkMode::Host &&
+        m_loadControlNetworkPumpActive &&
+        m_saveLoadGuardActive;
+    if (!hostLoadControlPump &&
+        (m_saveLoadGuardActive || m_pendingPostLoadResync || m_arkLevelTransitionLoadActive || !IsGameReady()))
         return;
 
-    TryRequestPendingRemoteAreaHandoff("area handoff tick");
+    if (!hostLoadControlPump)
+        TryRequestPendingRemoteAreaHandoff("area handoff tick");
 
     if (m_deferredAreaJournalTransferPending)
         TryStartDeferredAreaJournalTransfer("deferred area journal tick");
@@ -83014,16 +86688,11 @@ bool ModMain::RequestRemoteAreaJournal(const char* reason, const std::string& re
     }
     else if (m_networkMode == CoopNetworkMode::Client)
     {
-        sockaddr_in targetAddress = {};
-        targetAddress.sin_family = AF_INET;
-        targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-        if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
+        if (!ResolveClientTargetEndpoint(address, port))
         {
-            m_lastAreaJournalTransferEvent = "invalid host address for area journal request";
+            m_lastAreaJournalTransferEvent = m_clientUsesCoopNet ? "waiting for online room" : "invalid host address for area journal request";
             return false;
         }
-        address = targetAddress.sin_addr.s_addr;
-        port = targetAddress.sin_port;
     }
     else
     {
@@ -83134,6 +86803,14 @@ bool ModMain::StoreReceivedAreaJournalTransfer(const char* reason)
             LogCoop(m_lastAreaLeaseEvent);
         }
 
+        if (m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(m_areaJournalTransferLevel))
+        {
+            m_hostLiveShadowAreaObjectJournal.ClearLevel(m_areaJournalTransferLevel);
+            LogCoop(
+                "replaced host live shadow journal with client handoff journal level=" +
+                m_areaJournalTransferLevel);
+        }
+
         const std::string currentLevel = NormalizeLevelName(GetCurrentLevelName());
         const bool sameLiveLevel = IsKnownSameLevel(m_areaJournalTransferLevel, currentLevel);
         if (sameLiveLevel)
@@ -83158,10 +86835,19 @@ bool ModMain::StoreReceivedAreaJournalTransfer(const char* reason)
         const bool hostIsInSameLevel =
             !m_remoteLevelName.empty() &&
             IsKnownSameLevel(m_remoteLevelName, m_areaJournalTransferLevel);
+        const bool hostActiveInSameLevel =
+            (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
+            hostIsInSameLevel;
         if (m_clientAreaAuthorityActive && !enteredByLocalTransition && !hostIsInSameLevel)
         {
             m_lastAreaJournalTransferEvent =
                 "server area state ignored: inherited live area owns level=" + m_areaJournalTransferLevel;
+            LogCoop(m_lastAreaJournalTransferEvent);
+        }
+        else if (m_areaLeaseActive && !enteredByLocalTransition && !hostActiveInSameLevel)
+        {
+            m_lastAreaJournalTransferEvent =
+                "server area state ignored: client already live in leased area level=" + m_areaJournalTransferLevel;
             LogCoop(m_lastAreaJournalTransferEvent);
         }
         else
@@ -83661,11 +87347,14 @@ void ModMain::HandleAreaJournalTransfer(const CoopProtocol::AreaJournalTransferP
         const uint64_t localSaveKeyHash = CurrentHostSaveKeyHash();
         const bool authorityHandoff =
             (packet.flags & CoopProtocol::kAreaJournalTransferFlagAuthorityHandoff) != 0;
+        const uint32_t expectedEpoch = m_networkMode == CoopNetworkMode::Host
+            ? GetHostActiveSessionWorldEpoch()
+            : m_localWorldEpoch;
         const bool validSnapshot =
             packet.totalBytes != 0 &&
             packet.chunkCount != 0 &&
             packet.worldEpoch != 0 &&
-            packet.worldEpoch == m_localWorldEpoch &&
+            packet.worldEpoch == expectedEpoch &&
             (packet.flags & CoopProtocol::kAreaJournalTransferFlagSnapshot) != 0 &&
             packet.snapshotSequence != 0 &&
             packet.areaId != 0 &&
@@ -84941,10 +88630,13 @@ void ModMain::HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet)
     if (command == CoopProtocol::WorldSyncCommand::ClientNeedsHostWorld)
     {
         m_lastWorldSyncEvent = "client requested host world";
-        if (m_saveTransferSending ||
-            m_saveTransferSnapshotPending ||
-            (m_saveTransferStarted && m_saveTransferComplete &&
-                m_saveTransferAccountToken == m_activeRemotePeerToken &&
+        const uint64_t requesterToken = sourcePeer ? sourcePeer->accountToken : m_activeRemotePeerToken;
+        const auto slotIt = requesterToken != 0 ? m_hostPeerSaveTransfers.find(requesterToken) : m_hostPeerSaveTransfers.end();
+        const bool requesterBusy = slotIt != m_hostPeerSaveTransfers.end() &&
+            slotIt->second.worldEpoch == m_localWorldEpoch &&
+            (slotIt->second.sending || slotIt->second.waitingForSnapshot);
+        if (requesterBusy ||
+            (HasCompletedSaveTransferForCurrentEpoch(requesterToken) &&
                 sourcePeer && !sourcePeer->sessionReady))
             return;
 
@@ -84954,7 +88646,7 @@ void ModMain::HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet)
             return;
         }
 
-        if (IsGameReady())
+        if (IsHostWorldReadyForSaveTransfer())
             SendHostWorldOffer(true);
         else
         {
@@ -85239,6 +88931,38 @@ bool ModMain::IsSessionGameplayReady() const
     return m_sessionGameplayReady;
 }
 
+bool ModMain::HasConnectedWorldSession() const
+{
+    if (m_networkMode == CoopNetworkMode::Off ||
+        !m_hasRemoteSession ||
+        m_saveLoadGuardActive ||
+        !IsGameReady() ||
+        m_localWorldEpoch == 0 ||
+        m_remoteWorldEpoch == 0 ||
+        m_localWorldEpoch != m_remoteWorldEpoch)
+    {
+        return false;
+    }
+    if (m_sessionGameplayReady)
+        return true;
+    if (m_networkMode == CoopNetworkMode::Client)
+    {
+        return !m_clientAwaitingHostPlayerState &&
+            (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
+    }
+    for (const auto& entry : m_remotePeers)
+    {
+        const RemotePeerSession& peer = entry.second;
+        if (peer.accountToken != 0 &&
+            peer.worldEpoch == m_localWorldEpoch &&
+            (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ModMain::IsEnemyReplicationGameplayReady() const
 {
     if (m_sessionGameplayReady)
@@ -85281,8 +89005,130 @@ bool ModMain::IsEnemyRosterReceiveReady() const
         m_localLevelName != "unknown";
 }
 
+uint32_t ModMain::GetHostActiveSessionWorldEpoch() const
+{
+    if (m_networkMode == CoopNetworkMode::Host &&
+        m_saveLoadGuardActive &&
+        m_hostManualLoadPreloadTransferStarted &&
+        m_saveTransferWorldEpoch != 0)
+    {
+        return m_saveTransferWorldEpoch;
+    }
+    return m_localWorldEpoch;
+}
+
+void ModMain::ResetHostLiveShadowAreaJournalIfScopeChanged(uint32_t epoch, uint64_t saveKeyHash)
+{
+    if (epoch != m_hostLiveShadowJournalEpoch ||
+        saveKeyHash != m_hostLiveShadowJournalSaveKeyHash)
+    {
+        m_hostLiveShadowAreaObjectJournal.Reset();
+        m_hostLiveShadowJournalEpoch = epoch;
+        m_hostLiveShadowJournalSaveKeyHash = saveKeyHash;
+    }
+}
+
+bool ModMain::RecordHostLiveShadowAreaObjectEvent(
+    const std::string& levelName,
+    const CoopProtocol::AreaObjectEventPacket& packet)
+{
+    const std::string normalizedLevel = NormalizeLevelName(levelName);
+    if (m_networkMode != CoopNetworkMode::Host ||
+        normalizedLevel.empty() ||
+        normalizedLevel == "unknown")
+    {
+        return false;
+    }
+
+    const uint32_t activeEpoch = GetHostActiveSessionWorldEpoch();
+    const uint64_t saveHash = CurrentHostSaveKeyHash();
+    if (saveHash == 0 || packet.hostSaveKeyHash != saveHash)
+        return false;
+    if (packet.worldEpoch != 0 && packet.worldEpoch != activeEpoch)
+        return false;
+
+    ResetHostLiveShadowAreaJournalIfScopeChanged(activeEpoch, saveHash);
+    if (!m_hostLiveShadowAreaObjectJournal.Record(normalizedLevel, packet))
+        return false;
+
+    m_lastAreaObjectEvent =
+        "host_shadow_journaled_area_object_event_kind_" + std::to_string(packet.eventKind) +
+        "_guid_" + std::to_string(packet.targetGuid) +
+        "_level_" + StatusToken(normalizedLevel);
+    LogCoop(m_lastAreaObjectEvent);
+    return true;
+}
+
+bool ModMain::FlushHostLiveShadowAreaJournalForLevel(
+    const std::string& levelName,
+    const char* reason,
+    bool applyToCurrentLiveLevel)
+{
+    const std::string normalizedLevel = NormalizeLevelName(levelName);
+    if (m_networkMode != CoopNetworkMode::Host ||
+        !m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(normalizedLevel))
+    {
+        return false;
+    }
+
+    const uint64_t saveHash = CurrentHostSaveKeyHash();
+    if (saveHash == 0)
+        return false;
+    const std::filesystem::path root = CoopFilesystem::FromUtf8(
+        GetScopedReceivedAreaJournalRoot(saveHash));
+    if (root.empty())
+        return false;
+
+    const std::string safeLevel = SanitizePathComponent(normalizedLevel);
+    const std::filesystem::path dest = root / safeLevel / "journal_host_shadow.jsonl";
+    std::error_code error;
+    std::filesystem::create_directories(dest.parent_path(), error);
+    if (error)
+        return false;
+
+    std::ofstream output(dest, std::ios::binary | std::ios::trunc);
+    if (!output)
+        return false;
+
+    output.imbue(std::locale::classic());
+    output << std::fixed << std::setprecision(6);
+    output
+        << "{\"type\":\"area_journal_summary\""
+        << ",\"levels\":1"
+        << ",\"dirtyEntities\":0"
+        << ",\"observedEvents\":0"
+        << ",\"trackedEvents\":0"
+        << ",\"guardSkips\":0"
+        << ",\"saveBoundaries\":0"
+        << ",\"loadBoundaries\":0"
+        << ",\"level\":\"" << normalizedLevel << "\""
+        << ",\"lastEvent\":\"host_live_shadow_fallback\""
+        << "}\n";
+    if (!m_hostLiveShadowAreaObjectJournal.ExportLevelJsonl(normalizedLevel, output))
+        return false;
+    output.close();
+
+    if (applyToCurrentLiveLevel)
+    {
+        QueueAreaStateOverlayApply(
+            normalizedLevel,
+            CoopFilesystem::ToUtf8(dest),
+            reason && reason[0] ? reason : "host live shadow fallback");
+        m_hostLiveShadowAreaObjectJournal.ClearLevel(normalizedLevel);
+    }
+
+    LogCoop(
+        "flushed host live shadow journal level=" + normalizedLevel +
+        " apply=" + (applyToCurrentLiveLevel ? std::string("1") : std::string("0")) +
+        " reason=" + (reason && reason[0] ? std::string(reason) : std::string("fallback")));
+    return true;
+}
+
 void ModMain::ResetAreaLeaseState(const char* reason)
 {
+    m_hostLiveShadowAreaObjectJournal.Reset();
+    m_hostLiveShadowJournalEpoch = 0;
+    m_hostLiveShadowJournalSaveKeyHash = 0;
     m_areaLeaseSequence = 0;
     m_areaLeaseEpochCounter = 0;
     m_areaLeaseEpoch = 0;
@@ -85345,17 +89191,21 @@ void ModMain::TickAreaLease(float frameTime)
     for (const auto& entry : m_remotePeers)
         peerTokens.push_back(entry.first);
 
-    const auto peerNeedsAreaLease = [this](const RemotePeerSession& peer)
+    const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
+    const auto peerNeedsAreaLease = [this, activeHostEpoch](const RemotePeerSession& peer)
     {
+        const bool hostActiveInPeerLevel =
+            IsHostWorldReadyForSaveTransfer() &&
+            IsKnownSameLevel(m_localLevelName, peer.levelName);
         return
             (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
             peer.worldEpoch != 0 &&
-            peer.worldEpoch == m_localWorldEpoch &&
+            peer.worldEpoch == activeHostEpoch &&
             peer.levelId != 0 &&
             peer.levelEpoch != 0 &&
             !peer.levelName.empty() &&
             peer.levelName != "unknown" &&
-            !IsKnownSameLevel(m_localLevelName, peer.levelName);
+            !hostActiveInPeerLevel;
     };
 
     std::unordered_map<std::string, uint64_t> authorityByLevel;
@@ -85418,12 +89268,13 @@ void ModMain::TickAreaLease(float frameTime)
 
 void ModMain::TickHostAreaLeaseForActivePeer(float frameTime)
 {
+    const uint32_t activeHostEpoch = GetHostActiveSessionWorldEpoch();
     if (m_networkMode != CoopNetworkMode::Host ||
         !m_hasRemoteSession ||
         !m_hasRemoteEndpoint ||
-        m_localWorldEpoch == 0 ||
+        activeHostEpoch == 0 ||
         m_remoteWorldEpoch == 0 ||
-        m_localWorldEpoch != m_remoteWorldEpoch)
+        activeHostEpoch != m_remoteWorldEpoch)
     {
         return;
     }
@@ -85431,13 +89282,16 @@ void ModMain::TickHostAreaLeaseForActivePeer(float frameTime)
     if (m_areaLeaseDebugHoldReleased)
         return;
 
+    const bool hostActiveInRemoteLevel =
+        IsHostWorldReadyForSaveTransfer() &&
+        IsKnownSameLevel(m_localLevelName, m_remoteLevelName);
     const bool remoteNeedsLease =
         (m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0 &&
         m_remoteLevelId != 0 &&
         m_remoteLevelEpoch != 0 &&
         !m_remoteLevelName.empty() &&
         m_remoteLevelName != "unknown" &&
-        !IsKnownSameLevel(m_localLevelName, m_remoteLevelName);
+        !hostActiveInRemoteLevel;
 
     if (remoteNeedsLease)
     {
@@ -85499,6 +89353,14 @@ void ModMain::TickHostAreaLeaseForActivePeer(float frameTime)
         m_areaLeaseAwaitingHandoffSnapshot = false;
         m_lastAreaLeaseEvent = "area lease handoff snapshot timeout";
         LogCoop(m_lastAreaLeaseEvent);
+        if (m_hostLiveShadowAreaObjectJournal.HasEntriesForLevel(m_areaLeaseLevelName))
+        {
+            FlushHostLiveShadowAreaJournalForLevel(
+                m_areaLeaseLevelName,
+                "area lease handoff timeout shadow fallback",
+                IsHostWorldReadyForSaveTransfer() &&
+                    IsKnownSameLevel(m_areaLeaseLevelName, m_localLevelName));
+        }
     }
 
     ReleaseActiveAreaLease("area lease no longer needed");
@@ -85551,11 +89413,14 @@ bool ModMain::SendClientAreaLeaseCommand(CoopProtocol::AreaLeaseCommand command,
         return false;
     }
 
+    uint32_t resolvedAddr = 0;
+    uint16_t resolvedPort = 0;
+    if (!ResolveClientTargetEndpoint(resolvedAddr, resolvedPort))
+        return false;
     sockaddr_in targetAddress = {};
     targetAddress.sin_family = AF_INET;
-    targetAddress.sin_port = htons(static_cast<u_short>(m_networkPort));
-    if (inet_pton(AF_INET, m_hostAddress.c_str(), &targetAddress.sin_addr) != 1)
-        return false;
+    targetAddress.sin_addr.s_addr = resolvedAddr;
+    targetAddress.sin_port = resolvedPort;
 
     CoopProtocol::AreaLeasePacket packet = {};
     packet.magic = CoopProtocol::kPacketMagic;
@@ -85614,21 +89479,24 @@ bool ModMain::IsClientAreaAuthorityActive() const
     // In a three-player remote area that peer may be a same-area Client, not
     // the session Host. Resolve the admitted Host explicitly so packet order
     // cannot make AreaAuthority flicker on and off.
-    bool hostInDifferentArea = false;
+    bool hostUnavailableInArea = false;
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
         if ((peer.sessionFlags & CoopProtocol::kSessionFlagHostAuthority) == 0 ||
-            peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch ||
-            peer.levelName.empty() || peer.levelName == "unknown")
+            peer.worldEpoch == 0 || peer.worldEpoch != m_localWorldEpoch)
         {
             continue;
         }
 
-        hostInDifferentArea = !IsKnownSameLevel(m_localLevelName, peer.levelName);
+        const bool hostWorldReady = (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0;
+        if (!hostWorldReady)
+            hostUnavailableInArea = true;
+        else if (!peer.levelName.empty() && peer.levelName != "unknown")
+            hostUnavailableInArea = !IsKnownSameLevel(m_localLevelName, peer.levelName);
         break;
     }
-    if (!hostInDifferentArea)
+    if (!hostUnavailableInArea)
         return false;
 
     return m_areaLeaseActive &&
@@ -85703,6 +89571,8 @@ void ModMain::ResetReplicationSequenceGuardsForWorldChange(const char* reason)
     m_remoteTurretNativeAiDisabledEntityIds.clear();
     m_turretCarriedStableKeys.clear();
     m_turretAuthorities.clear();
+    m_lastSyncedLocalTurretTyphonStatus = -1;
+    m_lastSyncedLocalTurretLevelId = 0;
     m_networkOriginatedCystoidNestZones.clear();
     m_networkOriginatedCystoidEntities.clear();
     m_networkConsumedCystoidNestNetIds.clear();
@@ -85752,13 +89622,6 @@ void ModMain::UpdateSessionGate()
     {
         m_sessionGameplayReady = false;
         m_sessionStatus = "waiting for local level";
-        return;
-    }
-
-    if (m_remoteLevelName.empty() || m_remoteLevelName == "unknown")
-    {
-        m_sessionGameplayReady = false;
-        m_sessionStatus = "waiting for remote level";
         return;
     }
 
@@ -85823,6 +89686,20 @@ void ModMain::UpdateSessionGate()
         }
     }
 
+    if (m_networkMode == CoopNetworkMode::Client && IsClientAreaAuthorityActive())
+    {
+        m_sessionGameplayReady = false;
+        m_sessionStatus = "temporary area authority; host paused";
+        return;
+    }
+
+    if (m_remoteLevelName.empty() || m_remoteLevelName == "unknown")
+    {
+        m_sessionGameplayReady = false;
+        m_sessionStatus = "waiting for remote level";
+        return;
+    }
+
     if ((m_remoteSessionFlags & CoopProtocol::kSessionFlagWorldReady) == 0)
     {
         m_sessionGameplayReady = false;
@@ -85851,7 +89728,8 @@ void ModMain::UpdateSessionGate()
         m_sessionGameplayReady = false;
         if (m_networkMode == CoopNetworkMode::Host && (m_remoteSessionFlags & CoopProtocol::kSessionFlagNeedsHostWorld) != 0)
         {
-            if (!m_saveTransferSending && !(m_saveTransferStarted && m_saveTransferComplete && !m_sessionGameplayReady))
+            if (!m_saveTransferSending &&
+                !(HasCompletedSaveTransferForCurrentEpoch(m_activeRemotePeerToken) && !m_sessionGameplayReady))
                 m_hasPendingHostWorldOffer = true;
             m_sessionStatus = "client needs host world";
         }
@@ -86412,29 +90290,123 @@ bool ModMain::ApplyRemoteMimicVisual(IEntity& proxyEntity, const CoopProtocol::P
     return true;
 }
 
+namespace
+{
+void StopEffectsControllerEmission(
+    EntityEffects::CEffectsController& controller,
+    const std::vector<unsigned>& effectIds,
+    EntityId expectedEntityId)
+{
+    if (effectIds.empty() || expectedEntityId == INVALID_ENTITYID || !gEnv || !gEnv->pEntitySystem)
+        return;
+
+    IEntity* liveEntity = gEnv->pEntitySystem->GetEntity(expectedEntityId);
+    if (!liveEntity || controller.m_pOwnerEntity != liveEntity)
+        return;
+
+    for (unsigned effectId : effectIds)
+    {
+        if (effectId == 0)
+            continue;
+        IParticleEmitter* emitter = nullptr;
+        if (!TryGuardedCall(
+                "stop muzzle effect GetEffectEmitter",
+                [&controller, effectId]() { return controller.GetEffectEmitter(effectId); },
+                emitter,
+                nullptr))
+        {
+            continue;
+        }
+        if (!emitter || !IsLikelyRuntimeObjectFastInModMain(emitter))
+            continue;
+        TryGuardedVoidCall(
+            "stop muzzle effect Activate(false)",
+            [emitter]() { emitter->Activate(false); },
+            nullptr);
+    }
+}
+
+void KillEffectsControllerEmitters(
+    EntityEffects::CEffectsController& controller,
+    const std::vector<unsigned>& effectIds,
+    EntityId expectedEntityId)
+{
+    if (effectIds.empty() || expectedEntityId == INVALID_ENTITYID || !gEnv || !gEnv->pEntitySystem)
+        return;
+
+    IEntity* liveEntity = gEnv->pEntitySystem->GetEntity(expectedEntityId);
+    if (!liveEntity || controller.m_pOwnerEntity != liveEntity)
+        return;
+
+    for (unsigned effectId : effectIds)
+    {
+        if (effectId == 0)
+            continue;
+        IParticleEmitter* emitter = nullptr;
+        if (!TryGuardedCall(
+                "kill muzzle effect GetEffectEmitter",
+                [&controller, effectId]() { return controller.GetEffectEmitter(effectId); },
+                emitter,
+                nullptr))
+        {
+            continue;
+        }
+        if (!emitter || !IsLikelyRuntimeObjectFastInModMain(emitter))
+            continue;
+        TryGuardedVoidCall(
+            "kill muzzle effect Kill",
+            [emitter]() { emitter->Kill(); },
+            nullptr);
+    }
+}
+} // namespace
+
 void ModMain::ClearProxyWeaponMuzzleEffects(const char* reason)
 {
     const bool hadEffects =
         !m_proxyWeaponMuzzleEffectIds.empty() ||
         m_proxyWeaponMuzzleEffectEntityId != INVALID_ENTITYID ||
-        m_proxyWeaponMuzzleEffectSeconds > 0.0f;
+        m_proxyWeaponMuzzleEffectSeconds > 0.0f ||
+        m_proxyWeaponMuzzleEffectEmitSeconds > 0.0f;
     if (!hadEffects)
         return;
 
-    try
+    IEntity* liveEntity =
+        (m_proxyWeaponMuzzleEffectEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            ? gEnv->pEntitySystem->GetEntity(m_proxyWeaponMuzzleEffectEntityId)
+            : nullptr;
+    if (liveEntity && m_proxyWeaponMuzzleEffects.m_pOwnerEntity == liveEntity)
     {
-        m_proxyWeaponMuzzleEffects.FreeAllEffects();
+        if (m_proxyWeaponMuzzleEffectKillOnClear)
+        {
+            KillEffectsControllerEmitters(
+                m_proxyWeaponMuzzleEffects,
+                m_proxyWeaponMuzzleEffectIds,
+                m_proxyWeaponMuzzleEffectEntityId);
+        }
+        try
+        {
+            m_proxyWeaponMuzzleEffects.FreeAllEffects();
+        }
+        catch (...)
+        {
+            m_proxyWeaponMuzzleEffectsDisabled = true;
+            ++m_proxyWeaponMuzzleEffectFailures;
+            m_lastProxyWeaponMuzzleEvent = "muzzle_effect_clear_exception disabled";
+        }
     }
-    catch (...)
+    else
     {
-        m_proxyWeaponMuzzleEffectsDisabled = true;
-        ++m_proxyWeaponMuzzleEffectFailures;
-        m_lastProxyWeaponMuzzleEvent = "muzzle_effect_clear_exception disabled";
+        m_proxyWeaponMuzzleEffects.m_pOwnerEntity = nullptr;
+        m_proxyWeaponMuzzleEffects.m_attachedEffects.clear();
+        m_proxyWeaponMuzzleEffects.m_effectGeneratorId = 0;
     }
 
     m_proxyWeaponMuzzleEffectIds.clear();
     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectKillOnClear = false;
     ++m_proxyWeaponMuzzleEffectClears;
     if (!m_proxyWeaponMuzzleEffectsDisabled)
     {
@@ -86546,6 +90518,8 @@ bool ModMain::TriggerProxyParticleEffect(
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectKillOnClear = false;
         m_lastProxyWeaponMuzzleEvent = "proxy_particle_exception disabled";
         return false;
     }
@@ -87146,6 +91120,8 @@ void ModMain::ResetWorldPresentationForLoad(const char* reason, bool allowNative
     if (allowNativeCleanup)
     {
         ClearProxyWeaponMuzzleEffects("pre-native level transition");
+        for (auto& entry : m_remotePeers)
+            ClearAdditionalProxyWeaponMuzzleEffects(entry.second, "pre-native level transition");
         ClearManagedWorldParticleEffects(reason);
     }
     else
@@ -87165,6 +91141,28 @@ void ModMain::ResetWorldPresentationForLoad(const char* reason, bool allowNative
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectKillOnClear = false;
+        for (auto& entry : m_remotePeers)
+        {
+            RemotePeerSession& peer = entry.second;
+            peer.muzzleEffects.m_pOwnerEntity = nullptr;
+            peer.muzzleEffects.m_attachedEffects.clear();
+            peer.muzzleEffects.m_effectGeneratorId = 0;
+            peer.muzzleEffectIds.clear();
+            peer.muzzleEffectEntityId = INVALID_ENTITYID;
+            peer.muzzleEffectSeconds = 0.0f;
+            peer.muzzleEffectEmitSeconds = 0.0f;
+            peer.muzzleEffectKillOnClear = false;
+            peer.lastPoseFireSerial = 0;
+            peer.lastPoseReloadSerial = 0;
+            peer.lastPoseMeleeSerial = 0;
+            peer.lastPoseSwitchSerial = 0;
+            peer.lastPosePsiSerial = 0;
+            peer.lastPosePsiImpactSerial = 0;
+            peer.poseFireCooldownSeconds = 0.0f;
+            peer.poseMimicActive = false;
+        }
     }
 
     m_pendingWorldParticleEffects.clear();
@@ -88250,6 +92248,16 @@ bool ModMain::TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* w
         m_proxyWeaponMuzzleEffectFailures += failedLayers;
         m_proxyWeaponMuzzleEffectSeconds = ClampProxyFxDuration(
             maxDuration > 0.0f ? maxDuration : GetProxyWeaponMuzzleEffectDuration(weaponClass));
+        if (weaponClass == CoopProtocol::kPlayerPoseWeaponClassLaser)
+        {
+            m_proxyWeaponMuzzleEffectEmitSeconds = 0.03f;
+            m_proxyWeaponMuzzleEffectKillOnClear = true;
+        }
+        else
+        {
+            m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+            m_proxyWeaponMuzzleEffectKillOnClear = false;
+        }
         ++m_proxyWeaponMuzzleEffectTriggers;
         m_lastProxyWeaponMuzzleEvent =
             "muzzle_effect_trigger entity=" + std::to_string(proxyEntity->GetId()) +
@@ -88265,25 +92273,421 @@ bool ModMain::TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* w
     }
     catch (...)
     {
+        const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
         m_proxyWeaponMuzzleEffectsDisabled = true;
         ++m_proxyWeaponMuzzleEffectFailures;
         m_proxyWeaponMuzzleEffectIds.clear();
         m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
         m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+        m_proxyWeaponMuzzleEffectKillOnClear = false;
         m_lastProxyWeaponMuzzleEvent = "muzzle_effect_exception disabled";
+        if (!wasDisabled)
+            LogCoop(m_lastProxyWeaponMuzzleEvent);
+        return false;
+    }
+}
+
+void ModMain::ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, const char* reason)
+{
+    const bool hadEffects =
+        !peer.muzzleEffectIds.empty() ||
+        peer.muzzleEffectEntityId != INVALID_ENTITYID ||
+        peer.muzzleEffectSeconds > 0.0f ||
+        peer.muzzleEffectEmitSeconds > 0.0f ||
+        !peer.muzzleEffects.m_attachedEffects.empty();
+    if (!hadEffects)
+        return;
+
+    IEntity* liveEntity =
+        (peer.muzzleEffectEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+            ? gEnv->pEntitySystem->GetEntity(peer.muzzleEffectEntityId)
+            : nullptr;
+    if (liveEntity && peer.muzzleEffects.m_pOwnerEntity == liveEntity)
+    {
+        if (peer.muzzleEffectKillOnClear)
+        {
+            KillEffectsControllerEmitters(
+                peer.muzzleEffects,
+                peer.muzzleEffectIds,
+                peer.muzzleEffectEntityId);
+        }
+        try
+        {
+            peer.muzzleEffects.FreeAllEffects();
+        }
+        catch (...)
+        {
+            const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
+            m_proxyWeaponMuzzleEffectsDisabled = true;
+            ++m_proxyWeaponMuzzleEffectFailures;
+            m_lastProxyWeaponMuzzleEvent = "additional_muzzle_effect_clear_exception disabled";
+            if (!wasDisabled)
+                LogCoop(m_lastProxyWeaponMuzzleEvent);
+        }
+    }
+    else
+    {
+        peer.muzzleEffects.m_pOwnerEntity = nullptr;
+        peer.muzzleEffects.m_attachedEffects.clear();
+        peer.muzzleEffects.m_effectGeneratorId = 0;
+    }
+
+    peer.muzzleEffectIds.clear();
+    peer.muzzleEffectEntityId = INVALID_ENTITYID;
+    peer.muzzleEffectSeconds = 0.0f;
+    peer.muzzleEffectEmitSeconds = 0.0f;
+    peer.muzzleEffectKillOnClear = false;
+    ++m_proxyWeaponMuzzleEffectClears;
+    if (!m_proxyWeaponMuzzleEffectsDisabled)
+    {
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_clear peer=" + std::to_string(peer.accountToken) +
+            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+    }
+}
+
+bool ModMain::TriggerAdditionalProxyParticleEffect(
+    RemotePeerSession& peer,
+    IEntity& proxyEntity,
+    const char* effectName,
+    const Vec3& offset,
+    const Vec3& direction,
+    float duration,
+    float scale,
+    const char* reason,
+    bool clearExisting)
+{
+    if (m_proxyWeaponMuzzleEffectsDisabled)
+        return false;
+
+    if (!effectName || !effectName[0])
+    {
+        m_lastProxyWeaponMuzzleEvent = "additional_proxy_particle_failed missing_effect_name";
+        return false;
+    }
+
+    if (clearExisting)
+        ClearAdditionalProxyWeaponMuzzleEffects(peer, "particle replace");
+
+    try
+    {
+        EntityEffects::SEffectAttachParams params;
+        params.offset = offset;
+        params.direction = NormalizeDirectionOr(direction, Vec3(0.0f, 1.0f, 0.0f));
+        params.scale = scale;
+        params.firstSafeSlot = 64;
+        params.prime = true;
+
+        peer.muzzleEffects.InitWithEntity(&proxyEntity);
+        peer.muzzleEffectEntityId = proxyEntity.GetId();
+
+        const unsigned effectId = peer.muzzleEffects.AttachParticleEffect(effectName, params);
+        if (effectId == 0)
+        {
+            ++m_proxyWeaponMuzzleEffectFailures;
+            peer.muzzleEffectEntityId = INVALID_ENTITYID;
+            m_lastProxyWeaponMuzzleEvent =
+                "additional_proxy_particle_failed attach peer=" + std::to_string(peer.accountToken) +
+                " effect=" + StatusToken(effectName);
+            return false;
+        }
+
+        peer.muzzleEffectIds.push_back(effectId);
+        peer.muzzleEffectSeconds = ClampProxyFxDuration(duration);
+        ++m_proxyWeaponMuzzleEffectTriggers;
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_proxy_particle_trigger peer=" + std::to_string(peer.accountToken) +
+            " entity=" + std::to_string(proxyEntity.GetId()) +
+            " effect=" + StatusToken(effectName) +
+            " id=" + std::to_string(effectId) +
+            " duration=" + std::to_string(duration) +
+            " scale=" + std::to_string(scale) +
+            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+        return true;
+    }
+    catch (...)
+    {
+        const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
+        m_proxyWeaponMuzzleEffectsDisabled = true;
+        ++m_proxyWeaponMuzzleEffectFailures;
+        peer.muzzleEffectIds.clear();
+        peer.muzzleEffectEntityId = INVALID_ENTITYID;
+        peer.muzzleEffectSeconds = 0.0f;
+        peer.muzzleEffectEmitSeconds = 0.0f;
+        peer.muzzleEffectKillOnClear = false;
+        m_lastProxyWeaponMuzzleEvent = "additional_proxy_particle_exception disabled";
+        if (!wasDisabled)
+            LogCoop(m_lastProxyWeaponMuzzleEvent);
+        return false;
+    }
+}
+
+bool ModMain::TriggerAdditionalProxyPsiCastEffect(
+    RemotePeerSession& peer,
+    IEntity& proxyEntity,
+    uint16_t psiFxKind,
+    int psiPower,
+    const Vec3* worldAimDirection,
+    const char* reason)
+{
+    const Vec3 localDirection = GetProxyLocalMuzzleDirection(proxyEntity, worldAimDirection);
+    float duration = 0.75f;
+    float scale = 0.85f;
+    Vec3 offset(0.0f, 0.0f, 1.18f);
+    if (psiFxKind == CoopProtocol::kPlayerPosePsiFxShift)
+    {
+        duration = 0.55f;
+        scale = 0.70f;
+        offset = Vec3(0.0f, -0.25f, 1.05f);
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxThermal)
+    {
+        duration = 1.70f;
+        scale = 0.65f;
+        offset = Vec3(0.0f, 0.25f, 1.10f);
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxElectric)
+    {
+        duration = 0.65f;
+        scale = 0.75f;
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxMimic)
+    {
+        duration = 1.10f;
+        scale = 0.75f;
+        offset = Vec3(0.0f, 0.0f, 0.95f);
+    }
+
+    const char* effectName = GetProxyPsiCastEffectNameForPower(psiPower, psiFxKind);
+    bool ok = TriggerAdditionalProxyParticleEffect(
+        peer,
+        proxyEntity,
+        effectName,
+        offset,
+        localDirection,
+        duration,
+        scale,
+        reason);
+    if (psiFxKind == CoopProtocol::kPlayerPosePsiFxShift)
+    {
+        const Vec3 backwardDirection(-localDirection.x, -localDirection.y, -localDirection.z);
+        ok = TriggerAdditionalProxyParticleEffect(
+            peer,
+            proxyEntity,
+            "Characters.Aliens.Phantom.Etheric.EthericFogFragment.SmallLooping_01",
+            Vec3(0.0f, -0.20f, 1.03f),
+            backwardDirection,
+            0.65f,
+            0.60f,
+            "additional remote psi shift layer",
+            false) || ok;
+    }
+    else if (psiFxKind == CoopProtocol::kPlayerPosePsiFxElectric)
+    {
+        ok = TriggerAdditionalProxyParticleEffect(
+            peer,
+            proxyEntity,
+            "User.EReyes.kinExplosion",
+            Vec3(0.0f, 0.05f, 1.14f),
+            localDirection,
+            0.55f,
+            0.55f,
+            "additional remote psi electric cast second layer",
+            false) || ok;
+    }
+    return ok;
+}
+
+bool ModMain::TriggerAdditionalProxyWeaponMuzzleEffect(
+    RemotePeerSession& peer,
+    IEntity& proxyEntity,
+    uint32_t weaponClass,
+    const Vec3* worldAimDirection,
+    const char* reason)
+{
+    if (m_proxyWeaponMuzzleEffectsDisabled)
+        return false;
+
+    const std::vector<ProxyWeaponMuzzleEffectLayer> layers = GetProxyWeaponMuzzleEffectLayers(weaponClass);
+    if (layers.empty())
+    {
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_skip unsupported_class=" + std::to_string(weaponClass);
+        return false;
+    }
+
+    if (peer.weaponVisualEntityId != proxyEntity.GetId() ||
+        peer.weaponVisualSlotIndex < 0 ||
+        !proxyEntity.IsSlotValid(peer.weaponVisualSlotIndex))
+    {
+        ++m_proxyWeaponMuzzleEffectFailures;
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_failed no_valid_weapon_slot peer=" + std::to_string(peer.accountToken) +
+            " class=" + std::to_string(weaponClass);
+        return false;
+    }
+
+    ClearAdditionalProxyWeaponMuzzleEffects(peer, "replace");
+
+    try
+    {
+        const Vec3 localDirection = GetProxyLocalMuzzleDirection(proxyEntity, worldAimDirection);
+
+        peer.muzzleEffects.InitWithEntity(&proxyEntity);
+        peer.muzzleEffectEntityId = proxyEntity.GetId();
+
+        float maxDuration = 0.0f;
+        uint32_t failedLayers = 0;
+        std::string attachedEffects;
+        for (size_t i = 0; i < layers.size(); ++i)
+        {
+            const ProxyWeaponMuzzleEffectLayer& layer = layers[i];
+            EntityEffects::SEffectAttachParams params;
+            const Vec3 effectDirection = layer.invertDirection
+                ? Vec3(-localDirection.x, -localDirection.y, -localDirection.z)
+                : localDirection;
+            params.offset = layer.offset;
+            if (std::fabs(layer.directionalForwardOffset) > 0.0001f)
+            {
+                params.offset = params.offset +
+                    NormalizeDirectionOr(effectDirection, Vec3(0.0f, 1.0f, 0.0f)) * layer.directionalForwardOffset;
+            }
+            params.direction = effectDirection;
+            params.scale = layer.scale;
+            params.firstSafeSlot = 64 + static_cast<int>(i * 4);
+            params.prime = true;
+
+            unsigned effectId = 0;
+            if (layer.attachToWeaponSlot)
+            {
+                effectId = peer.muzzleEffects.AttachParticleEffect(
+                    layer.effectName,
+                    peer.weaponVisualSlotIndex,
+                    "fx_muzzle",
+                    params);
+                if (effectId == 0)
+                {
+                    effectId = peer.muzzleEffects.AttachParticleEffect(
+                        layer.effectName,
+                        peer.weaponVisualSlotIndex,
+                        "",
+                        params);
+                }
+            }
+            if (effectId == 0)
+                effectId = peer.muzzleEffects.AttachParticleEffect(layer.effectName, params);
+
+            if (effectId == 0)
+            {
+                ++failedLayers;
+                continue;
+            }
+
+            peer.muzzleEffectIds.push_back(effectId);
+            maxDuration = std::max(maxDuration, layer.duration);
+            if (!attachedEffects.empty())
+                attachedEffects += ",";
+            attachedEffects += layer.effectName;
+        }
+
+        if (peer.muzzleEffectIds.empty())
+        {
+            ++m_proxyWeaponMuzzleEffectFailures;
+            peer.muzzleEffectEntityId = INVALID_ENTITYID;
+            m_lastProxyWeaponMuzzleEvent =
+                "additional_muzzle_effect_failed attach peer=" + std::to_string(peer.accountToken) +
+                " class=" + std::to_string(weaponClass) +
+                " layers=" + std::to_string(layers.size());
+            return false;
+        }
+
+        m_proxyWeaponMuzzleEffectFailures += failedLayers;
+        peer.muzzleEffectSeconds = ClampProxyFxDuration(
+            maxDuration > 0.0f ? maxDuration : GetProxyWeaponMuzzleEffectDuration(weaponClass));
+        if (weaponClass == CoopProtocol::kPlayerPoseWeaponClassLaser)
+        {
+            peer.muzzleEffectEmitSeconds = 0.03f;
+            peer.muzzleEffectKillOnClear = true;
+        }
+        else
+        {
+            peer.muzzleEffectEmitSeconds = 0.0f;
+            peer.muzzleEffectKillOnClear = false;
+        }
+        ++m_proxyWeaponMuzzleEffectTriggers;
+        m_lastProxyWeaponMuzzleEvent =
+            "additional_muzzle_effect_trigger peer=" + std::to_string(peer.accountToken) +
+            " entity=" + std::to_string(proxyEntity.GetId()) +
+            " slot=" + std::to_string(peer.weaponVisualSlotIndex) +
+            " class=" + std::to_string(weaponClass) +
+            " name=" + StatusToken(GetProxyWeaponVisualClassName(weaponClass)) +
+            " effects=" + StatusToken(attachedEffects) +
+            " attached=" + std::to_string(peer.muzzleEffectIds.size()) +
+            " failedLayers=" + std::to_string(failedLayers) +
+            " direction=" + StatusToken(FormatVec3Trace(localDirection)) +
+            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+        return true;
+    }
+    catch (...)
+    {
+        const bool wasDisabled = m_proxyWeaponMuzzleEffectsDisabled;
+        m_proxyWeaponMuzzleEffectsDisabled = true;
+        ++m_proxyWeaponMuzzleEffectFailures;
+        peer.muzzleEffectIds.clear();
+        peer.muzzleEffectEntityId = INVALID_ENTITYID;
+        peer.muzzleEffectSeconds = 0.0f;
+        peer.muzzleEffectEmitSeconds = 0.0f;
+        peer.muzzleEffectKillOnClear = false;
+        m_lastProxyWeaponMuzzleEvent = "additional_muzzle_effect_exception disabled";
+        if (!wasDisabled)
+            LogCoop(m_lastProxyWeaponMuzzleEvent);
         return false;
     }
 }
 
 void ModMain::TickProxyWeaponMuzzleEffects(float frameTime)
 {
-    if (m_proxyWeaponMuzzleEffectSeconds <= 0.0f)
-        return;
-
     const float dt = std::min(std::max(frameTime, 0.0f), 0.1f);
-    m_proxyWeaponMuzzleEffectSeconds = std::max(0.0f, m_proxyWeaponMuzzleEffectSeconds - dt);
-    if (m_proxyWeaponMuzzleEffectSeconds <= 0.0f)
-        ClearProxyWeaponMuzzleEffects("timer");
+    if (m_proxyWeaponMuzzleEffectEmitSeconds > 0.0f)
+    {
+        m_proxyWeaponMuzzleEffectEmitSeconds = std::max(0.0f, m_proxyWeaponMuzzleEffectEmitSeconds - dt);
+        if (m_proxyWeaponMuzzleEffectEmitSeconds <= 0.0f)
+        {
+            StopEffectsControllerEmission(
+                m_proxyWeaponMuzzleEffects,
+                m_proxyWeaponMuzzleEffectIds,
+                m_proxyWeaponMuzzleEffectEntityId);
+        }
+    }
+    if (m_proxyWeaponMuzzleEffectSeconds > 0.0f)
+    {
+        m_proxyWeaponMuzzleEffectSeconds = std::max(0.0f, m_proxyWeaponMuzzleEffectSeconds - dt);
+        if (m_proxyWeaponMuzzleEffectSeconds <= 0.0f)
+            ClearProxyWeaponMuzzleEffects("timer");
+    }
+
+    for (auto& entry : m_remotePeers)
+    {
+        RemotePeerSession& peer = entry.second;
+        peer.poseFireCooldownSeconds = std::max(0.0f, peer.poseFireCooldownSeconds - dt);
+        if (peer.muzzleEffectEmitSeconds > 0.0f)
+        {
+            peer.muzzleEffectEmitSeconds = std::max(0.0f, peer.muzzleEffectEmitSeconds - dt);
+            if (peer.muzzleEffectEmitSeconds <= 0.0f)
+            {
+                StopEffectsControllerEmission(
+                    peer.muzzleEffects,
+                    peer.muzzleEffectIds,
+                    peer.muzzleEffectEntityId);
+            }
+        }
+        if (peer.muzzleEffectSeconds <= 0.0f)
+            continue;
+        peer.muzzleEffectSeconds = std::max(0.0f, peer.muzzleEffectSeconds - dt);
+        if (peer.muzzleEffectSeconds <= 0.0f)
+            ClearAdditionalProxyWeaponMuzzleEffects(peer, "timer");
+    }
 }
 
 void ModMain::ClearProxyWeaponVisual(IEntity* entity, const char* reason)
@@ -88448,6 +92852,7 @@ bool ModMain::ApplyAdditionalProxyWeaponVisual(
 {
     const auto clearVisual = [&]()
     {
+        ClearAdditionalProxyWeaponMuzzleEffects(peer, "additional weapon visual clear");
         if (peer.weaponVisualEntityId == entity.GetId() &&
             peer.weaponVisualSlotIndex >= 0 &&
             entity.IsSlotValid(peer.weaponVisualSlotIndex))
@@ -89282,15 +93687,6 @@ bool ModMain::HandleProxyReviveInteraction(IEntity* entity, EArkInteractionMode 
     if (!IsRemoteReviveInteractionAvailable(entity))
         return false;
 
-    for (const auto& entry : m_remotePeers)
-    {
-        if (entry.second.proxyEntityId == entity->GetId())
-        {
-            ActivateRemotePeerContext(entry.first);
-            break;
-        }
-    }
-
     if (mode != EArkInteractionMode::holdUse)
         return false;
 
@@ -90058,20 +94454,11 @@ void ModMain::RecoverLiveNetworkNpc(ArkNpc& npc)
 
 void ModMain::SetRemoteEnemyMirrorPhysics(IEntity& entity, bool suppressed, const char* reason)
 {
-    // Enemy colliders are never rewritten. Remote/local ownership is enforced
-    // at the centralized ArkNpc movement, transform, damage and collision
-    // callback hooks, so handing a body back to a local owner needs no physics
-    // reconstruction and cannot inherit a no-response hitbox.
-    (void)entity;
-    if (suppressed)
-    {
-        ++m_remoteEnemyPhysicsDrops;
-        m_lastRemoteEnemyPhysicsEvent =
-            "hook_routed_no_physics_mutation reason=" +
-            StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
-    }
-    return;
-
+    // Only suppress outgoing rigid-prop pushing on PE_LIVING remote mirrors
+    // (never mutate geometry parts, PE_RIGID Mimicry disguises, PE_ARTICULATED
+    // ragdolls, bActive, or gravity). This prevents SetPosRotScale on moving
+    // remote Mimics/enemies from catapulting loose props across the room while
+    // keeping hitboxes, bullets, Mimicry, and authority handoffs 100% vanilla.
     EntityId entityId = INVALID_ENTITYID;
     IPhysicalEntity* physics = nullptr;
     std::string guardReason;
@@ -90082,13 +94469,24 @@ void ModMain::SetRemoteEnemyMirrorPhysics(IEntity& entity, bool suppressed, cons
         physics;
     if (!resolved)
     {
-        if (!suppressed)
+        if (!suppressed && entityId != INVALID_ENTITYID)
             m_remoteEnemyPhysicsSnapshots.erase(entityId);
-        ++m_remoteEnemyPhysicsFailures;
-        m_lastRemoteEnemyPhysicsEvent =
-            "resolve_failed id=" + std::to_string(entityId) +
-            " suppress=" + std::to_string(suppressed ? 1 : 0) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
+        return;
+    }
+
+    int physType = PE_NONE;
+    if (!TryGuardedCall(
+            "remote enemy physics GetType",
+            [physics]() { return static_cast<int>(physics->GetType()); },
+            physType,
+            &guardReason) ||
+        physType != PE_LIVING)
+    {
+        if (auto it = m_remoteEnemyPhysicsSnapshots.find(entityId); it != m_remoteEnemyPhysicsSnapshots.end())
+        {
+            m_remoteEnemyPhysicsSnapshots.erase(it);
+            ++m_remoteEnemyPhysicsDrops;
+        }
         return;
     }
 
@@ -90108,327 +94506,124 @@ void ModMain::SetRemoteEnemyMirrorPhysics(IEntity& entity, bool suppressed, cons
         RemoteEnemyPhysicsSnapshot snapshot;
         snapshot.physics = physics;
 
-        pe_player_dynamics dynamics;
-        pe_player_dimensions dimensions;
-        pe_params_flags flags;
+        pe_player_dynamics currentDynamics;
         int dynamicsResult = 0;
-        int dimensionsResult = 0;
-        int flagsResult = 0;
         const bool dynamicsOk = TryGuardedCall(
                 "remote enemy physics read dynamics",
-                [physics, &dynamics]() { return physics->GetParams(&dynamics); },
+                [physics, &currentDynamics]() { return physics->GetParams(&currentDynamics); },
                 dynamicsResult,
-                &guardReason) && dynamicsResult != 0;
-        const bool dimensionsOk = TryGuardedCall(
-                "remote enemy physics read dimensions",
-                [physics, &dimensions]() { return physics->GetParams(&dimensions); },
-                dimensionsResult,
-                &guardReason) && dimensionsResult != 0;
+                &guardReason) &&
+            dynamicsResult != 0 &&
+            !is_unused(currentDynamics.collTypes);
+
+        pe_params_flags currentFlags;
+        int flagsResult = 0;
         const bool flagsOk = TryGuardedCall(
                 "remote enemy physics read flags",
-                [physics, &flags]() { return physics->GetParams(&flags); },
+                [physics, &currentFlags]() { return physics->GetParams(&currentFlags); },
                 flagsResult,
-                &guardReason) && flagsResult != 0 && !is_unused(flags.flags);
+                &guardReason) &&
+            flagsResult != 0 &&
+            !is_unused(currentFlags.flags);
 
-        pe_status_nparts partStatus;
-        int partCount = 0;
-        bool partsOk = TryGuardedCall(
-                "remote enemy physics part count",
-                [physics, &partStatus]() { return physics->GetStatus(&partStatus); },
-                partCount,
-                &guardReason) && partCount > 0 && partCount <= 256;
-        if (partsOk)
-        {
-            snapshot.parts.resize(static_cast<size_t>(partCount));
-            for (int partIndex = 0; partIndex < partCount; ++partIndex)
-            {
-                pe_params_part part;
-                part.ipart = partIndex;
-                int partResult = 0;
-                if (!TryGuardedCall(
-                        "remote enemy physics read part",
-                        [physics, &part]() { return physics->GetParams(&part); },
-                        partResult,
-                        &guardReason) || partResult == 0)
-                {
-                    partsOk = false;
-                    break;
-                }
-                snapshot.parts[static_cast<size_t>(partIndex)] = {
-                    true,
-                    part.flagsOR,
-                    part.flagsColliderOR,
-                };
-            }
-        }
-
-        // Mimicry can replace a living physical entity with a shape that does
-        // not expose player dynamics or dimensions. Geometry-part state is
-        // the essential reversible boundary: it lets the mirror become
-        // non-responsive without permanently disabling world collision when
-        // this peer later owns the enemy. Preserve every optional parameter
-        // the current physical type actually supports.
-        if (!partsOk)
-        {
-            ++m_remoteEnemyPhysicsFailures;
-            m_lastRemoteEnemyPhysicsEvent =
-                "capture_failed id=" + std::to_string(entityId) +
-                " dynamics=" + std::to_string(dynamicsOk ? 1 : 0) +
-                " dimensions=" + std::to_string(dimensionsOk ? 1 : 0) +
-                " flags=" + std::to_string(flagsOk ? 1 : 0) +
-                " parts=" + std::to_string(partsOk ? 1 : 0) +
-                " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
+        if (!dynamicsOk && !flagsOk)
             return;
-        }
 
         snapshot.dynamicsValid = dynamicsOk;
-        if (snapshot.dynamicsValid)
-        {
-            snapshot.collTypes = dynamics.collTypes;
-            snapshot.gravity = dynamics.gravity;
-            snapshot.zeroG = dynamics.bZeroG;
-            snapshot.active = dynamics.bActive;
-            snapshot.releaseGroundColliderWhenNotActive = dynamics.bReleaseGroundColliderWhenNotActive;
-        }
-        snapshot.dimensionsValid = dimensionsOk;
-        if (snapshot.dimensionsValid)
-        {
-            snapshot.unprojectionDirection = dimensions.dirUnproj;
-            snapshot.maxUnprojection = dimensions.maxUnproj;
-        }
+        if (dynamicsOk)
+            snapshot.collTypes = currentDynamics.collTypes;
         snapshot.flagsValid = flagsOk;
-        if (snapshot.flagsValid)
+        if (flagsOk)
         {
-            snapshot.flags = flags.flags;
-            snapshot.arkFlagsValid = !is_unused(flags.arkFlags);
+            snapshot.flags = currentFlags.flags;
+            snapshot.arkFlagsValid = !is_unused(currentFlags.arkFlags);
             if (snapshot.arkFlagsValid)
-                snapshot.arkFlags = flags.arkFlags;
+                snapshot.arkFlags = currentFlags.arkFlags;
         }
 
-        const bool capturedDynamics = snapshot.dynamicsValid;
-        const bool capturedDimensions = snapshot.dimensionsValid;
-        const bool capturedFlags = snapshot.flagsValid;
+        if (dynamicsOk)
+        {
+            pe_player_dynamics noPropDynamics;
+            noPropDynamics.collTypes =
+                snapshot.collTypes & ~(ent_rigid | ent_sleeping_rigid | ent_independent);
+            int setDynRes = 0;
+            TryGuardedCall(
+                "remote enemy physics suppress prop collTypes",
+                [physics, &noPropDynamics]() { return physics->SetParams(&noPropDynamics); },
+                setDynRes,
+                &guardReason);
+        }
+        if (flagsOk)
+        {
+            pe_params_flags noPushFlags;
+            noPushFlags.flagsAND = ~static_cast<unsigned int>(lef_push_objects | lef_push_players);
+            noPushFlags.flagsOR = 0u;
+            if (snapshot.arkFlagsValid)
+            {
+                noPushFlags.arkFlagsAND = ~0u;
+                noPushFlags.arkFlagsOR = ark_pef_no_impulse_on_collision;
+            }
+            int setFlagsRes = 0;
+            TryGuardedCall(
+                "remote enemy physics suppress push flags",
+                [physics, &noPushFlags]() { return physics->SetParams(&noPushFlags); },
+                setFlagsRes,
+                &guardReason);
+        }
+
         m_remoteEnemyPhysicsSnapshots.emplace(entityId, std::move(snapshot));
         m_remoteEnemyPhysicsTouchedEntities.insert(entityId);
         ++m_remoteEnemyPhysicsCaptures;
         m_lastRemoteEnemyPhysicsEvent =
-            "captured id=" + std::to_string(entityId) +
-            " parts=" + std::to_string(partCount) +
-            " dynamics=" + std::to_string(capturedDynamics ? 1 : 0) +
-            " dimensions=" + std::to_string(capturedDimensions ? 1 : 0) +
-            " flags=" + std::to_string(capturedFlags ? 1 : 0) +
+            "no_prop_push_applied id=" + std::to_string(entityId) +
+            " dyn=" + std::to_string(dynamicsOk ? 1 : 0) +
+            " flags=" + std::to_string(flagsOk ? 1 : 0) +
             " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
-        ApplyProxyNoPropCollision(entity, reason);
         return;
     }
 
     if (snapshotIt == m_remoteEnemyPhysicsSnapshots.end())
     {
-        if (m_remoteEnemyPhysicsTouchedEntities.find(entityId) ==
-            m_remoteEnemyPhysicsTouchedEntities.end())
-        {
-            // This entity has never been a contactless replica on this peer.
-            // In particular, do not wake, enable, or rewrite geometry flags
-            // for a freshly spawned/local Vanilla authority every frame.
-            return;
-        }
-
-        // A mirror can outlive a dropped snapshot (physics replacement during
-        // Mimicry is the common case). Authority takeover must still remove
-        // the exact no-response geometry bits applied by our mirror policy so
-        // the local vanilla controller cannot pass through world collision.
-        pe_status_nparts partStatus;
-        int partCount = 0;
-        bool partsOk = TryGuardedCall(
-                "remote enemy physics takeover part count",
-                [physics, &partStatus]() { return physics->GetStatus(&partStatus); },
-                partCount,
-                &guardReason) &&
-            partCount > 0 && partCount <= 256;
-        uint32_t repairedParts = 0;
-        if (partsOk)
-        {
-            for (int partIndex = 0; partIndex < partCount; ++partIndex)
-            {
-                pe_params_part part;
-                part.ipart = partIndex;
-                part.flagsAND = ~static_cast<unsigned int>(geom_no_coll_response);
-                part.flagsOR = 0u;
-                part.flagsColliderAND = ~static_cast<unsigned int>(geom_no_particle_impulse);
-                part.flagsColliderOR = 0u;
-                int partResult = 0;
-                if (TryGuardedCall(
-                        "remote enemy physics takeover restore part response",
-                        [physics, &part]() { return physics->SetParams(&part); },
-                        partResult,
-                        &guardReason) && partResult != 0)
-                {
-                    ++repairedParts;
-                }
-                else
-                {
-                    partsOk = false;
-                }
-            }
-        }
-
-        const bool entityPhysicsOk = TryGuardedVoidCall(
-            "remote enemy physics takeover enable entity",
-            [&entity]() { entity.EnablePhysics(true); },
-            &guardReason);
-        pe_action_awake awake;
-        awake.bAwake = 1;
-        int awakeResult = 0;
-        const bool awakeOk = TryGuardedCall(
-                "remote enemy physics takeover wake",
-                [physics, &awake]() { return physics->Action(&awake); },
-                awakeResult,
-                &guardReason) && awakeResult != 0;
-        m_lastRemoteEnemyPhysicsEvent =
-            "takeover_repaired id=" + std::to_string(entityId) +
-            " entityEnabled=" + std::to_string(entityPhysicsOk ? 1 : 0) +
-            " awake=" + std::to_string(awakeOk ? 1 : 0) +
-            " parts=" + std::to_string(repairedParts) + "/" + std::to_string(std::max(0, partCount)) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
-        if (!partsOk || repairedParts != static_cast<uint32_t>(std::max(0, partCount)) || !entityPhysicsOk)
-            ++m_remoteEnemyPhysicsFailures;
-        else
-            m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
+        m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
         return;
     }
 
     const RemoteEnemyPhysicsSnapshot& snapshot = snapshotIt->second;
-    pe_player_dynamics dynamics;
     if (snapshot.dynamicsValid)
     {
-        dynamics.collTypes = snapshot.collTypes;
-        dynamics.gravity = snapshot.gravity;
-        dynamics.bZeroG = snapshot.zeroG;
-        // A Client can bind the replica while its character controller is
-        // still inactive. That is a valid mirror snapshot, but restoring the
-        // inactive bit on an authority handoff leaves the vanilla AI tree
-        // selecting SideStep/JumpAttack while every authored displacement is
-        // discarded. Collision state is restored exactly; a living authority
-        // body must be active so ArkNpcMovementDesire and root motion can drive
-        // the controller again.
-        dynamics.bActive = 1;
-        dynamics.bReleaseGroundColliderWhenNotActive = snapshot.releaseGroundColliderWhenNotActive;
+        pe_player_dynamics restoreDynamics;
+        restoreDynamics.collTypes = snapshot.collTypes;
+        int setDynRes = 0;
+        TryGuardedCall(
+            "remote enemy physics restore collTypes",
+            [physics, &restoreDynamics]() { return physics->SetParams(&restoreDynamics); },
+            setDynRes,
+            &guardReason);
     }
-    int dynamicsResult = 0;
-    const bool dynamicsOk =
-        !snapshot.dynamicsValid ||
-        (TryGuardedCall(
-                "remote enemy physics restore dynamics",
-                [physics, &dynamics]() { return physics->SetParams(&dynamics); },
-                dynamicsResult,
-                &guardReason) && dynamicsResult != 0);
-
-    pe_player_dimensions dimensions;
-    if (snapshot.dimensionsValid)
-    {
-        dimensions.dirUnproj = snapshot.unprojectionDirection;
-        dimensions.maxUnproj = snapshot.maxUnprojection;
-    }
-    int dimensionsResult = 0;
-    const bool dimensionsOk =
-        !snapshot.dimensionsValid ||
-        (TryGuardedCall(
-                "remote enemy physics restore dimensions",
-                [physics, &dimensions]() { return physics->SetParams(&dimensions); },
-                dimensionsResult,
-                &guardReason) && dimensionsResult != 0);
-
-    pe_params_flags flags;
     if (snapshot.flagsValid)
     {
-        flags.flagsAND = 0u;
-        flags.flagsOR = snapshot.flags;
+        pe_params_flags restoreFlags;
+        restoreFlags.flagsAND = 0u;
+        restoreFlags.flagsOR = snapshot.flags;
         if (snapshot.arkFlagsValid)
         {
-            flags.arkFlagsAND = 0u;
-            flags.arkFlagsOR = snapshot.arkFlags;
+            restoreFlags.arkFlagsAND = 0u;
+            restoreFlags.arkFlagsOR = snapshot.arkFlags;
         }
-    }
-    int flagsResult = 0;
-    const bool flagsOk =
-        !snapshot.flagsValid ||
-        (TryGuardedCall(
-                "remote enemy physics restore flags",
-                [physics, &flags]() { return physics->SetParams(&flags); },
-                flagsResult,
-                &guardReason) && flagsResult != 0);
-
-    uint32_t restoredParts = 0;
-    bool partsOk = !snapshot.parts.empty();
-    for (size_t partIndex = 0; partIndex < snapshot.parts.size(); ++partIndex)
-    {
-        const RemoteDoorPhysicsPartState& original = snapshot.parts[partIndex];
-        if (!original.valid)
-        {
-            partsOk = false;
-            continue;
-        }
-        pe_params_part part;
-        part.ipart = static_cast<int>(partIndex);
-        part.flagsAND = 0u;
-        part.flagsOR = original.flags;
-        part.flagsColliderAND = 0u;
-        part.flagsColliderOR = original.colliderFlags;
-        int partResult = 0;
-        if (TryGuardedCall(
-                "remote enemy physics restore part",
-                [physics, &part]() { return physics->SetParams(&part); },
-                partResult,
-                &guardReason) && partResult != 0)
-        {
-            ++restoredParts;
-        }
-        else
-        {
-            partsOk = false;
-        }
+        int setFlagsRes = 0;
+        TryGuardedCall(
+            "remote enemy physics restore flags",
+            [physics, &restoreFlags]() { return physics->SetParams(&restoreFlags); },
+            setFlagsRes,
+            &guardReason);
     }
 
-    const bool entityPhysicsOk = TryGuardedVoidCall(
-        "remote enemy physics enable entity",
-        [&entity]() { entity.EnablePhysics(true); },
-        &guardReason);
-    const bool restored = dynamicsOk && dimensionsOk && flagsOk && partsOk &&
-        restoredParts == snapshot.parts.size() && entityPhysicsOk;
-    if (restored)
-    {
-        pe_action_awake awake;
-        awake.bAwake = 1;
-        awake.minAwakeTime = 0.5f;
-        int awakeResult = 0;
-        const bool awakeOk = TryGuardedCall(
-            "remote enemy physics wake",
-            [physics, &awake]() { return physics->Action(&awake); },
-            awakeResult,
-            &guardReason) && awakeResult != 0;
-        ++m_remoteEnemyPhysicsRestores;
-        m_lastRemoteEnemyPhysicsEvent =
-            "restored id=" + std::to_string(entityId) +
-            " parts=" + std::to_string(restoredParts) +
-            " capturedActive=" + std::to_string(snapshot.active) +
-            " ownerActive=1" +
-            " awake=" + std::to_string(awakeOk ? 1 : 0) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
-        m_remoteEnemyPhysicsSnapshots.erase(snapshotIt);
-        m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
-    }
-    else
-    {
-        ++m_remoteEnemyPhysicsFailures;
-        m_lastRemoteEnemyPhysicsEvent =
-            "restore_failed id=" + std::to_string(entityId) +
-            " dynamics=" + std::to_string(dynamicsOk ? 1 : 0) +
-            " dimensions=" + std::to_string(dimensionsOk ? 1 : 0) +
-            " flags=" + std::to_string(flagsOk ? 1 : 0) +
-            " entityEnabled=" + std::to_string(entityPhysicsOk ? 1 : 0) +
-            " parts=" + std::to_string(restoredParts) + "/" + std::to_string(snapshot.parts.size()) +
-            " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : guardReason);
-    }
+    ++m_remoteEnemyPhysicsRestores;
+    m_lastRemoteEnemyPhysicsEvent =
+        "no_prop_push_restored id=" + std::to_string(entityId) +
+        " reason=" + StatusToken(reason && reason[0] ? std::string(reason) : std::string("-"));
+    m_remoteEnemyPhysicsSnapshots.erase(snapshotIt);
+    m_remoteEnemyPhysicsTouchedEntities.erase(entityId);
 }
 
 void ModMain::ResetRemoteEnemyMirrorPhysics(const char* reason)
@@ -90776,6 +94971,8 @@ void ModMain::RemoveProxyOnly()
     m_proxyWeaponMuzzleEffectIds.clear();
     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectKillOnClear = false;
     m_remoteMimicVisualEntityId = INVALID_ENTITYID;
     m_remoteMimicVisualSlotIndex = -1;
     m_remoteMimicHiddenSlotIndex = -1;
@@ -90829,6 +95026,8 @@ IEntity* ModMain::SpawnProxyOnly(const Vec3& position, const Quat& rotation)
     m_proxyWeaponMuzzleEffectIds.clear();
     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    m_proxyWeaponMuzzleEffectKillOnClear = false;
     m_remoteMimicVisualEntityId = INVALID_ENTITYID;
     m_remoteMimicVisualSlotIndex = -1;
     m_remoteMimicHiddenSlotIndex = -1;
@@ -90996,6 +95195,7 @@ void ModMain::ApplyRemotePoseToProxy(
         remoteStance == static_cast<int>(EStance::STANCE_PRONE);
     const bool remoteSliding = (packet.flags & CoopProtocol::kPlayerPoseFlagSlide) != 0;
     const bool remoteHacking = (packet.flags & CoopProtocol::kPlayerPoseFlagHacking) != 0;
+    const bool remoteReviving = (packet.flags & CoopProtocol::kPlayerPoseFlagReviving) != 0;
     const bool remoteZeroG = (packet.flags & CoopProtocol::kPlayerPoseFlagZeroG) != 0;
     const bool remoteAnyCrouched = remoteCrouched || remoteLowCrouched;
     const Vec3 remoteVelocity(packet.vx, packet.vy, packet.vz);
@@ -91265,13 +95465,27 @@ void ModMain::ApplyRemotePoseToProxy(
                 if (animationStarted)
                     m_remotePoseFireCooldownSeconds = 0.08f;
             }
-            TriggerProxyWeaponMuzzleEffect(remoteWeaponClass, &remoteAimDirection, "remote fire");
             m_lastPoseActionEvent = animationStarted
                 ? detail
                 : "remote_proxy_fire_muzzle_only serial=" + std::to_string(packet.fireSerial);
         }
+        if (remoteFire)
+            TriggerProxyWeaponMuzzleEffect(remoteWeaponClass, &remoteAimDirection, "remote fire");
         if (m_remotePoseBaseActionSeconds > 0.0f)
         {
+            m_proxyStandStanceApplied = false;
+        }
+        else if (remoteReviving)
+        {
+            std::string detail;
+            StartRemoteProxyAnimationLoop(
+                "reviving_loop",
+                "SimulationLabs_Sq04_Mechanic_Working_2_Mechanic",
+                6.0f,
+                0,
+                0,
+                0.08f,
+                detail);
             m_proxyStandStanceApplied = false;
         }
         else if (remoteHacking)
@@ -91428,14 +95642,14 @@ void ModMain::ApplyRemotePoseToProxy(
     else
     {
         std::string detail;
-        // Hand-tuned knocked-down surrogate frame; the full reaction must not play.
+        // Hand-tuned downed hands-and-knees surrogate frame; the full recovery must not play.
         StartRemoteProxyPoseHold(
             "downed_pose",
-            "combat_forceresist_front_out_empty",
-            0.25f,
+            "Relaxed_Ragdoll_Recovery_Front",
+            0.50f,
             0,
             0,
-            0.01f,
+            0.02f,
             detail);
         m_proxyStandStanceApplied = false;
     }
@@ -92585,6 +96799,8 @@ void ModMain::RemoveRuntimeEntitiesBeforeNativeTransition(const char* reason)
                     m_proxyWeaponMuzzleEffectIds.clear();
                     m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
                     m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+                    m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+                    m_proxyWeaponMuzzleEffectKillOnClear = false;
                     m_remoteMimicVisualEntityId = INVALID_ENTITYID;
                     m_remoteMimicVisualSlotIndex = -1;
                     m_remoteMimicHiddenSlotIndex = -1;

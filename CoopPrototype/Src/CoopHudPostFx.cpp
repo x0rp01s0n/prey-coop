@@ -1,24 +1,120 @@
 #include "ModMain.h"
+#include "Coop3dNametagRaster.h"
+#include "CoopPreyUiIcons.h"
+#include "CoopRemoteMarkerPolicy.h"
+#include "CoopRuntimeGuards.h"
 #include "CoopRuntimeLog.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <iomanip>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <imgui.h>
 #include <Prey/CryAction/FlashUI/FlashUI.h>
 #include <Prey/Cry3DEngine/I3DEngine.h>
 #include <Prey/CryGame/Game.h>
+#include <Prey/CryMath/Cry_Camera.h>
+#include <Prey/CryPhysics/physinterface.h>
 #include <Prey/CryRenderer/IRenderAuxGeom.h>
 #include <Prey/CryRenderer/IRenderer.h>
+#include <Prey/CrySystem/File/ICryPak.h>
+#include <Prey/CrySystem/ISystem.h>
 #include <Prey/GameDll/ark/player/ArkPlayer.h>
 #include <Prey/GameDll/ark/player/ArkPlayerInput.h>
 #include <Prey/GameDll/ark/ui/arkuihud.h>
 
 namespace
 {
+struct PreyUiIconCache
+{
+    CoopPreyUiIcons::DecodedRgbaImage neuromod;
+    std::array<CoopPreyUiIcons::DecodedRgbaImage, CoopPreyUiIcons::kStatusBadgeIconCount> statuses{};
+    Coop3dNametagRaster::IconSet view{};
+    uint32_t loadedStatusCount = 0;
+    uint32_t revision = 0;
+    int attempts = 0;
+    bool complete = false;
+
+    static bool LoadDdsFromCryPak(const char* path, CoopPreyUiIcons::DecodedRgbaImage& out)
+    {
+        if (!path || !gEnv || !gEnv->pCryPak)
+            return false;
+        FILE* f = gEnv->pCryPak->FOpen(path, "rbx");
+        if (!f)
+            return false;
+        const size_t size = gEnv->pCryPak->FGetSize(f);
+        if (size < 128 || size > 4u * 1024u * 1024u)
+        {
+            gEnv->pCryPak->FClose(f);
+            return false;
+        }
+        std::vector<uint8_t> raw(size);
+        const size_t read = gEnv->pCryPak->FReadRaw(raw.data(), 1, size, f);
+        gEnv->pCryPak->FClose(f);
+        if (read != size)
+            return false;
+        return CoopPreyUiIcons::DecodeDdsToRgba8(raw.data(), raw.size(), out);
+    }
+
+    void EnsureLoaded()
+    {
+        if (complete || attempts >= 5 || !gEnv || !gEnv->pCryPak)
+            return;
+        ++attempts;
+
+        bool changed = false;
+        if (neuromod.rgba.empty())
+        {
+            CoopPreyUiIcons::DecodedRgbaImage decoded;
+            if (LoadDdsFromCryPak(CoopPreyUiIcons::kNeuromodIconPath, decoded))
+            {
+                neuromod = CoopPreyUiIcons::PreprocessLineArtIconWithOutline(
+                    CoopPreyUiIcons::CropToOpaqueBounds(decoded, 8));
+                view.neuromodIcon = { neuromod.rgba.data(), neuromod.width, neuromod.height };
+                changed = true;
+            }
+        }
+
+        uint32_t count = 0;
+        for (const CoopPreyUiIcons::StatusBadgeIconEntry& entry : CoopPreyUiIcons::kStatusBadgeIconEntries)
+        {
+            const uint32_t bit = entry.bitIndex;
+            if (bit >= statuses.size())
+                continue;
+            if (statuses[bit].rgba.empty())
+            {
+                CoopPreyUiIcons::DecodedRgbaImage decoded;
+                if (LoadDdsFromCryPak(entry.cryPakPath, decoded))
+                {
+                    statuses[bit] = std::move(decoded);
+                    view.statusIcons[bit] = { statuses[bit].rgba.data(), statuses[bit].width, statuses[bit].height };
+                    changed = true;
+                }
+            }
+            if (!statuses[bit].rgba.empty())
+                ++count;
+        }
+        loadedStatusCount = count;
+
+        if (changed)
+            ++revision;
+        if (!neuromod.rgba.empty() && loadedStatusCount == CoopPreyUiIcons::kStatusBadgeIconCount)
+            complete = true;
+    }
+};
+
+PreyUiIconCache& GetPreyUiIconCache()
+{
+    static PreyUiIconCache s_cache;
+    s_cache.EnsureLoaded();
+    return s_cache;
+}
+
 constexpr float kRemoteReviveDistanceMeters = 2.8f;
 constexpr float kDownedFeedbackDurationSeconds = 3.8f;
 constexpr float kDownedFeedbackRefreshSeconds = 3.0f;
@@ -428,86 +524,360 @@ void ModMain::DrawPostFxDebug()
 
 void ModMain::DrawRemoteNameplate()
 {
-    if (!m_showRemoteNameplate || !IsSessionGameplayReady())
-        return;
+    m_lastRemoteMarkerDrawnCount = 0;
+    m_lastRemoteMarkerOccludedCount = 0;
 
-    IEntity* proxyEntity = GetProxyEntity();
-    if (!proxyEntity || !gEnv || !gEnv->pRenderer || !gEnv->pAuxGeomRenderer)
-        return;
-
-    Vec3 labelPosition = proxyEntity->GetWorldPos() + Vec3(0.0f, 0.0f, 1.9f);
-    float screenX = 0.0f;
-    float screenY = 0.0f;
-    float screenZ = 0.0f;
-    if (!gEnv->pRenderer->ProjectToScreen(labelPosition.x, labelPosition.y, labelPosition.z, &screenX, &screenY, &screenZ))
-        return;
-
-    if (screenZ < 0.0f || screenZ > 1.0f)
-        return;
-
-    float labelX = screenX;
-    float labelY = screenY;
-    if (screenX >= -10.0f && screenX <= 110.0f && screenY >= -10.0f && screenY <= 110.0f)
+    auto suppress = [this](const char* reason)
     {
-        labelX = screenX * 8.0f;
-        labelY = screenY * 6.0f;
-    }
-    else
-    {
-        const int width = std::max(1, gEnv->pRenderer->GetOverlayWidth());
-        const int height = std::max(1, gEnv->pRenderer->GetOverlayHeight());
-        labelX = screenX * (800.0f / static_cast<float>(width));
-        labelY = screenY * (600.0f / static_cast<float>(height));
-    }
-
-    if (labelX < -40.0f || labelX > 840.0f || labelY < -40.0f || labelY > 640.0f)
-        return;
-
-    std::string label = GetRemoteUsernameOrFallback();
-    if (m_proxyHealthAvailable && m_lastProxyMaxHealth > 0.0f)
-        label += "  " + std::to_string(static_cast<int>(m_lastProxyHealth)) + "/" + std::to_string(static_cast<int>(m_lastProxyMaxHealth));
-
-    std::string promptLabel;
-    std::string progressLabel;
-    if (m_remotePlayerDowned)
-    {
-        if (m_remoteRevivePromptActive)
-        {
-            const int percent = static_cast<int>(m_remoteReviveHoldProgress * 100.0f + 0.5f);
-            promptLabel = "[F] Revive " + std::to_string(percent) + "%";
-
-            constexpr int kReviveBarSegments = 14;
-            const int filledSegments = std::clamp(
-                static_cast<int>(m_remoteReviveHoldProgress * static_cast<float>(kReviveBarSegments) + 0.5f),
-                0,
-                kReviveBarSegments);
-            progressLabel = "REVIVE [";
-            for (int i = 0; i < kReviveBarSegments; ++i)
-                progressLabel += i < filledSegments ? '=' : '-';
-            progressLabel += "] " + std::to_string(percent) + "%";
-        }
-        else if (m_remoteReviveDistance > 0.0f && m_remoteReviveDistance <= kRemoteReviveDistanceMeters + 1.5f)
-        {
-            promptLabel = "[F] Revive";
-        }
-        else
-        {
-            promptLabel = "DOWNED";
-        }
-    }
-
-    const float color[4] = {
-        m_remotePlayerDowned ? 1.0f : 0.35f,
-        m_remotePlayerDowned ? 0.78f : 0.9f,
-        m_remotePlayerDowned ? 0.25f : 1.0f,
-        1.0f
+        m_nametagRenderer.ClearFrame();
+        m_lastRemoteMarkerProbeSummary = std::string(reason) + " | " + m_nametagRenderer.GetStatsSummary();
     };
-    const float promptColor[4] = { 0.95f, 0.95f, 1.0f, 1.0f };
-    gEnv->pAuxGeomRenderer->Draw2dLabel(labelX, labelY, 1.35f, color, true, "%s", label.c_str());
-    if (!promptLabel.empty())
-        gEnv->pAuxGeomRenderer->Draw2dLabel(labelX, labelY + 13.0f, 1.15f, promptColor, true, "%s", promptLabel.c_str());
-    if (!progressLabel.empty())
-        gEnv->pAuxGeomRenderer->Draw2dLabel(labelX, labelY + 27.0f, 1.05f, promptColor, true, "%s", progressLabel.c_str());
+
+    if (!m_showRemoteNameplate)
+    {
+        suppress("marker_probe_suppressed_disabled");
+        return;
+    }
+    if (!IsSessionGameplayReady())
+    {
+        suppress("marker_probe_suppressed_session_not_ready");
+        return;
+    }
+    if (m_saveLoadGuardActive)
+    {
+        suppress("marker_probe_suppressed_load_guard");
+        return;
+    }
+    if (m_showMultiplayerUi)
+    {
+        suppress("marker_probe_suppressed_multiplayer_ui");
+        return;
+    }
+    if (m_joinOverlayActive)
+    {
+        suppress("marker_probe_suppressed_join_overlay");
+        return;
+    }
+    if (!gEnv || !gEnv->pRenderer || !gEnv->pSystem || !gEnv->pEntitySystem)
+    {
+        suppress("marker_probe_suppressed_engine");
+        return;
+    }
+    if (gEnv->pGame && gEnv->pGame->GetIGameFramework() && gEnv->pGame->GetIGameFramework()->IsGamePaused())
+    {
+        suppress("marker_probe_suppressed_paused");
+        return;
+    }
+
+    ArkPlayer* localPlayer = ArkPlayer::GetInstancePtr();
+    IEntity* localPlayerEntity = localPlayer ? localPlayer->GetEntity() : nullptr;
+    if (localPlayer)
+    {
+        bool inMenuMode = false;
+        CoopRuntimeGuards::TryGuardedCall(
+            "marker check input mode",
+            [localPlayer]()
+            {
+                const auto& stack = localPlayer->m_input.m_modeStack;
+                return !stack.empty() && stack.back().m_mode == ArkPlayerInput::Mode::menu;
+            },
+            inMenuMode,
+            nullptr);
+        if (inMenuMode)
+        {
+            suppress("marker_probe_suppressed_menu");
+            return;
+        }
+    }
+
+    const CCamera& camera = gEnv->pSystem->GetViewCamera();
+    const Vec3 camPos = camera.GetPosition();
+    const Matrix34& camMatrix = camera.GetMatrix();
+    const Vec3 camRight = camMatrix.GetColumn0().GetNormalizedSafe(Vec3(1.0f, 0.0f, 0.0f));
+    const Vec3 camForward = camMatrix.GetColumn1().GetNormalizedSafe(Vec3(0.0f, 1.0f, 0.0f));
+    const Vec3 camUp = camMatrix.GetColumn2().GetNormalizedSafe(Vec3(0.0f, 1.0f, 0.0f));
+
+    Matrix44A viewMat;
+    Matrix44A projMat;
+    mathMatrixLookAt(&viewMat, camPos, camPos + camForward, camUp);
+    mathMatrixPerspectiveFov(&projMat, camera.GetFov(), camera.GetProjRatio(), camera.GetNearPlane(), camera.GetFarPlane());
+
+    Coop3dNametagRenderer::FrameSnapshot snapshot;
+    std::memcpy(snapshot.viewMatrix, viewMat.GetData(), sizeof(snapshot.viewMatrix));
+    std::memcpy(snapshot.projMatrix, projMat.GetData(), sizeof(snapshot.projMatrix));
+    snapshot.farPlane = std::max(1.0f, camera.GetFarPlane());
+    snapshot.valid = true;
+
+    // Optional ImGui font atlas view (falls back to built-in crisp 5x7 font if CPU atlas was cleared).
+    ImFont* imguiFont = (gCL && gCL->pImGui && ImGui::GetCurrentContext()) ? ImGui::GetFont() : nullptr;
+    ImFontAtlas* imguiAtlas = imguiFont ? imguiFont->ContainerAtlas : nullptr;
+    Coop3dNametagRaster::GlyphAtlasView glyphAtlas;
+    const bool hasImguiAtlas = imguiAtlas && (imguiAtlas->TexPixelsAlpha8 != nullptr || imguiAtlas->TexPixelsRGBA32 != nullptr);
+    if (hasImguiAtlas)
+    {
+        glyphAtlas.alphaPixels = imguiAtlas->TexPixelsAlpha8;
+        glyphAtlas.rgbaPixels = reinterpret_cast<const uint8_t*>(imguiAtlas->TexPixelsRGBA32);
+        glyphAtlas.width = imguiAtlas->TexWidth;
+        glyphAtlas.height = imguiAtlas->TexHeight;
+        glyphAtlas.fontPixelSize = std::max(1.0f, imguiFont->FontSize);
+        glyphAtlas.ascent = imguiFont->Ascent;
+        glyphAtlas.userData = imguiFont;
+        glyphAtlas.findGlyph = [](void* ud, uint32_t cp) -> Coop3dNametagRaster::GlyphInfo
+        {
+            Coop3dNametagRaster::GlyphInfo out;
+            auto* f = static_cast<ImFont*>(ud);
+            const ImFontGlyph* g = f ? f->FindGlyphNoFallback(static_cast<ImWchar>(cp)) : nullptr;
+            if (!g)
+                g = f ? f->FindGlyph(static_cast<ImWchar>(cp)) : nullptr;
+            if (!g)
+                return out;
+            out.valid = true;
+            out.u0 = g->U0;
+            out.v0 = g->V0;
+            out.u1 = g->U1;
+            out.v1 = g->V1;
+            out.x0 = g->X0;
+            out.y0 = g->Y0;
+            out.x1 = g->X1;
+            out.y1 = g->Y1;
+            out.advanceX = g->AdvanceX;
+            return out;
+        };
+    }
+    const Coop3dNametagRaster::GlyphAtlasView* atlasPtr = hasImguiAtlas ? &glyphAtlas : nullptr;
+    PreyUiIconCache& iconCache = GetPreyUiIconCache();
+
+    uint32_t sameLevelPeerCount = 0;
+    std::ostringstream probePeers;
+
+    struct SortedQuad
+    {
+        float distance = 0.0f;
+        Coop3dNametagRenderer::BillboardQuadDraw draw;
+    };
+    std::vector<SortedQuad> sortedQuads;
+    sortedQuads.reserve(m_remotePeers.size() + 1);
+
+    auto processPeer = [&](RemotePeerSession* peer, uint64_t token, EntityId proxyId, const std::string& fallbackName, bool isPrimary)
+    {
+        if (peer)
+        {
+            peer->nameplateLastDrawn = false;
+            peer->nameplateLastInFront = false;
+            peer->nameplateLastOccluded = false;
+            peer->nameplateLastDistance = 0.0f;
+        }
+
+        if (peer && !IsKnownSameLevel(m_localLevelName, peer->levelName))
+            return;
+
+        if (proxyId == INVALID_ENTITYID && isPrimary)
+            proxyId = m_proxyEntityId;
+        if (proxyId == INVALID_ENTITYID)
+            return;
+
+        IEntity* proxyEntity = gEnv->pEntitySystem->GetEntity(proxyId);
+        if (!proxyEntity || proxyEntity == localPlayerEntity)
+            return;
+
+        ++sameLevelPeerCount;
+
+        const uint32_t poseFlags = peer ? peer->lastPoseFlags : 0u;
+        const bool peerDowned =
+            (peer && peer->downed) ||
+            (poseFlags & CoopProtocol::kPlayerPoseFlagDowned) != 0 ||
+            (isPrimary && m_remotePlayerDowned);
+        const bool peerCrawl = (poseFlags & CoopProtocol::kPlayerPoseFlagCrawl) != 0;
+        const bool peerCrouch =
+            (poseFlags & CoopProtocol::kPlayerPoseStanceMask) == static_cast<uint32_t>(EStance::STANCE_SNEAK);
+        const bool peerZeroG = (poseFlags & CoopProtocol::kPlayerPoseFlagZeroG) != 0;
+
+        const Vec3 proxyPos = proxyEntity->GetWorldPos();
+        const Vec3 entityUp = peerZeroG
+            ? proxyEntity->GetWorldRotation().GetColumn2().GetNormalizedSafe(Vec3(0.0f, 0.0f, 1.0f))
+            : Vec3(0.0f, 0.0f, 1.0f);
+        const float heightOffset = CoopRemoteMarkerPolicy::ResolveWorldBillboardHeightMeters(
+            peerDowned,
+            peerCrawl,
+            peerCrouch);
+        const Vec3 anchorWorld = proxyPos + entityUp * heightOffset;
+
+        const Vec3 toAnchor = anchorWorld - camPos;
+        const float distance = toAnchor.GetLength();
+        const float forwardDot = toAnchor.Dot(camForward);
+        const bool inFront = forwardDot > 0.1f && distance > 0.35f;
+        const float alpha = inFront ? CoopRemoteMarkerPolicy::ComputeWorldBillboardAlpha(distance, peerDowned) : 0.0f;
+
+        if (peer)
+        {
+            peer->nameplateLastDistance = distance;
+            peer->nameplateLastInFront = inFront;
+            peer->nameplateAlpha = alpha;
+        }
+
+        const std::string displayName = !fallbackName.empty()
+            ? fallbackName
+            : (peer && !peer->username.empty() ? peer->username : std::string("Player"));
+        const bool hasVitals = peer && peer->vitalsValid;
+        const float hp = hasVitals ? peer->health : (isPrimary && m_proxyHealthAvailable ? m_lastProxyHealth : 100.0f);
+        const float maxHp = hasVitals ? peer->maxHealth : (isPrimary && m_proxyHealthAvailable ? m_lastProxyMaxHealth : 100.0f);
+        const float arm = hasVitals ? peer->armor : 0.0f;
+        const float maxArm = hasVitals ? peer->maxArmor : 0.0f;
+        const bool armVis = hasVitals && peer->armorVisible;
+        const float ps = hasVitals ? peer->psi : 0.0f;
+        const float maxPs = hasVitals ? peer->maxPsi : 0.0f;
+        const bool psVis = hasVitals && peer->psiVisible;
+        const uint16_t nmUsed = peer ? peer->neuromodsUsed : 0u;
+        const uint32_t badgesMask = peer ? peer->statusBadgesMask : 0u;
+
+        const bool willPublish = inFront && alpha > 0.01f;
+        if (willPublish)
+        {
+            const Vec3 billboardRight = camRight;
+            const Vec3 billboardUp = peerZeroG
+                ? camUp
+                : (Vec3(0.0f, 0.0f, 1.0f) - camForward * camForward.z).GetNormalizedSafe(camUp);
+            const float billboardW = peerDowned
+                ? CoopRemoteMarkerPolicy::kWorldDownedBillboardWidthMeters
+                : CoopRemoteMarkerPolicy::kWorldBillboardWidthMeters;
+            const float billboardH = peerDowned
+                ? CoopRemoteMarkerPolicy::kWorldDownedBillboardHeightMeters
+                : CoopRemoteMarkerPolicy::kWorldBillboardHeightMeters;
+            const float halfW = billboardW * 0.5f;
+            const float halfH = billboardH * 0.5f;
+
+            const Vec3 tl = anchorWorld - billboardRight * halfW + billboardUp * halfH;
+            const Vec3 tr = anchorWorld + billboardRight * halfW + billboardUp * halfH;
+            const Vec3 br = anchorWorld + billboardRight * halfW - billboardUp * halfH;
+            const Vec3 bl = anchorWorld - billboardRight * halfW - billboardUp * halfH;
+
+            Coop3dNametagRaster::NametagRasterInput ri;
+            ri.name = displayName;
+            ri.distanceMeters = std::max(0, static_cast<int>(distance + 0.5f));
+            ri.neuromodsUsed = nmUsed;
+            ri.showNeuromods = hasVitals && nmUsed > 0;
+            ri.healthRatio = maxHp > 0.0f ? CoopRemoteMarkerPolicy::ComputeVitalRatio(hp, maxHp) : 1.0f;
+            ri.showShield = CoopRemoteMarkerPolicy::ShouldShowShieldBar(hasVitals, armVis, maxArm);
+            ri.shieldRatio = ri.showShield ? CoopRemoteMarkerPolicy::ComputeVitalRatio(arm, maxArm) : 0.0f;
+            ri.showPsi = CoopRemoteMarkerPolicy::ShouldShowPsiBar(hasVitals, psVis, maxPs);
+            ri.psiRatio = ri.showPsi ? CoopRemoteMarkerPolicy::ComputeVitalRatio(ps, maxPs) : 0.0f;
+            ri.lowHealth = CoopRemoteMarkerPolicy::IsLowHealthRatio(ri.healthRatio, peerDowned);
+            ri.downed = peerDowned;
+            ri.statusBadgesMask = badgesMask;
+            ri.iconSetRevision = iconCache.revision;
+            if (peerDowned)
+            {
+                const bool revivingThisPeer =
+                    (m_remoteReviveHoldState.holding &&
+                        token != 0 &&
+                        m_remoteReviveHoldState.targetToken == token) ||
+                    (isPrimary && m_remoteRevivePromptActive && m_remoteReviveHoldProgress > 0.001f);
+                if (revivingThisPeer)
+                {
+                    const float progress = m_remoteReviveHoldState.holding &&
+                            token != 0 &&
+                            m_remoteReviveHoldState.targetToken == token
+                        ? std::clamp(m_remoteReviveHoldState.holdProgress, 0.0f, 1.0f)
+                        : m_remoteReviveHoldProgress;
+                    const int pct = static_cast<int>(progress * 100.0f + 0.5f);
+                    ri.reviveFooter = "[F] REVIVE " + std::to_string(pct) + "%";
+                    ri.reviveProgress = progress;
+                }
+                else if (distance <= kRemoteReviveDistanceMeters + 1.5f)
+                {
+                    ri.reviveFooter = "[F] REVIVE";
+                }
+                else
+                {
+                    ri.reviveFooter = "DOWNED";
+                }
+            }
+
+            const uint64_t contentKey = Coop3dNametagRaster::BuildNametagContentKey(ri);
+            std::shared_ptr<std::vector<uint8_t>> pixels;
+            if (!peer || peer->nameplateContentKey != contentKey || !peer->nameplateCachedPixels)
+            {
+                auto buf = std::make_shared<std::vector<uint8_t>>();
+                Coop3dNametagRaster::RasterizeNametagRgba8(ri, atlasPtr, *buf, &iconCache.view);
+                if (peer)
+                {
+                    peer->nameplateCachedPixels = buf;
+                    peer->nameplateContentKey = contentKey;
+                }
+                pixels = std::move(buf);
+            }
+            else
+            {
+                pixels = peer->nameplateCachedPixels;
+            }
+
+            Coop3dNametagRenderer::BillboardQuadDraw q;
+            q.peerKey = token != 0 ? token : static_cast<uint64_t>(proxyId);
+            q.v[0] = { tl.x, tl.y, tl.z, 0.0f, 0.0f };
+            q.v[1] = { tr.x, tr.y, tr.z, 1.0f, 0.0f };
+            q.v[2] = { br.x, br.y, br.z, 1.0f, 1.0f };
+            q.v[3] = { bl.x, bl.y, bl.z, 0.0f, 1.0f };
+            q.alpha = alpha;
+            q.downed = peerDowned;
+            q.contentKey = contentKey;
+            q.rgbaPixels = std::move(pixels);
+
+            sortedQuads.push_back({ distance, std::move(q) });
+            if (peer)
+                peer->nameplateLastDrawn = true;
+            ++m_lastRemoteMarkerDrawnCount;
+        }
+
+        probePeers << " | peer=" << displayName
+            << " mode=3d_quad"
+            << " published=" << (willPublish ? 1 : 0)
+            << " inFront=" << (inFront ? 1 : 0)
+            << " alpha=" << std::fixed << std::setprecision(2) << alpha
+            << " dist=" << std::setprecision(2) << distance
+            << " hp=" << static_cast<int>(hp + 0.5f) << "/" << static_cast<int>(maxHp + 0.5f)
+            << " armor=" << static_cast<int>(arm + 0.5f)
+            << " psi=" << static_cast<int>(ps + 0.5f)
+            << " nm=" << nmUsed
+            << " badges=0x" << std::hex << badgesMask << std::dec
+            << " downed=" << (peerDowned ? 1 : 0);
+    };
+
+    if (!m_remotePeers.empty())
+    {
+        for (auto& entry : m_remotePeers)
+        {
+            const bool isPrimary = entry.first == m_primaryRemotePeerToken;
+            const std::string name = !entry.second.username.empty()
+                ? entry.second.username
+                : (isPrimary ? GetRemoteUsernameOrFallback() : std::string("Player"));
+            processPeer(&entry.second, entry.first, entry.second.proxyEntityId, name, isPrimary);
+        }
+    }
+    else if (IEntity* proxyEntity = GetProxyEntity())
+    {
+        processPeer(nullptr, 0, proxyEntity->GetId(), GetRemoteUsernameOrFallback(), true);
+    }
+
+    std::sort(sortedQuads.begin(), sortedQuads.end(), [](const SortedQuad& a, const SortedQuad& b)
+    {
+        return a.distance > b.distance;
+    });
+
+    snapshot.quads.reserve(sortedQuads.size());
+    for (SortedQuad& sq : sortedQuads)
+        snapshot.quads.push_back(std::move(sq.draw));
+
+    m_nametagRenderer.PublishFrame(std::move(snapshot));
+
+    std::ostringstream summary;
+    summary << "marker_probe_peers=" << sameLevelPeerCount
+            << "_published=" << m_lastRemoteMarkerDrawnCount
+            << "_fontSrc=" << (hasImguiAtlas ? "imgui" : "builtin")
+            << "_loadedIcons=" << iconCache.loadedStatusCount << "/" << CoopPreyUiIcons::kStatusBadgeIconCount
+            << "_nmIcon=" << (iconCache.view.neuromodIcon.valid() ? 1 : 0)
+            << " | " << m_nametagRenderer.GetStatsSummary()
+            << probePeers.str();
+    m_lastRemoteMarkerProbeSummary = summary.str();
 }
 
 void ModMain::DrawCoopHudOverlayPreRender()
@@ -558,10 +928,14 @@ bool ModMain::ShouldBlockJoinInput() const
     if (m_peerTimeoutWarningActive)
         return false;
 
+    if (IsClientWaitingInHostMainMenuLobby())
+        return false;
+
     const bool nativeLoadScreenActive =
         m_saveLoadGuardActive &&
         !m_waitingForPostLoadContinue;
     const bool awaitingInitialHostState =
+        m_hasRemoteSession &&
         m_clientAwaitingHostPlayerState &&
         !m_sessionGameplayReady &&
         !m_waitingForPostLoadContinue &&
@@ -706,6 +1080,8 @@ void ModMain::TickJoinOverlay(float frameTime)
         m_joinOverlayStartTime = now;
         m_joinOverlayLastProgressTime = now;
         m_joinOverlayLastProgressBytes = progressBytes;
+        if (m_showMultiplayerUi)
+            CloseMultiplayerUi("joining host world");
     }
 
     if (progressBytes != m_joinOverlayLastProgressBytes)
@@ -854,33 +1230,88 @@ void ModMain::DrawJoinOverlayImGui(float nowSeconds)
 
 void ModMain::DrawDownedHudOverlay()
 {
+    const bool beingRevived =
+        m_localPlayerDowned &&
+        m_localBeingRevivedRemainingSeconds > 0.0f;
+    const bool revivingRemote =
+        !m_localPlayerDowned &&
+        m_remoteReviveHoldState.holding &&
+        m_remoteReviveHoldProgress > 0.0f;
     const bool shouldShow = m_showCoopHudOverlay &&
         m_downedModeEnabled &&
-        (m_localPlayerDowned || m_previewCoopHudOverlay);
+        (m_localPlayerDowned || revivingRemote || m_previewCoopHudOverlay);
 
     if (!shouldShow)
     {
         m_lastDownedHudOverlayLogTime = -1000.0f;
+        m_lastHudDownedBeingRevived = false;
+        m_lastHudRevivingRemote = false;
+        m_lastHudDownedRevivePercent = -1;
         m_nullUi.ClearNotice(NullUiNoticeSlot::Downed);
         return;
     }
 
+    const int activePercent = beingRevived
+        ? std::clamp(static_cast<int>(std::lround(m_localBeingRevivedProgress * 100.0f)), 0, 100)
+        : (revivingRemote
+            ? std::clamp(static_cast<int>(std::lround(m_remoteReviveHoldProgress * 100.0f)), 0, 100)
+            : -1);
+    const int quantizedPercent = activePercent >= 0 ? (activePercent / 5) * 5 : -1;
+    const bool stateChanged =
+        beingRevived != m_lastHudDownedBeingRevived ||
+        revivingRemote != m_lastHudRevivingRemote ||
+        quantizedPercent != m_lastHudDownedRevivePercent;
+
     const float now = GetHudNowSeconds();
-    if (now - m_lastDownedHudOverlayLogTime < kDownedFeedbackRefreshSeconds)
+    if (!stateChanged && now - m_lastDownedHudOverlayLogTime < kDownedFeedbackRefreshSeconds)
         return;
 
     m_lastDownedHudOverlayLogTime = now;
+    m_lastHudDownedBeingRevived = beingRevived;
+    m_lastHudRevivingRemote = revivingRemote;
+    m_lastHudDownedRevivePercent = quantizedPercent;
+
+    auto resolvePeerName = [this](uint64_t token) -> std::string
+    {
+        if (token != 0)
+        {
+            const auto it = m_remotePeers.find(token);
+            if (it != m_remotePeers.end() && !it->second.username.empty())
+                return it->second.username;
+        }
+        return "Teammate";
+    };
+
     std::string message = "COOP DOWNED HUD PREVIEW";
     if (m_teamWipe)
+    {
         message = "TEAM WIPE - Waiting for host checkpoint";
+    }
+    else if (beingRevived)
+    {
+        message =
+            resolvePeerName(m_localBeingRevivedByToken) +
+            " IS REVIVING YOU (" + std::to_string(activePercent) + "%) - Hold still";
+    }
     else if (m_localPlayerDowned)
-        message = "YOU ARE DOWNED - Find another player to revive you";
+    {
+        message = "YOU ARE DOWNED - Crawl toward a teammate to be revived";
+    }
+    else if (revivingRemote)
+    {
+        message =
+            "REVIVING " + resolvePeerName(m_remoteReviveHoldState.targetToken) +
+            "... " + std::to_string(activePercent) + "%";
+    }
     m_nullUi.ShowNotice(NullUiNoticeSlot::Downed, NullUiLayer::PreyHud, message, now, kDownedFeedbackDurationSeconds);
 }
 
 void ModMain::ClearDownedHudOverlay()
 {
     m_lastDownedHudOverlayLogTime = -1000.0f;
+    m_lastHudDownedBeingRevived = false;
+    m_lastHudRevivingRemote = false;
+    m_lastHudDownedRevivePercent = -1;
     m_previewCoopHudOverlay = false;
     m_nullUi.ClearNotice(NullUiNoticeSlot::Downed);
 }

@@ -102,6 +102,8 @@ struct ModMain
     std::string m_lastSaveLoadEvent;
     std::string m_lastSaveLoadPath = "save_A";
     std::string m_lastPlayerStateTransferEvent;
+    bool m_clientUsesCoopNet = false;
+    std::string m_joinRoomCode;
     std::vector<std::string> actions;
     std::vector<std::string> logs;
 #include "HostPendingCheckpointStateActual.inc"
@@ -113,6 +115,8 @@ struct ModMain
     uint64_t m_sharedDropHostSessionId = 19;
     std::vector<int> m_localSharedDropDeliveries = {1};
     bool m_pendingHostSaveLoadBroadcastAfterLoad = false;
+    bool m_hostLoadAwaitingFullReloadContinuation = false;
+    std::string m_hostLoadPendingFullReloadPath;
     bool m_hasRemoteEndpoint = false;
     bool m_playerSidecarInventoryNativeRestoreReady = true;
     bool m_playerSidecarInventoryNativeRestoreActive = true;
@@ -175,6 +179,7 @@ struct ModMain
     unsigned receiptRestores = 0;
     bool receiptRestoreResult = true;
     bool RestoreHostSharedDropDeliveryReceipts() { ++receiptRestores; return receiptRestoreResult; }
+    bool SyncArkCampaignSlotFromSavePath(const std::string&, const char*) { return false; }
     void StopNetwork();
     void QueueCoopHudFeedback(const char*, float) { actions.push_back("hud"); }
     void BroadcastHostSaveIdentity(const char*, bool = false) { actions.push_back("broadcast"); }
@@ -227,6 +232,7 @@ struct TransportHarness
     static uint64_t MakeEndpointKey(uint32_t address, uint16_t port)
     { return (static_cast<uint64_t>(address) << 16) | port; }
     bool IsGameReady() const { return true; }
+    uint32_t GetHostActiveSessionWorldEpoch() const { return m_localWorldEpoch; }
     void ClearRemotePeerPoseSmoothing(Peer&) { ++smoothingResets; }
     void ResetReplicationSequenceGuardsForWorldChange(const char*) { ++replicationResets; }
     void DetachRuntimeEntitiesForIncomingWorldReset(const char*) { ++detachments; }
@@ -520,6 +526,29 @@ int main()
         "network-only restart after completed active load does not rotate preloaded Clients twice");
 
     ResetHostStore();
+    ModMain customNamedLoad;
+    customNamedLoad.m_networkMode = CoopNetworkMode::Host;
+    customNamedLoad.m_hasRemoteEndpoint = true;
+    customNamedLoad.m_hostInventorySession = HostSession::Continuing;
+    customNamedLoad.OnCryActionLoadGameRequested("coopsanitizedregression", true, false);
+    Check(customNamedLoad.m_pendingHostSaveLoadBroadcastAfterLoad &&
+        HostStoreFixture::calls == std::vector<std::string>({"rotate"}) &&
+        customNamedLoad.actions == std::vector<std::string>({
+            "cancel_uploads", "set", "load_guard", "broadcast", "preload"}),
+        "custom-named host save triggers timeline rotation, broadcast, and peer preload");
+    customNamedLoad.m_hostLoadAwaitingFullReloadContinuation = true;
+    customNamedLoad.m_hostLoadPendingFullReloadPath = "coopsanitizedregression";
+    customNamedLoad.m_saveLoadGuardActive = true;
+    customNamedLoad.OnCryActionLoadGameRequested("coopsanitizedregression", false, true);
+    Check(customNamedLoad.m_pendingHostSaveLoadBroadcastAfterLoad &&
+        !customNamedLoad.m_hostLoadAwaitingFullReloadContinuation &&
+        customNamedLoad.m_hostLoadPendingFullReloadPath.empty() &&
+        HostStoreFixture::calls == std::vector<std::string>({"rotate"}) &&
+        customNamedLoad.actions == std::vector<std::string>({
+            "cancel_uploads", "set", "load_guard", "broadcast", "preload"}),
+        "full-reload continuation preserves active timeline, broadcast, and preload without duplicating work");
+
+    ResetHostStore();
     HostStoreFixture::timeline = 0;
     HostStoreFixture::result = false;
     ModMain unestablishedLoad;
@@ -613,7 +642,7 @@ int main()
     Check(!startGate.StartHostGateForTest(), "pending post-load resync blocks Host startup");
     startGate.m_pendingPostLoadResync = false;
     startGate.gameReady = false;
-    Check(!startGate.StartHostGateForTest(), "unready native world blocks Host startup");
+    Check(startGate.StartHostGateForTest(), "main menu hosting is allowed when no load is active");
     startGate.gameReady = true;
     Check(startGate.StartHostGateForTest(), "settled continuing world can resume networking");
 

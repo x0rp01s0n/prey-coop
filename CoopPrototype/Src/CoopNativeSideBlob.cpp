@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include "CoopPlayerOrientationPolicy.h"
 #include "CoopItemClassification.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopRuntimeLog.h"
@@ -146,8 +147,26 @@ void ModMain::CaptureNativePlayerSideBlobSnapshot(ArkPlayer* player, const char*
 
     m_nativeSideBlobCapture.sawPlayerWrite = true;
     TryGuardedCall("native sideblob capture player position", [entity]() -> Vec3 { return entity->GetWorldPos(); }, m_nativeSideBlobCapture.position, &reason);
-    TryGuardedCall("native sideblob capture player rotation", [entity]() -> Quat { return entity->GetWorldRotation(); }, m_nativeSideBlobCapture.rotation, &reason);
-    TryGuardedCall("native sideblob capture player view", [player]() -> Quat { return player->GetViewRotation(); }, m_nativeSideBlobCapture.viewRotation, &reason);
+    bool zeroGForCapture = false;
+    TryGuardedCall("native sideblob capture IsZeroG", [player]() -> bool { return player->IsZeroG(); }, zeroGForCapture, &reason);
+    Quat rawBodyRot = Quat::CreateIdentity();
+    Quat rawViewRot = Quat::CreateIdentity();
+    TryGuardedCall("native sideblob capture player rotation", [entity]() -> Quat { return entity->GetWorldRotation(); }, rawBodyRot, &reason);
+    TryGuardedCall("native sideblob capture player view", [player]() -> Quat { return player->GetViewRotation(); }, rawViewRot, &reason);
+    if (zeroGForCapture)
+    {
+        m_nativeSideBlobCapture.rotation = rawBodyRot;
+        m_nativeSideBlobCapture.viewRotation = rawViewRot;
+    }
+    else
+    {
+        const auto uprightBody = CoopPlayerOrientationPolicy::MakeUprightPlayerBodyQuat(
+            CoopPlayerOrientationPolicy::QuatLike{rawBodyRot.w, rawBodyRot.v.x, rawBodyRot.v.y, rawBodyRot.v.z});
+        const auto cleanView = CoopPlayerOrientationPolicy::MakeRollFreeViewQuat(
+            CoopPlayerOrientationPolicy::QuatLike{rawViewRot.w, rawViewRot.v.x, rawViewRot.v.y, rawViewRot.v.z});
+        m_nativeSideBlobCapture.rotation = Quat(uprightBody.w, uprightBody.x, uprightBody.y, uprightBody.z);
+        m_nativeSideBlobCapture.viewRotation = Quat(cleanView.w, cleanView.x, cleanView.y, cleanView.z);
+    }
     TryGuardedCall("native sideblob capture player health", [player]() -> float { return player->GetHealth(); }, m_nativeSideBlobCapture.health, &reason);
     TryGuardedCall("native sideblob capture player max health", [player]() -> float { return player->GetMaxHealth(); }, m_nativeSideBlobCapture.maxHealth, &reason);
     TryGuardedCall("native sideblob capture player psi", [player]() -> float { return player->m_playerComponent.GetPsiComponent().GetPoints(); }, m_nativeSideBlobCapture.psiPoints, &reason);

@@ -12,6 +12,12 @@ struct CoopServerBookmark
     uint16_t port = 27015;
 };
 
+struct CoopFriendEntry
+{
+    uint64_t accountToken = 0;
+    std::string name;
+};
+
 struct CoopIdentityConfigData
 {
     uint32_t schemaVersion = 4;
@@ -23,16 +29,22 @@ struct CoopIdentityConfigData
     uint16_t networkPort = 27015;
     bool showRemoteNameplate = true;
     bool showCoopHud = true;
+    bool censorRoomCode = false;
     bool verboseDiagnostics = false;
     bool friendlyFire = false;
     std::string serverName = "Prey Multiplayer";
     uint16_t maxPlayers = 4;
     bool lanVisible = true;
+    bool onlineCoopAccepted = false;
+    bool hostOnlineLobby = false;
+    bool hostOnlinePublic = false;
+    std::string serverDescription;
     uint16_t serverAccessMode = 0;
     std::string serverPassword;
     std::string serverAllowlist;
     std::vector<CoopServerBookmark> favoriteServers;
     std::vector<CoopServerBookmark> recentServers;
+    std::vector<CoopFriendEntry> friends;
 };
 
 class CoopIdentityConfig final
@@ -50,6 +62,7 @@ public:
     const std::string& Status() const { return m_status; }
 
     static uint64_t ComputeAccountToken(const std::string& accountId);
+    static bool ParseAccountTokenOrId(const std::string& input, uint64_t& outToken);
     static bool RunSelfTest(const std::filesystem::path& root, std::string& detail);
 
 private:

@@ -13,6 +13,13 @@
 #include <vector>
 
 #include "CoopProtocol.h"
+#include "CoopBreakableGlassPolicy.h"
+#include "CoopEnemyRagdollPolicy.h"
+#include "CoopEnemyWalkMixPolicy.h"
+#include "CoopSaveTransferPolicy.h"
+#include "CoopLivePropInterpBuffer.h"
+#include "CoopRevivePolicy.h"
+#include "Coop3dNametagRenderer.h"
 #include "CoopDialogueWire.h"
 #include "CoopPlayerStateStore.h"
 #include "CoopSharedDropDelivery.h"
@@ -26,6 +33,7 @@
 #include "CoopNetworkTelemetry.h"
 #include "CoopCoverageDiscovery.h"
 #include "CoopIdentityConfig.h"
+#include "CoopNetTransport.h"
 #include "CoopRuntimeExtractor.h"
 #include "CoopNativeSideBlob.h"
 #include "CoopNativeFragmentPayload.h"
@@ -94,10 +102,12 @@ class ArkTimeScaleManager;
 class CArkUIHUD;
 class ArkLauncherMenu;
 class ArkPauseMenu;
+class ArkUIOptionMenu;
 struct IUIElement;
 class CArkItem;
 class CArkBreakable;
 class CArkExternalInventoryUI;
+class ArkPDAComponent;
 class CArkProjectileGoo;
 class CArkProjectileRecyclerGrenade;
 class CArkProjectileGrenade;
@@ -193,6 +203,8 @@ public:
     {
         Vec3 position = Vec3(ZERO);
         Vec3 direction = Vec3(0.0f, 1.0f, 0.0f);
+        uint64_t sourceGuid = 0;
+        float scale = 1.0f;
         int hitPhysicsId = 0;
         int attachedPhysicsId = 0;
         int partId = 0;
@@ -213,6 +225,7 @@ public:
     void HideSpawnedEntitiesForLevelMismatch(const char* reason);
     void StartHost();
     void StartClient();
+    void StartClientRoom(const std::string& roomCode);
     void StopNetwork();
     bool ShouldSuppressProxyNpcAiAction(EntityId entityId, const char* stage);
     bool HasActiveNetworkForTransformHook() const { return m_networkMode != CoopNetworkMode::Off; }
@@ -323,6 +336,12 @@ public:
         const void* manager,
         const void* npc,
         const char* reason);
+    void RecordArkHashMapNullBucketCheck();
+    void RecordSkippedArkHashMapNullBucket(
+        const void* mapPtr,
+        uint64_t key,
+        const void* arg3,
+        const char* reason);
     bool IsPostLoadNativeQuarantineActive() const;
     bool ShouldBypassArkNpcAbilityPerformHook() const;
     bool IsRuntimeTransitionCleanupPrepared() const { return m_runtimeTransitionCleanupPrepared; }
@@ -360,6 +379,16 @@ public:
         bool begin,
         EArkNpcMimicryReason mimicryReason,
         bool ignorePsi);
+    void QueueLocalEnemyShiftEventForHook(
+        ArkNpc* npc,
+        int shiftType,
+        uint16_t abilityKind);
+    int EvaluateRemoteEnemyMovementActionState(EntityId entityId, int origState);
+    bool TryPrepareRemoteEnemyMotionParams(
+        IEntity* entity,
+        float frameTime,
+        float& outLocalDx,
+        float& outLocalDy);
     bool IsApplyingRemoteEnemyAbilityFxEvent() const { return m_applyingRemoteEnemyAbilityFxEvent; }
     void RegisterOperatorLaserHelperForHook(
         ArkOperatorLaserHelper* helper,
@@ -396,6 +425,7 @@ public:
     void QueueLocalTurretBrokenStateEventForHook(ArkTurret* turret, bool broken, bool wasForced, const char* reason);
     void OnNativeTurretInitializedForHook(ArkTurret* turret, const char* reason);
     bool SuppressClientTurretProjectileForHook(EntityId turretEntityId, const char* reason);
+    void SyncLocalPlayerTurretTyphonHostility(const char* reason, bool force = false);
     void OnNativeLivePropAttackImpulseForHook(
         IEntity* hitEntity,
         IPhysicalEntity* hitPhysics,
@@ -472,7 +502,13 @@ public:
         uint32_t flags,
         const char* reason,
         const Vec3* finalPositionOverride = nullptr);
-    void QueueLocalGooDestroyForHook(EntityId projectileEntityId, EntityId ownerEntityId, const char* reason);
+    void QueueLocalGooDestroyForHook(
+        EntityId projectileEntityId,
+        EntityId ownerEntityId,
+        const char* reason,
+        const GooSpawnContext* preCapturedContext = nullptr);
+    bool IsTrackedRemoteGooEntity(EntityId entityId) const;
+    void ForgetSentLocalGooDestroySource(EntityId entityId);
     bool IsNetworkOriginatedGooDestroyActive() const;
     bool IsNetworkOriginatedGooDestroyActive(EntityId gooEntityId) const;
     void MarkNetworkOriginatedGooDestroy(EntityId gooEntityId);
@@ -866,7 +902,7 @@ public:
 
     //! Called before physics is updated for the new frame, best point for queuing physics jobs.
     //! This is like FixedUpdate() in Unity (but not FPS-independent). Use gEnv->pTimer->GetFrameTime() for time delta.
-    virtual void UpdateBeforePhysics(unsigned updateFlags) override {}
+    virtual void UpdateBeforePhysics(unsigned updateFlags) override;
 
     //! Called after entities have been updated but before FlowSystem and FlashUI.
     //! This is the main update where most game logic is expected to occur.
@@ -912,6 +948,8 @@ private:
     private:
         int GetChairRenderListenerFlags() override;
         void EndFrame() override;
+        void RT_EndFrame() override;
+        void RT_ShutdownRenderer() override;
 
         ModMain* m_owner = nullptr;
     };
@@ -1199,6 +1237,11 @@ private:
         EArkNpcMimicryReason localMimicryReason = EArkNpcMimicryReason::none;
         bool remoteMannequinCarryMovement = false;
         bool remoteAuthorityRagdollApplied = false;
+        float remoteRagdollMismatchSeconds = 0.0f;
+        float remoteRagdollStandingUpSeconds = 0.0f;
+        bool remoteRagdollRecoverySuppressDrag = false;
+        CoopEnemyWalkMixPolicy::RemoteWalkMixState remoteWalkMix;
+        uint32_t localShiftEventSequence = 0;
         // Native actions may overlap on different Mannequin scopes. Keep one
         // lease per authority action sequence and retire only its matching
         // reliable Exit edge; replacing every action would change Vanilla
@@ -1365,6 +1408,7 @@ private:
         uint16_t semanticKind = 0;
         bool hasSemanticKey = false;
         float enqueuedTime = 0.0f;
+        float firstSendTime = -1000.0f;
         float lastSendTime = -1000.0f;
         std::string failurePrefix;
     };
@@ -1375,6 +1419,8 @@ private:
         uint32_t recvSequence = 0;
         uint32_t ackedSequence = 0;
         float lastPacketTime = -1.0f;
+        float smoothedRttSeconds = 0.0f;
+        bool hasRttSample = false;
         CoopReliableReorder::Buffer<CoopProtocol::ReliableEnvelopePacket> reorderedPackets;
     };
 
@@ -1492,7 +1538,45 @@ private:
         bool weaponVisualLowCrouched = false;
         bool weaponVisualZeroG = false;
         bool downed = false;
+        float reviveSuppressDownedPoseSeconds = 0.0f;
         bool sessionReady = false;
+        float health = 0.0f;
+        float maxHealth = 0.0f;
+        float armor = 0.0f;
+        float maxArmor = 0.0f;
+        float psi = 0.0f;
+        float maxPsi = 0.0f;
+        uint32_t lastPoseFlags = 0;
+        bool vitalsValid = false;
+        bool armorVisible = false;
+        bool psiVisible = false;
+        uint16_t neuromodsUsed = 0;
+        uint32_t statusBadgesMask = 0;
+        float nameplateAlpha = 0.0f;
+        bool nameplateLastOccluded = false;
+        bool nameplateLastInFront = false;
+        bool nameplateLastDrawn = false;
+        float nameplateLastDistance = 0.0f;
+        float nameplateLastRectLeft = 0.0f;
+        float nameplateLastRectTop = 0.0f;
+        float nameplateLastRectRight = 0.0f;
+        float nameplateLastRectBottom = 0.0f;
+        uint64_t nameplateContentKey = 0;
+        std::shared_ptr<std::vector<uint8_t>> nameplateCachedPixels;
+        EntityEffects::CEffectsController muzzleEffects;
+        EntityId muzzleEffectEntityId = INVALID_ENTITYID;
+        std::vector<unsigned> muzzleEffectIds;
+        float muzzleEffectSeconds = 0.0f;
+        float muzzleEffectEmitSeconds = 0.0f;
+        bool muzzleEffectKillOnClear = false;
+        uint16_t lastPoseFireSerial = 0;
+        uint16_t lastPoseReloadSerial = 0;
+        uint16_t lastPoseMeleeSerial = 0;
+        uint16_t lastPoseSwitchSerial = 0;
+        uint16_t lastPosePsiSerial = 0;
+        uint16_t lastPosePsiImpactSerial = 0;
+        float poseFireCooldownSeconds = 0.0f;
+        bool poseMimicActive = false;
     };
 
     struct ServerBrowserEntry
@@ -1511,6 +1595,9 @@ private:
         int pingMs = -1;
         bool passworded = false;
         bool favorite = false;
+        bool isCoopNetOnline = false;
+        std::string roomCode;
+        std::string description;
     };
 
     enum class LivePropLeasePhase : uint8_t
@@ -1553,6 +1640,10 @@ private:
         float remoteBallisticUntilTime = -1000.0f;
         float remoteBlendStartTime = -1000.0f;
         float remoteBlendDuration = 0.35f;
+        float localRestStartTime = -1000.0f;
+        uint64_t remoteAuthorityOwnerToken = 0;
+        CoopLivePropInterpBuffer::InterpBuffer interpBuffer;
+        CoopLivePropInterpBuffer::InterpSmoothnessStats interpStats;
         LivePropLeasePhase leasePhase = LivePropLeasePhase::Settled;
         bool dirty = false;
         bool hasSnapshot = false;
@@ -1793,7 +1884,9 @@ public:
     bool ShouldSuppressRecyclerForSharedDrop(
         const CArkProjectileRecyclerGrenade* grenade,
         EntityId targetEntityId) const;
+    bool ShouldDeferSharedStorageOpenFromPda(ArkPDAComponent* pda, ArkInventory* inventory, const char* reason);
     bool ShouldDeferSharedStorageOpen(CArkExternalInventoryUI* ui, ArkInventory* inventory, const char* reason);
+    void RestoreOrphanedExternalInventoryMenuIfNeeded(const char* reason);
     void OnSharedStorageTransfer(CArkItem* item, IArkInventory* source, IArkInventory* target, const char* reason);
     void OnSharedStorageClosed(ArkInventory* inventory, const char* reason);
     void OnNativeRecyclerGrenadeDetonated(CArkProjectileRecyclerGrenade* grenade, bool result, const char* reason);
@@ -1847,9 +1940,18 @@ public:
     void ArmMultiplayerUiInputGuard();
     bool ShouldBlockNativeLauncherInput() const;
     bool ShouldBlockNativePauseInput() const;
+    bool ShouldBlockClientManualSaveLoad() const;
+    bool ShouldBlockCryActionLoadGame(const char* path);
+    void NotifyClientManualLoadBlocked(const char* message, const char* logReason);
     bool ShouldSuppressDefocusedNativePauseMenu() const;
     bool HandleFocusedNativePauseMultiplayerInput(const SInputEvent& event);
     void CloseMultiplayerUi(const char* reason);
+    bool IsClientWaitingInHostMainMenuLobby() const;
+    bool OpenNativeOptionsFromMultiplayerUi();
+    void OnNativeLauncherOptionMenuClosed();
+    void SetLauncherMenuInstance(ArkLauncherMenu* menu);
+    void ClearLauncherMenuInstance(ArkLauncherMenu* menu);
+    void SetNativeOptionMenuInstance(ArkUIOptionMenu* menu);
     void OnLocalNpcPerformedNoticeChanged(ArkNpc* npc, uint64_t npcGuid, bool performedNotice, const char* reason);
     uint64_t m_lastActiveStoryConversationId = 0;
 
@@ -1905,7 +2007,7 @@ private:
     bool BuildSessionHelloPacket(CoopProtocol::SessionHelloPacket& packet);
     bool BuildAreaLeasePacket(CoopProtocol::AreaLeasePacket& packet, CoopProtocol::AreaLeaseCommand command);
     bool BuildRemotePlayerDamagePacket(CoopProtocol::RemotePlayerDamagePacket& packet, const HitInfo& hitInfo, float damage, float healthBefore, float healthAfter, float maxHealth);
-    bool BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth);
+    bool BuildPlayerStatusPacket(CoopProtocol::PlayerStatusPacket& packet, uint32_t flags, uint32_t reason, const Vec3& position, const Quat& rotation, float health, float maxHealth, uint64_t targetAccountToken = 0);
     bool BuildTestMimicSpawnPacket(CoopProtocol::TestMimicSpawnPacket& packet, const Vec3& position, const Quat& rotation, uint32_t flags);
     bool BuildTestMimicStatePacket(CoopProtocol::TestMimicStatePacket& packet);
     bool BuildEnemyStatePacket(EnemyAuthorityState& state, CoopProtocol::TestMimicStatePacket& packet);
@@ -1920,6 +2022,16 @@ private:
     bool BuildSaveTransferPacket(CoopProtocol::SaveTransferPacket& packet, CoopProtocol::SaveTransferCommand command, uint32_t transferId);
     bool BuildPlayerStateTransferPacket(CoopProtocol::PlayerStateTransferPacket& packet, CoopProtocol::PlayerStateTransferCommand command, uint32_t transferId);
     bool BuildAreaJournalTransferPacket(CoopProtocol::AreaJournalTransferPacket& packet, CoopProtocol::AreaJournalTransferCommand command, uint32_t transferId);
+    bool ResolveClientTargetEndpoint(uint32_t& outAddress, uint16_t& outPort) const;
+    void StartCoopNetHostSessionIfEnabled();
+    void StartCoopNetClientSession();
+    void TickCoopNetSession();
+    void HandleCoopNetSessionEvent(const coopnet_event_t& event);
+    void RefreshCoopNetBrowser(bool force = false);
+    void TickCoopNetBrowser();
+    std::string BuildOnlineRoomDescription() const;
+    std::string FormatDisplayRoomCode(const std::string& code) const;
+    std::string BuildCoopNetStatusToken() const;
     bool SendPacketTo(const void* packet, int packetSize, uint32_t address, uint16_t port, const char* failurePrefix);
     bool SendChatDatagram(const void* packet, int packetSize, const char* failurePrefix);
     void InitializeChat();
@@ -1929,6 +2041,7 @@ private:
     bool IsChatInputOpen() const;
     std::string BuildChatTelemetry() const;
     bool SendChatTextCommand(const std::string& text);
+    std::vector<std::pair<std::string, std::string>> GetRecentChatLines(size_t maxLines = 40) const;
     void ResetChat();
     void RemoveChatSender(uint64_t accountToken);
     bool CanAcceptChatTextPacket(const CoopProtocol::TextChatPacket& packet) const;
@@ -2137,6 +2250,12 @@ private:
     void InitBreakableSyncHooks();
     bool ApplyAreaObjectBreakableHealth(uint64_t targetGuid, uint16_t encodedHealth, std::string& detail);
     bool ApplyAreaObjectBreakableGlassImpact(const CoopProtocol::AreaObjectEventPacket& packet, std::string& detail);
+    bool ExecuteAreaObjectBreakableGlassImpactNow(
+        const CoopProtocol::AreaObjectEventPacket& packet,
+        bool& outNeedsDeformUpdate,
+        std::string& detail);
+    void DrainPendingRemoteBreakableGlassImpacts();
+    void ResetBreakableGlassSyncState();
     bool DebugSpawnBreakableSyncTarget(std::string& detail, bool scalable = false);
     bool DebugProbeBreakableSyncTarget(std::string& detail, uint64_t targetGuid = 0);
     bool DebugSetBreakableSyncTargetHealth(float health, std::string& detail, uint64_t targetGuid = 0);
@@ -2206,6 +2325,7 @@ private:
         bool registered = false;
         bool localGrantReceived = false;
         uint32_t localGrantTransaction = 0;
+        uint32_t lastAppliedSnapshotTransaction = 0;
     };
     struct SharedStorageAssembly
     {
@@ -2220,6 +2340,9 @@ private:
         std::vector<PlayerInventoryItemState> items;
         std::vector<bool> received;
     };
+    bool ResolveSharedStoragePeerEndpoint(uint64_t targetPeerHash, uint32_t& outAddress, uint16_t& outPort) const;
+    bool TryCompletePendingSharedStorageOpen(uint64_t guid, std::string& detail);
+    void CancelPendingSharedStorageOpen(const char* reason, bool releaseHostLease);
     bool BuildSharedStoragePacket(CoopProtocol::SharedStoragePacket& packet, CoopProtocol::SharedStorageCommand command, const SharedStorageRecord& record, uint64_t targetPeerHash = 0) const;
     bool SendSharedStorageSnapshot(SharedStorageRecord& record, ArkInventory& inventory, bool commit, bool releaseAfterCommit, uint64_t targetPeerHash, const char* reason);
     bool TryFinalizeSharedStorageAssembly(uint64_t guid, std::string& detail);
@@ -2232,7 +2355,7 @@ private:
     void TickSharedStorage(float frameTime);
     uint64_t BuildHazardEventId(uint16_t eventKind, uint64_t archetypeId, const Vec3& position, uint32_t sequence) const;
     bool QueueLocalLeakHazardEvent(ArkLeakable* leakable, CoopProtocol::HazardEventKind kind, const Vec3& position, const Vec3& direction, float length, uint16_t flags, const char* reason);
-    bool QueueLocalPersistentHazardState(IEntity* entity, CoopProtocol::HazardEventKind kind, uint16_t state, const char* reason);
+    bool QueueLocalPersistentHazardState(IEntity* entity, CoopProtocol::HazardEventKind kind, uint16_t state, const char* reason, float scalar = 0.0f);
     void ResetHazardEventState(const char* reason);
     bool ApplyEnemyDeathCommitToLocal(
         uint64_t enemyNetId,
@@ -2291,9 +2414,10 @@ private:
     void SetCurrentHostSaveStateKey(const std::string& saveKey, bool retainPrevious);
     bool BuildLivePropTransformPacket(CoopProtocol::LivePropTransformPacket& packet, const LivePropState& state);
     bool CaptureLivePropState(IEntity& entity, bool removed, LivePropState& outState, std::string& reason, bool allowCarryableItem = false) const;
+    uint64_t ResolveLivePropTrackingGuid(IEntity& entity, bool carried, std::string& reason) const;
     bool ShouldTrackLivePropEntity(IEntity& entity, std::string& reason, bool allowCarryableItem = false, bool remoteCarried = false) const;
     void RetireLivePropTrackingForSharedDrop(EntityId entityId);
-    IEntity* ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, std::string& reason);
+    IEntity* ResolveLivePropEntity(uint64_t guid, EntityId cachedEntityId, std::string& reason, bool allowRemoteCarriedCorpse = false);
     const char* GetLivePropLeasePhaseName(LivePropLeasePhase phase) const;
     bool IsLivePropLocalLeasePhase(LivePropLeasePhase phase) const;
     bool IsLivePropRemoteLeasePhase(LivePropLeasePhase phase) const;
@@ -2321,23 +2445,41 @@ private:
     void ReceiveScriptedCorpseRoot(const CoopProtocol::LivePropTransformPacket& packet);
     bool ApplyLivePropRemoteState(IEntity& entity, LivePropState& state, bool finalStep, std::string& reason);
     bool ApplyLivePropRemoteBallisticState(IEntity& entity, LivePropState& state, std::string& reason);
+    bool ApplyLivePropInterpolatedRemoteFrame(IEntity& entity, LivePropState& state, float frameTime, std::string& reason);
+    void RelayLivePropTransformToOtherPeers(const CoopProtocol::LivePropTransformPacket& packet);
     void ResetLivePropDebugTrace(uint64_t focusGuid, const char* reason);
     void AppendLivePropDebugTrace(const char* stage, uint64_t guid, EntityId entityId, const LivePropState* state, const char* detail);
     void HandleWorldSync(const CoopProtocol::WorldSyncPacket& packet);
     void HandleSaveTransfer(const CoopProtocol::SaveTransferPacket& packet);
     void HandleAreaJournalTransfer(const CoopProtocol::AreaJournalTransferPacket& packet);
+    bool IsHostWorldReadyForSaveTransfer() const;
+    bool HasCompletedSaveTransferForCurrentEpoch(uint64_t accountToken) const;
     void SendHostWorldOffer(bool loadCommand);
     void QueueClientHostWorldRequest();
     void SendClientWorldReady();
     void TickWorldSyncControl(float frameTime);
+    bool IsOnMainThread() const;
+    void DrainPendingMainThreadLoadGame();
     bool TryLoadHostWorldSave(const CoopProtocol::WorldSyncPacket& packet);
     void ResetWorldSyncControlState(const char* lastEvent);
     bool BeginHostSaveTransfer();
+    bool BeginHostSaveTransferForPeer(RemotePeerSession& peer);
     bool BeginHostManualLoadPreload(const std::string& savePath);
     bool RequestHostSaveTransferSnapshot();
     void TickSaveTransfer(float frameTime);
     bool StartHostSaveTransferFromFile(const std::string& sourcePath, uint32_t transferId);
+    bool StartHostPeerSaveTransferFromCachedPackage(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot);
+    bool BuildSaveTransferPacketForSlot(
+        CoopProtocol::SaveTransferPacket& packet,
+        CoopProtocol::SaveTransferCommand command,
+        const CoopSaveTransferPolicy::PeerSaveTransferSlot& slot);
     bool QueueNextHostSaveTransferPacket();
+    bool QueueNextHostSaveTransferPacketForSlot(CoopSaveTransferPolicy::PeerSaveTransferSlot& slot);
+    bool IsEndpointDirectP2P(uint32_t address, uint16_t port) const;
+    size_t CountQueuedReliableForEndpoint(uint32_t address, uint16_t port) const;
+    bool AnyHostPeerSaveTransferSending() const;
+    bool AnyHostPeerSaveTransferWaitingForSnapshot() const;
+    void RefreshHostSaveTransferSummary();
     bool TryLoadReceivedHostSave();
     bool TryStartReceivedHostSaveAfterTransfers(const char* reason);
     void ResetSaveTransferState(const char* lastEvent);
@@ -2417,9 +2559,21 @@ private:
         const char* reason);
     uint32_t SnapshotLatestHostPlayerStatesForSave(const std::string& saveKey, const char* reason);
     bool IsSessionGameplayReady() const;
+    bool HasConnectedWorldSession() const;
     bool IsEnemyReplicationGameplayReady() const;
     bool IsEnemyRosterReceiveReady() const;
     bool IsClientAreaAuthorityActive() const;
+    void ClearLoadGuardOnMainMenuReached(const char* reason);
+    void ReturnClientToHostMainMenuLobby(const char* reason);
+    uint32_t GetHostActiveSessionWorldEpoch() const;
+    void ResetHostLiveShadowAreaJournalIfScopeChanged(uint32_t epoch, uint64_t saveKeyHash);
+    bool RecordHostLiveShadowAreaObjectEvent(
+        const std::string& levelName,
+        const CoopProtocol::AreaObjectEventPacket& packet);
+    bool FlushHostLiveShadowAreaJournalForLevel(
+        const std::string& levelName,
+        const char* reason,
+        bool applyToCurrentLiveLevel);
     void TickAreaLease(float frameTime);
     void TickHostAreaLeaseForActivePeer(float frameTime);
     bool ReleaseActiveAreaLease(const char* reason, bool holdReleasedForDebug = false);
@@ -2604,6 +2758,30 @@ private:
     void TickRemoteThermalTrapMarkers(float frameTime);
     bool TriggerProxyWeaponMuzzleEffect(uint32_t weaponClass, const Vec3* worldAimDirection, const char* reason);
     void ClearProxyWeaponMuzzleEffects(const char* reason);
+    void ClearAdditionalProxyWeaponMuzzleEffects(RemotePeerSession& peer, const char* reason);
+    bool TriggerAdditionalProxyWeaponMuzzleEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        uint32_t weaponClass,
+        const Vec3* worldAimDirection,
+        const char* reason);
+    bool TriggerAdditionalProxyParticleEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        const char* effectName,
+        const Vec3& offset,
+        const Vec3& direction,
+        float duration,
+        float scale,
+        const char* reason,
+        bool clearExisting = true);
+    bool TriggerAdditionalProxyPsiCastEffect(
+        RemotePeerSession& peer,
+        IEntity& proxyEntity,
+        uint16_t psiFxKind,
+        int psiPower,
+        const Vec3* worldAimDirection,
+        const char* reason);
     void TickProxyWeaponMuzzleEffects(float frameTime);
     bool DebugProxyWeaponVisualCommand(const std::vector<std::string>& args, std::string& detail);
     bool DebugWorldParticleCommand(const std::vector<std::string>& args, std::string& detail);
@@ -2637,7 +2815,8 @@ private:
         std::string* failureReason = nullptr);
     void ApplyRemotePoseToProxy(const CoopProtocol::PlayerPosePacket& packet, bool presentationReplay = false);
     void ProcessPendingDebugActions();
-    void SendRemoteReviveCommand();
+    void SendRemoteReviveCommand(uint64_t targetAccountToken = 0);
+    void SendRemoteReviveProgress(uint64_t targetAccountToken, float progress);
     bool SetLocalPlayerHealthSafe(float health, const char* reason);
     bool SetLocalPlayerStanceSafe(int stance, const char* reason);
     void ApplyLocalDownedStance(ArkPlayer& player);
@@ -2657,6 +2836,7 @@ private:
     bool SendLocalPlayerStatus(uint32_t flags, uint32_t reason, const Vec3* overridePosition = nullptr, const Quat* overrideRotation = nullptr);
     bool TeleportLocalPlayer(const Vec3& position, const Quat& rotation);
     void SetLocalPlayerViewRotationAfterTeleport(const Quat& rotation);
+    void NormalizeGroundedLocalPlayerOrientation(const char* reason, bool clearTransientLeanAndRoll);
     bool TeleportLocalPlayerNearRemote(uint32_t reason);
     bool TeleportRemoteProxyNearLocal(uint32_t reason);
     void TickDownedState(float frameTime);
@@ -2931,6 +3111,12 @@ private:
     void TickClientEnemyAuthorityClaims(float frameTime);
     void TickLocalFocusedOperatorCombat(float frameTime);
     void ResetLocalFocusedOperatorCombat(const char* reason);
+    void SyncRemoteEnemyRagdollState(
+        EnemyAuthorityState& state,
+        IEntity& entity,
+        ArkNpc& npc,
+        bool authorityRagdolled,
+        float deltaSeconds);
     void TickRemoteEnemySmoothing(float frameTime, float realFrameTime);
     bool IsLocalPlayerAuthorityBlockedByModalState() const;
     bool SendClientEnemyAuthorityStateNow(EnemyAuthorityState& state, uint32_t sourceFlags, const char* failurePrefix);
@@ -3049,6 +3235,7 @@ private:
     void ActivateClientCoopSaveSlot(const std::string& savePath, uint32_t transferId, const char* reason);
     bool SeedClientCoopLevelStateFromSaveSlot(const char* reason);
     int GetArkSaveLoadCampaignSlotSafe(ArkSaveLoadSystem* saveLoadSystem, const char* reason);
+    bool SyncArkCampaignSlotFromSavePath(const std::string& savePath, const char* reason);
     bool PrepareClientCoopLevelStateBridge(ArkSaveLoadSystem* saveLoadSystem, const char* reason);
     bool SyncClientCoopLevelStateBridgeFromArkTemp(const char* reason);
     void CleanupClientCoopLevelStateBridge(const char* reason);
@@ -3163,8 +3350,38 @@ private:
     std::string m_joinPassword;
     std::string m_serverPassword;
     std::string m_serverName = "Prey Multiplayer";
+    std::string m_serverDescription;
+    std::string m_friendTokenInput;
+    std::string m_friendNameInput;
+    std::string m_joinRoomCodeInput;
+    std::string m_joinRoomCode;
+    std::string m_activeRoomCode;
     std::string m_serverSearch;
     std::string m_serverAllowlist;
+    CoopNetTransport::EndpointResolver m_coopNetResolver;
+    CoopNetTransport::ClientWrapper m_coopNetSession;
+    CoopNetTransport::ClientWrapper m_coopNetBrowser;
+    bool m_onlineCoopAccepted = false;
+    bool m_censorRoomCode = false;
+    bool m_hostOnlineCoopNet = false;
+    bool m_hostOnlinePublic = false;
+    bool m_hostCoopNetPendingStart = false;
+    bool m_hostCoopNetRoomPending = false;
+    bool m_hasPublishedRoomMetadata = false;
+    int m_lastPublishedRoomMaxPlayers = 0;
+    bool m_lastPublishedRoomPublic = false;
+    std::string m_lastPublishedRoomName;
+    std::string m_lastPublishedRoomDescription;
+    bool m_passwordPromptPending = false;
+    bool m_passwordPromptUsesCoopNet = false;
+    std::string m_passwordPromptRoomCode;
+    std::string m_passwordPromptError;
+    bool m_clientUsesCoopNet = false;
+    bool m_coopNetClientPendingStart = false;
+    bool m_coopNetClientJoinPending = false;
+    bool m_coopNetClientJoined = false;
+    bool m_coopNetBrowserRefreshPending = false;
+    coopnet_conn_state_t m_coopNetConnState = COOPNET_STATE_DISCONNECTED;
     std::string m_networkStatus = "offline";
     std::string m_sessionStatus = "not connected";
     std::string m_lastRouteKind = "-";
@@ -3514,6 +3731,9 @@ private:
     std::unordered_map<uint64_t, SharedStorageAssembly> m_sharedStorageAssemblies;
     CArkExternalInventoryUI* m_pendingSharedStorageUi = nullptr;
     ArkInventory* m_pendingSharedStorageInventory = nullptr;
+    uint64_t m_pendingSharedStorageGuid = 0;
+    uint64_t m_pendingSharedStorageAreaId = 0;
+    float m_pendingSharedStorageSeconds = 0.0f;
     CArkExternalInventoryUI* m_activeSharedStorageUi = nullptr;
     ArkInventory* m_activeSharedStorageInventory = nullptr;
     uint64_t m_activeSharedStorageGuid = 0;
@@ -3638,6 +3858,7 @@ private:
     bool m_applyingRemoteEnemyProjectileEvent = false;
     bool m_applyingRemoteEnemyAbilityFxEvent = false;
     bool m_applyingRemoteEnemyDeathCommit = false;
+    bool m_applyingRemoteAuthorityRagdoll = false;
     EntityId m_remoteNpcConsciousnessEntity = INVALID_ENTITYID;
     uint32_t m_remoteCystoidNestTriggerDepth = 0;
     std::vector<NetworkOriginatedCystoidNestZone> m_networkOriginatedCystoidNestZones;
@@ -3748,6 +3969,10 @@ private:
     uint32_t m_remoteEnemyAuthorityRagdollClears = 0;
     uint32_t m_remoteEnemyAuthorityRagdollFailures = 0;
     std::string m_lastRemoteEnemyRagdollEvent = "-";
+    uint32_t m_enemyWalkMixMoveOverrides = 0;
+    uint32_t m_enemyWalkMixIdleOverrides = 0;
+    uint32_t m_enemyWalkMixMotionParamOverrides = 0;
+    uint32_t m_enemyNativeShiftFxApplies = 0;
     uint32_t m_animationTestProxySpawns = 0;
     uint32_t m_animationTestProxyPlays = 0;
     uint32_t m_animationTestProxyFailures = 0;
@@ -3858,6 +4083,8 @@ private:
     uint32_t m_runtimeTransitionCleanupFailures = 0;
     uint32_t m_arkNpcAbilityOwnerRemovalGuardChecks = 0;
     uint32_t m_arkNpcAbilityOwnerRemovalGuardSkips = 0;
+    uint32_t m_arkHashMapNullBucketGuardChecks = 0;
+    uint32_t m_arkHashMapNullBucketGuardSkips = 0;
     uint32_t m_transitionVisualUnregisterSkips = 0;
     std::unordered_set<EntityId> m_quarantinedSavedCoopRuntimeEntityIds;
     std::unordered_set<EntityId> m_transitionRuntimeProxyEntityIds;
@@ -4502,6 +4729,7 @@ private:
     std::string m_activeClientCoopSaveSlotDirectory;
     std::string m_activeClientCoopLevelStateDirectory;
     std::string m_clientCoopArkTempBridgePath;
+    std::string m_clientTransitionSavedLevelStem;
     std::string m_lastLevelTransitionEvent = "-";
     std::string m_lastLevelTransitionPresentationEvent = "-";
     std::string m_lastLevelTransitionScreenLocationEvent = "-";
@@ -4681,6 +4909,8 @@ private:
     std::unordered_set<EntityId> m_remoteTurretNativeAiDisabledEntityIds;
     std::unordered_set<uint64_t> m_turretCarriedStableKeys;
     std::unordered_map<uint64_t, TurretAuthorityState> m_turretAuthorities;
+    int m_lastSyncedLocalTurretTyphonStatus = -1;
+    uint64_t m_lastSyncedLocalTurretLevelId = 0;
     uint32_t m_turretAuthorityClaimsRequested = 0;
     uint32_t m_turretAuthorityClaimsGranted = 0;
     uint32_t m_turretAuthorityClaimsRejected = 0;
@@ -4779,6 +5009,9 @@ private:
     bool m_keepDistractionsSuppressed = true;
     bool m_configureOnSpawn = true;
     bool m_showRemoteNameplate = true;
+    uint32_t m_lastRemoteMarkerDrawnCount = 0;
+    uint32_t m_lastRemoteMarkerOccludedCount = 0;
+    std::string m_lastRemoteMarkerProbeSummary = "none";
     bool m_showCoopHudOverlay = true;
     bool m_tintDownedHudOverlay = true;
     bool m_previewCoopHudOverlay = false;
@@ -4858,6 +5091,8 @@ private:
     EntityId m_proxyWeaponMuzzleEffectEntityId = INVALID_ENTITYID;
     std::vector<unsigned> m_proxyWeaponMuzzleEffectIds;
     float m_proxyWeaponMuzzleEffectSeconds = 0.0f;
+    float m_proxyWeaponMuzzleEffectEmitSeconds = 0.0f;
+    bool m_proxyWeaponMuzzleEffectKillOnClear = false;
     std::string m_lastProxyWeaponMuzzleEvent = "-";
     struct PendingWorldParticleEffect
     {
@@ -4929,6 +5164,17 @@ private:
     bool m_localDownedInputDisabled = false;
     bool m_localDownedWeaponDisabled = false;
     bool m_localDownedAttentionObjectDisabled = false;
+    bool m_localDownedInteractionPromptDisabled = false;
+    bool m_localDownedReviveMovementLocked = false;
+    float m_localBeingRevivedRemainingSeconds = 0.0f;
+    float m_localBeingRevivedProgress = 0.0f;
+    uint64_t m_localBeingRevivedByToken = 0;
+    CoopRevivePolicy::ReviveHoldState m_remoteReviveHoldState;
+    float m_remoteReviveHeartbeatAccumulator = 0.0f;
+    bool m_lastHudDownedBeingRevived = false;
+    bool m_lastHudRevivingRemote = false;
+    int m_lastHudDownedRevivePercent = -1;
+    bool m_debugForceReviveUseHeld = false;
     bool m_nativeDeathFeedbackActive = false;
     bool m_nativeDeathFeedbackByRecycler = false;
     bool m_nativeDeathFeedbackPresentationComplete = false;
@@ -4946,10 +5192,19 @@ private:
     bool m_hasPendingHostWorldOffer = false;
     bool m_pendingHostSaveLoadBroadcastAfterLoad = false;
     bool m_hostManualLoadPreloadTransferStarted = false;
+    bool m_hostLoadAwaitingFullReloadContinuation = false;
+    std::string m_hostLoadPendingFullReloadPath;
+    bool m_allowAuthorizedClientLoadGame = false;
     bool m_clientParallelHostLoadActive = false;
     bool m_clientParallelHostLoadConfirmed = false;
     bool m_loadControlNetworkPumpActive = false;
-    bool m_loadControlNetworkPumpRunning = false;
+    std::atomic<bool> m_loadControlNetworkPumpRunning{false};
+    std::atomic<uint32_t> m_mainThreadId{0};
+    std::mutex m_pendingMainThreadLoadGameMutex;
+    bool m_pendingMainThreadReceivedSaveLoad = false;
+    bool m_pendingMainThreadHostWorldOfferValid = false;
+    CoopProtocol::WorldSyncPacket m_pendingMainThreadHostWorldOffer = {};
+    std::string m_pendingMainThreadRuntimeLoadPath;
     bool m_hostInternalSnapshotSaveActive = false;
     bool m_hostInternalSnapshotWriteCompleteReceived = false;
     bool m_hostInternalSnapshotWriteCompleteObserved = false;
@@ -4977,6 +5232,14 @@ private:
     bool m_saveTransferStarted = false;
     bool m_saveTransferComplete = false;
     bool m_saveTransferSnapshotPending = false;
+    std::unordered_map<uint64_t, CoopSaveTransferPolicy::PeerSaveTransferSlot> m_hostPeerSaveTransfers;
+    std::vector<uint8_t> m_hostPackagedSaveBytes;
+    std::string m_hostPackagedSavePath;
+    uint32_t m_hostPackagedSaveEpoch = 0;
+    uint32_t m_hostPackagedSaveChecksum = 0;
+    uint32_t m_hostPackagedSaveTransferId = 0;
+    CoopBreakableGlassPolicy::EchoTracker m_breakableGlassEchoTracker;
+    CoopBreakableGlassPolicy::DeferredRemoteImpactQueue<CoopProtocol::AreaObjectEventPacket> m_pendingRemoteBreakableGlassImpacts;
     bool m_playerStateTransferSending = false;
     bool m_playerStateTransferReceiving = false;
     bool m_playerStateTransferStarted = false;
@@ -5108,6 +5371,11 @@ private:
     bool m_multiplayerRestoreChairloaderGuiOnClose = false;
     bool m_multiplayerOpenedFromNativeMainMenu = false;
     bool m_multiplayerOpenedFromNativePauseMenu = false;
+    ArkLauncherMenu* m_launcherMenu = nullptr;
+    ArkUIOptionMenu* m_nativeOptionMenu = nullptr;
+    bool m_multiplayerInNativeOptions = false;
+    bool m_wasClientWaitingInHostMainMenuLobby = false;
+    std::string m_lobbyChatInput;
     bool m_nativePauseMultiplayerFocused = false;
     bool m_multiplayerUiFocusPrimaryOnOpen = false;
     bool m_multiplayerLeaveRequested = false;
@@ -5177,8 +5445,17 @@ private:
     std::unique_ptr<SystemEventListener> m_systemEventListener;
     std::unique_ptr<CoopEntitySystemSink> m_entitySystemSink;
     CoopRenderListener m_coopRenderListener;
+    Coop3dNametagRenderer m_nametagRenderer;
     CoopAreaStateJournal m_areaStateJournal;
     CoopAreaObjectJournal m_areaObjectJournal;
+    CoopAreaObjectJournal m_hostLiveShadowAreaObjectJournal;
+    uint64_t m_hostLiveShadowJournalSaveKeyHash = 0;
+    uint32_t m_hostLiveShadowJournalEpoch = 0;
+    bool m_hostInNativeMainMenu = false;
+    bool m_clientReturningToHostMainMenu = false;
+    bool m_wasSaveLoadGuardActiveForCameraNormalize = false;
+    bool m_wasWaitingForPostLoadContinueForCameraNormalize = false;
+    float m_postLoadUprightCameraGraceSeconds = 0.0f;
     CoopEvents::Router m_eventRouter;
     CoopRuntimeExtractor m_runtimeExtractor;
     NullUi m_nullUi;

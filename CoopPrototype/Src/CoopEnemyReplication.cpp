@@ -5,6 +5,7 @@
 #include "CoopRuntimeLog.h"
 #include "CoopSerialSequence.h"
 #include "CoopInteractionPolicy.h"
+#include "CoopLivePropCorpsePolicy.h"
 
 #include <algorithm>
 #include <array>
@@ -52,6 +53,9 @@
 #include <Prey/GameDll/ark/npc/desires/ArkNpcLookDesireManager.h>
 #include <Prey/GameDll/ark/npc/desires/ArkNpcMovementDesireManager.h>
 #include <Prey/GameDll/ark/player/ArkPlayer.h>
+
+// Must be file-scope so Chairloader PreyFunctionSystem relocates it against PreyDll base at DLL init.
+static PreyFunction<bool(void*)> s_funcArkNpcFsmTransitionToStanding(0x11FAE60);
 #include <Prey/GameDll/ark/player/ArkPlayerAwarenessComponent.h>
 #include <Prey/GameDll/ark/player/ArkPlayerUIComponent.h>
 #include <Prey/GameDll/ark/player/psipower/ArkPsiPowerCreatePhantom.h>
@@ -558,16 +562,6 @@ ArkCystoid* GetArkCystoidExtensionFromEntity(IEntity* entity)
             return static_cast<ArkCystoid*>(extension);
         }
 
-        extension = nullptr;
-        if (TryGuardedCall(
-                "cystoid extension QueryExtension name",
-                [gameObject, extensionName]() { return gameObject->QueryExtension(extensionName); },
-                extension,
-                &reason) &&
-            extension)
-        {
-            return static_cast<ArkCystoid*>(extension);
-        }
         return nullptr;
     };
 
@@ -616,17 +610,6 @@ ArkCystoidNest* GetArkCystoidNestExtensionFromEntity(IEntity* entity)
         TryGuardedCall(
             "cystoid nest extension QueryExtension id",
             [gameObject, extensionId]() { return gameObject->QueryExtension(extensionId); },
-            extension,
-            &reason) &&
-        extension)
-    {
-        return static_cast<ArkCystoidNest*>(extension);
-    }
-
-    extension = nullptr;
-    if (TryGuardedCall(
-            "cystoid nest extension QueryExtension name",
-            [gameObject]() { return gameObject->QueryExtension("ArkCystoidNest"); },
             extension,
             &reason) &&
         extension)
@@ -716,7 +699,18 @@ bool CanHoldRemoteMannequinStateForPacket(uint32_t packetFlags, uint32_t heldFla
 {
     if (!CanHoldRemoteMannequinState(heldFlags))
         return false;
-    (void)packetFlags;
+    // Once the authority has moved on to continuous walking/running with no
+    // burst flags active, do not keep latching a previous transient lunge or
+    // sidestep burst for another 1.1s (which blocks lower-body walk mix and
+    // causes Mimics to slide in idle pose).
+    const uint32_t continuousFlags = CoopEnemyControlPolicy::ContinuousMovementFlags();
+    const uint32_t burstFlags = CoopEnemyControlPolicy::BurstMovementFlags();
+    if ((heldFlags & burstFlags) != 0 &&
+        (packetFlags & continuousFlags) != 0 &&
+        (packetFlags & burstFlags) == 0)
+    {
+        return false;
+    }
     return true;
 }
 
@@ -1987,6 +1981,90 @@ bool ModMain::TriggerRemoteEnemyAbilityVisualEffect(
         }
         break;
     }
+    case CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph:
+    case CoopProtocol::kEnemyAbilityFxPhantomShiftBegin:
+    case CoopProtocol::kEnemyAbilityFxPhantomShiftEnd:
+    {
+        ArkNpc* npc = EntityUtils::GetArkNpc(&entity);
+        if (!npc)
+        {
+            m_lastEnemyFxEvent =
+                "remote_enemy_native_shift_missing_npc net=" + std::to_string(packet.enemyNetId) +
+                " entity=" + std::to_string(entity.GetId()) +
+                " kind=" + std::to_string(packet.abilityKind);
+            AppendEnemySyncTrace("enemy_fx", m_lastEnemyFxEvent);
+            break;
+        }
+
+        const MovementStyle::ShiftType shiftType =
+            packet.mannequinFragmentId == static_cast<int>(MovementStyle::ShiftType::Lurk)
+                ? MovementStyle::ShiftType::Lurk
+                : MovementStyle::ShiftType::Normal;
+
+        if (packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph)
+        {
+            state.remoteBurstFxCooldownSeconds = std::max(state.remoteBurstFxCooldownSeconds, 0.35f);
+        }
+        else if (packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftBegin)
+        {
+            state.remoteWalkMix.Reset();
+            state.remoteBurstFxCooldownSeconds = std::max(state.remoteBurstFxCooldownSeconds, 0.35f);
+        }
+        else if (packet.abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftEnd)
+        {
+            state.remoteWalkMix.Reset();
+            if (IsFiniteVec3(position))
+            {
+                const Vec3 currentPos = entity.GetWorldPos();
+                if ((position - currentPos).GetLength() > 0.05f)
+                {
+                    ++m_remoteEnemyTransformWriteDepth;
+                    ApplyEnemyPositionOnly(entity, position);
+                    --m_remoteEnemyTransformWriteDepth;
+                }
+                state.lastPosition = position;
+                state.hasLastPosition = true;
+            }
+        }
+
+        std::string guardReason;
+        m_applyingRemoteEnemyAbilityFxEvent = true;
+        const bool shiftOk = TryGuardedVoidCall(
+            "remote enemy native shift replay",
+            [npc, kind = packet.abilityKind, shiftType]()
+            {
+                if (kind == CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph)
+                    ArkNpc::FShiftTelegraph(npc, shiftType);
+                else if (kind == CoopProtocol::kEnemyAbilityFxPhantomShiftBegin)
+                    ArkNpc::FShiftBegin(npc, shiftType);
+                else
+                    ArkNpc::FShiftEnd(npc, shiftType);
+            },
+            &guardReason);
+        m_applyingRemoteEnemyAbilityFxEvent = false;
+        ok = shiftOk;
+        if (shiftOk)
+        {
+            ++m_enemyNativeShiftFxApplies;
+            m_lastEnemyFxEvent =
+                "remote_enemy_native_shift_applied net=" + std::to_string(packet.enemyNetId) +
+                " entity=" + std::to_string(entity.GetId()) +
+                " kind=" + std::to_string(packet.abilityKind) +
+                " shiftType=" + std::to_string(static_cast<int>(shiftType)) +
+                " seq=" + std::to_string(packet.mannequinSequence);
+            AppendEnemySyncTrace("enemy_fx", m_lastEnemyFxEvent);
+        }
+        else
+        {
+            m_lastEnemyFxEvent =
+                "remote_enemy_native_shift_failed net=" + std::to_string(packet.enemyNetId) +
+                " entity=" + std::to_string(entity.GetId()) +
+                " kind=" + std::to_string(packet.abilityKind) +
+                " reason=" + (guardReason.empty() ? std::string("native_call_failed") : guardReason);
+            AppendEnemySyncTrace("enemy_fx", m_lastEnemyFxEvent);
+        }
+        break;
+    }
     default:
         ++m_enemyBurstFxSkips;
         m_lastEnemyFxEvent =
@@ -2466,26 +2544,76 @@ void ModMain::ClearRemoteEnemyPresentationForLocalAuthority(
     state.remoteVisualMotionSeconds = 0.0f;
     state.remoteVisualMotionFlags = 0;
     state.remoteActionMotionBlockSeconds = 0.0f;
-    if (state.remoteAuthorityRagdollApplied)
+    if (state.remoteAuthorityRagdollApplied ||
+        (state.remoteLocomotionFlags & CoopProtocol::kEnemyLocomotionFlagRagdolled) == 0)
     {
         if (ArkNpc* npc = EntityUtils::GetArkNpc(&entity))
         {
-            bool cleared = false;
-            if (TryGuardedCall(
-                    "remote enemy authority transition PopIndefiniteRagdoll",
-                    [npc]() { return npc->PopIndefiniteRagdoll(); },
-                    cleared,
-                    nullptr) &&
-                cleared)
+            bool inRagdollFsm = false;
+            uint64_t nativeIndefiniteCount = 0;
+            uintptr_t ragdollStateAddr = 0;
+            TryGuardedVoidCall(
+                "enemy handoff inspect ragdoll fsm",
+                [npc, &inRagdollFsm, &nativeIndefiniteCount, &ragdollStateAddr]()
+                {
+                    auto* base = reinterpret_cast<const uint8_t*>(npc);
+                    uintptr_t fsmAddr = 0;
+                    std::memcpy(&fsmAddr, base + 0x1000, sizeof(fsmAddr));
+                    if (fsmAddr > 0x10000)
+                    {
+                        int32_t fsmState = 0;
+                        std::memcpy(&fsmState, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x20, sizeof(fsmState));
+                        if (fsmState == 0x19)
+                        {
+                            inRagdollFsm = true;
+                            ragdollStateAddr = fsmAddr + 0x9d8;
+                            std::memcpy(
+                                &nativeIndefiniteCount,
+                                reinterpret_cast<const uint8_t*>(ragdollStateAddr) + 0x2f0,
+                                sizeof(nativeIndefiniteCount));
+                        }
+                    }
+                },
+                nullptr);
+
+            bool zeroCorrupt = false;
+            if (CoopEnemyRagdollPolicy::ShouldPopIndefiniteOnAuthorityHandoff(
+                    inRagdollFsm,
+                    nativeIndefiniteCount,
+                    zeroCorrupt))
             {
-                ++m_remoteEnemyAuthorityRagdollClears;
+                bool cleared = false;
+                if (TryGuardedCall(
+                        "remote enemy authority transition PopIndefiniteRagdoll",
+                        [npc]() { return npc->PopIndefiniteRagdoll(); },
+                        cleared,
+                        nullptr) &&
+                    cleared)
+                {
+                    ++m_remoteEnemyAuthorityRagdollClears;
+                }
+                else
+                {
+                    ++m_remoteEnemyAuthorityRagdollFailures;
+                }
             }
-            else
+            else if (zeroCorrupt && ragdollStateAddr != 0)
             {
-                ++m_remoteEnemyAuthorityRagdollFailures;
+                TryGuardedVoidCall(
+                    "remote enemy authority transition zero corrupt ragdoll refcount",
+                    [ragdollStateAddr]()
+                    {
+                        const uint64_t zero = 0;
+                        std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x2f0, &zero, sizeof(zero));
+                    },
+                    nullptr);
+                ++m_remoteEnemyAuthorityRagdollClears;
             }
         }
         state.remoteAuthorityRagdollApplied = false;
+        state.remoteRagdollMismatchSeconds = 0.0f;
+        state.remoteRagdollStandingUpSeconds = 0.0f;
+        state.remoteRagdollRecoverySuppressDrag = false;
     }
     ResetEnemySemanticReplicationState(state);
 
@@ -2610,6 +2738,7 @@ void ModMain::RestoreLocalEnemyVanillaAuthority(
     state.localReadOnlyAttentionActive = false;
     state.localReadOnlyAttentionTargetEntityId = INVALID_ENTITYID;
     state.localReadOnlyAttentionTargetPositionValid = false;
+    state.remoteWalkMix.Reset();
 
     std::string guardReason;
     bool retiredRemoteTarget = false;
@@ -4079,20 +4208,18 @@ bool ModMain::TryBuildReadOnlyLocalFacingMixTarget(
 
     // A disguised Mimic is presenting the mimicked prop. Rotating its NPC
     // body toward observer-local attention rotates the prop and exposes it.
-    // Mimicry presentation stays entirely with the current authority until
-    // Vanilla ends the disguise and the ordinary local-facing mix can resume.
+    // Check IsMimicking() across ALL mimic archetypes (including Greater Mimics).
     if (state.localMimicryStateKnown && state.localMimicryActive)
         return false;
-    if (state.archetypeId == kMimicArchetype)
     {
         ArkNpc* npc = EntityUtils::GetArkNpc(const_cast<IEntity*>(&entity));
         bool isMimicking = false;
-        if (!npc ||
-            !TryGuardedCall(
+        if (npc &&
+            TryGuardedCall(
                 "read-only local facing mimicry state",
                 [npc]() { return npc->IsMimicking(); },
                 isMimicking,
-                nullptr) ||
+                nullptr) &&
             isMimicking)
         {
             return false;
@@ -4138,6 +4265,8 @@ bool ModMain::TryGetRemoteDrivenEnemyTransformOverride(
         m_networkMode == CoopNetworkMode::Off ||
         kDisableRemoteEnemyTransformRewrite ||
         m_remoteEnemyTransformWriteDepth != 0 ||
+        m_livePropApplyActive ||
+        m_areaOverlayApplyActive ||
         !m_enemyLocomotionSyncEnabled ||
         m_enemyNetIdsByEntity.empty() ||
         !IsEnemyReplicationGameplayReady())
@@ -4169,6 +4298,44 @@ bool ModMain::TryGetRemoteDrivenEnemyTransformOverride(
     if (m_networkMode == CoopNetworkMode::Host &&
         !state->remoteLocomotionAuthority &&
         !state->remoteAuthorityHasAttention)
+    {
+        return false;
+    }
+
+    bool enemyDead = state->sentDeadState;
+    bool enemyMimicking = state->localMimicryStateKnown && state->localMimicryActive;
+    if (!enemyDead)
+    {
+        ArkNpc* npc = nullptr;
+        if (TryGuardedCall("remote enemy transform gate GetArkNpc", [entity]() { return EntityUtils::GetArkNpc(entity); }, npc, &reason) && npc)
+        {
+            TryGuardedCall("remote enemy transform gate IsDead", [npc]() { return npc->IsDead(); }, enemyDead, &reason);
+            if (!enemyMimicking)
+                TryGuardedCall("remote enemy transform gate IsMimicking", [npc]() { return npc->IsMimicking(); }, enemyMimicking, &reason);
+        }
+    }
+    // Let native MimicEntity + CryPhysics gravity settle disguised Mimic props
+    // on the floor/surface instead of freezing them floating in mid-air.
+    if (enemyMimicking)
+        return false;
+    bool locallyCarried = false;
+    if (ArkPlayer::GetInstancePtr())
+    {
+        EntityId pickedId = INVALID_ENTITYID;
+        if (TryGuardedCall(
+                "remote enemy transform gate picked id",
+                []() -> EntityId { return ArkPlayer::GetInstance().m_interaction.m_playerCarry.m_pickedUpEntityId; },
+                pickedId,
+                &reason))
+        {
+            locallyCarried = (pickedId == entityId);
+        }
+    }
+    if (CoopLivePropCorpsePolicy::ShouldBypassRemoteEnemyTransformGate(
+            m_livePropApplyActive,
+            m_areaOverlayApplyActive,
+            enemyDead,
+            locallyCarried))
     {
         return false;
     }
@@ -6268,9 +6435,22 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
     controlContext.localTargetMixEnabled = true;
     const CoopEnemyControlPolicy::Decision controlDecision =
         CoopEnemyControlPolicy::Evaluate(controlContext);
+    bool localMimickingAtPacket = existingState && existingState->localMimicryStateKnown && existingState->localMimicryActive;
+    bool localRagdolledAtPacket = false;
+    if (ArkNpc* packetNpc = EntityUtils::GetArkNpc(entity))
+    {
+        if (!localMimickingAtPacket)
+            TryGuardedCall("remote enemy packet IsMimicking", [packetNpc]() { return packetNpc->IsMimicking(); }, localMimickingAtPacket, nullptr);
+        TryGuardedCall("remote enemy packet IsRagdolled", [packetNpc]() { return packetNpc->IsRagdolled(); }, localRagdolledAtPacket, nullptr);
+    }
+    const bool suppressPropPushAtPacket =
+        controlDecision.remoteDriven &&
+        !controlDecision.localVanillaAuthority &&
+        !localMimickingAtPacket &&
+        !localRagdolledAtPacket;
     SetRemoteEnemyMirrorPhysics(
         *entity,
-        controlDecision.blockWorldCollision,
+        suppressPropPushAtPacket,
         "remote enemy mirror policy");
 
     uint32_t effectiveLocomotionFlags = packet.locomotionFlags;
@@ -6985,47 +7165,9 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
     state.entityId = entity->GetId();
     state.netId = enemyNetId;
     state.archetypeId = archetypeId;
-    if (authorityRagdolled != state.remoteAuthorityRagdollApplied)
+    if (ArkNpc* npc = EntityUtils::GetArkNpc(entity))
     {
-        ArkNpc* npc = EntityUtils::GetArkNpc(entity);
-        bool nativeResult = false;
-        const bool invoked = npc && TryGuardedCall(
-            authorityRagdolled
-                ? "remote enemy apply authority PushIndefiniteRagdoll"
-                : "remote enemy clear authority PopIndefiniteRagdoll",
-            [npc, authorityRagdolled]()
-            {
-                return authorityRagdolled
-                    ? npc->PushIndefiniteRagdoll()
-                    : npc->PopIndefiniteRagdoll();
-            },
-            nativeResult,
-            nullptr);
-        if (invoked && nativeResult)
-        {
-            state.remoteAuthorityRagdollApplied = authorityRagdolled;
-            if (authorityRagdolled)
-                ++m_remoteEnemyAuthorityRagdollApplies;
-            else
-                ++m_remoteEnemyAuthorityRagdollClears;
-            m_lastRemoteEnemyRagdollEvent =
-                std::string(authorityRagdolled
-                    ? "applied_authority_enemy_ragdoll"
-                    : "cleared_authority_enemy_ragdoll") +
-                " net=" + std::to_string(enemyNetId) +
-                " entity=" + std::to_string(entity->GetId());
-        }
-        else
-        {
-            ++m_remoteEnemyAuthorityRagdollFailures;
-            m_lastRemoteEnemyRagdollEvent =
-                std::string(authorityRagdolled
-                    ? "failed_authority_enemy_ragdoll_apply"
-                    : "failed_authority_enemy_ragdoll_clear") +
-                " net=" + std::to_string(enemyNetId) +
-                " entity=" + std::to_string(entity->GetId());
-        }
-        AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
+        SyncRemoteEnemyRagdollState(state, *entity, *npc, authorityRagdolled, 0.05f);
     }
     state.lastPosition = currentPosition;
     state.lastRotation = currentRotation;
@@ -7335,7 +7477,10 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
         (effectivePacket.locomotionFlags & ~visualAnimationMotionMask) |
         actionMixerMotionFlags |
         hardActionIdentityFlags;
-    if (shouldApplyPacketPosition || shouldApplyPacketRotation)
+    const bool skipDisguisedMimicPacketTransform =
+        localMimickingAtPacket &&
+        (appliedPosition - currentPosition).GetLengthSquared() <= 6.25f;
+    if ((shouldApplyPacketPosition || shouldApplyPacketRotation) && !skipDisguisedMimicPacketTransform)
     {
         struct ScopedRemoteEnemyPacketTransformWrite
         {
@@ -7453,9 +7598,16 @@ void ModMain::ApplyEnemyLocomotionStateToLocal(const CoopProtocol::TestMimicStat
     {
         if (state.remoteMannequinStateSeconds > 0.0f)
         {
-            state.remoteMannequinStateSeconds = std::max(
-                0.0f,
-                state.remoteMannequinStateSeconds - kMimicStateTickSeconds);
+            if (!CanHoldRemoteMannequinStateForPacket(packet.locomotionFlags, state.remoteMannequinFlags))
+            {
+                state.remoteMannequinStateSeconds = 0.0f;
+            }
+            else
+            {
+                state.remoteMannequinStateSeconds = std::max(
+                    0.0f,
+                    state.remoteMannequinStateSeconds - kMimicStateTickSeconds);
+            }
         }
         if (state.remoteMannequinStateSeconds <= 0.0f)
         {
@@ -8722,6 +8874,11 @@ bool ModMain::SendClientEnemyAuthorityStateNow(EnemyAuthorityState& state, uint3
         ++m_enemyAuthorityReleasesSent;
     if ((sourceFlags & CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot) != 0)
         ++m_enemyAuthoritySnapshotsSent;
+
+    state.localBurstMannequinSendPending = false;
+    state.lastTransmittedStatePacket = packet;
+    state.hasLastTransmittedStatePacket = true;
+    state.localSnapshotSilenceSeconds = 0.0f;
 
     return true;
 }
@@ -10077,18 +10234,18 @@ bool ModMain::ShouldBlockRemoteEnemyRagdoll(void* npcPtr, const char* stage)
 
     const CoopEnemyControlPolicy::Decision decision =
         CoopEnemyControlPolicy::Evaluate(BuildLocalEnemyControlPolicyContext(*state, *entity));
-    if (!decision.remoteDriven || decision.localVanillaAuthority || m_applyingRemoteEnemyDeathCommit)
+    if (!decision.remoteDriven || decision.localVanillaAuthority ||
+        m_applyingRemoteEnemyDeathCommit || m_applyingRemoteAuthorityRagdoll)
         return false;
 
-    // Ragdoll is shared body state. Local attention may choose attacks and
-    // facing, but a local collision/explosion must not collapse a body owned
-    // by another peer. An exact authority hit/recovery action is already
-    // identified on the wire as HitReacting and remains native pass-through.
     const uint32_t authorityBodyFlags =
         state->remoteLocomotionFlags | state->remoteMannequinFlags;
-    if ((authorityBodyFlags & (
-            CoopProtocol::kEnemyLocomotionFlagHitReacting |
-            CoopProtocol::kEnemyLocomotionFlagRagdolled)) != 0)
+    if (CoopEnemyRagdollPolicy::ShouldAllowLocalNativeRagdollEntry(
+            decision.remoteDriven,
+            decision.localVanillaAuthority,
+            m_applyingRemoteEnemyDeathCommit,
+            authorityBodyFlags,
+            CoopProtocol::kEnemyLocomotionFlagRagdolled))
     {
         ++m_remoteEnemyAuthorityRagdollPasses;
         m_lastRemoteEnemyRagdollEvent =
@@ -10112,6 +10269,388 @@ bool ModMain::ShouldBlockRemoteEnemyRagdoll(void* npcPtr, const char* stage)
         " count=" + std::to_string(m_remoteEnemyRagdollSuppressions);
     AppendEnemySyncTrace("ragdoll_gate", m_lastRemoteEnemyRagdollEvent);
     return true;
+}
+
+namespace
+{
+bool RestoreNpcAlivePhysicsFromRagdoll(IEntity& entity)
+{
+    if (!gEnv || !gEnv->pGame || !gEnv->pGame->GetIGameFramework())
+        return false;
+
+    IGameObject* gameObject = nullptr;
+    IGameFramework* framework = gEnv->pGame->GetIGameFramework();
+    TryGuardedCall(
+        "remote enemy unragdoll GetGameObject",
+        [framework, &entity]() { return framework->GetGameObject(entity.GetId()); },
+        gameObject,
+        nullptr);
+    if (!gameObject)
+        return false;
+
+    // Mirror ArkNpcAnimActionStandUp::Exit (0x1811E247F): clear blend-ragdoll desires
+    // and notify all extensions (ArkNpc, CAnimatedCharacter, CActor) before restoring
+    // the eEA_Physics alive profile (eAP_Alive = 1 -> PE_LIVING).
+    TryGuardedVoidCall(
+        "remote enemy unragdoll BlendFromRagdollFinish",
+        [gameObject]()
+        {
+            const SGameObjectEvent finishEvt(eGFE_BlendFromRagdollFinish, eGOEF_ToExtensions);
+            gameObject->SendEvent(finishEvt);
+        },
+        nullptr);
+
+    bool articulatedBefore = false;
+    if (IPhysicalEntity* physics = entity.GetPhysics())
+        articulatedBefore = (physics->GetType() == PE_ARTICULATED);
+    if (!articulatedBefore)
+        return true;
+
+    constexpr uint8 kActorPhysicsProfileNotPhysicalized = 0;
+    constexpr uint8 kActorPhysicsProfileAlive = 1;
+    TryGuardedVoidCall(
+        "remote enemy unragdoll SetAspectProfile alive",
+        [gameObject, &entity]()
+        {
+            const uint8 currentProfile = gameObject->GetAspectProfile(eEA_Physics);
+            if (currentProfile != kActorPhysicsProfileAlive)
+            {
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileAlive, false);
+            }
+            else
+            {
+                // CActor::SetAspectProfile early-outs if m_currentPhysProfile already equals
+                // the requested profile. Cycle 0 -> 1 so CActor::Physicalize(-1) unconditionally
+                // rebuilds the PE_LIVING capsule from a zombie PE_ARTICULATED skeleton.
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileNotPhysicalized, false);
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileAlive, false);
+            }
+            if (IPhysicalEntity* postPhys = entity.GetPhysics(); postPhys && postPhys->GetType() == PE_ARTICULATED)
+            {
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileNotPhysicalized, false);
+                gameObject->SetAspectProfile(eEA_Physics, kActorPhysicsProfileAlive, false);
+            }
+        },
+        nullptr);
+
+    IPhysicalEntity* physicsAfter = entity.GetPhysics();
+    return !physicsAfter || physicsAfter->GetType() != PE_ARTICULATED;
+}
+} // namespace
+
+void ModMain::SyncRemoteEnemyRagdollState(
+    EnemyAuthorityState& state,
+    IEntity& entity,
+    ArkNpc& npc,
+    bool authorityRagdolled,
+    float deltaSeconds)
+{
+    bool localIsRagdolled = false;
+    TryGuardedCall(
+        "remote enemy IsRagdolled",
+        [&npc]() { return npc.IsRagdolled(); },
+        localIsRagdolled,
+        nullptr);
+
+    bool localIsStandingUp = false;
+    TryGuardedCall(
+        "remote enemy IsStandingUp",
+        [&npc]() { return npc.IsStandingUp(); },
+        localIsStandingUp,
+        nullptr);
+
+    bool localIsDead = false;
+    TryGuardedCall(
+        "remote enemy ragdoll sync IsDead",
+        [&npc]() { return npc.IsDead(); },
+        localIsDead,
+        nullptr);
+
+    bool localIsMimicking = false;
+    TryGuardedCall(
+        "remote enemy ragdoll sync IsMimicking",
+        [&npc]() { return npc.IsMimicking(); },
+        localIsMimicking,
+        nullptr);
+
+    bool localPhysicsArticulated = false;
+    if (!localIsDead && !localIsMimicking)
+    {
+        if (IPhysicalEntity* physics = entity.GetPhysics())
+            localPhysicsArticulated = (physics->GetType() == PE_ARTICULATED);
+    }
+
+    bool inRagdollFsm = false;
+    bool fsmOwnerMatchesNpc = false;
+    int32_t fsmStateBefore = 0;
+    uint64_t nativeIndefiniteCount = 0;
+    uint8_t nativePreventExit = 0;
+    uintptr_t fsmAddr = 0;
+    uintptr_t ragdollStateAddr = 0;
+    uintptr_t standUpActionPtr = 0;
+    TryGuardedVoidCall(
+        "remote enemy inspect ragdoll fsm",
+        [&npc, &inRagdollFsm, &fsmOwnerMatchesNpc, &fsmStateBefore, &nativeIndefiniteCount, &nativePreventExit, &fsmAddr, &ragdollStateAddr, &standUpActionPtr]()
+        {
+            auto* base = reinterpret_cast<const uint8_t*>(&npc);
+            std::memcpy(&fsmAddr, base + 0x1000, sizeof(fsmAddr));
+            if (fsmAddr > 0x10000)
+            {
+                uintptr_t ownerPtr = 0;
+                std::memcpy(&ownerPtr, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x18, sizeof(ownerPtr));
+                fsmOwnerMatchesNpc = (ownerPtr == reinterpret_cast<uintptr_t>(&npc));
+
+                std::memcpy(&fsmStateBefore, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x20, sizeof(fsmStateBefore));
+                if (fsmStateBefore == 0x19)
+                {
+                    inRagdollFsm = true;
+                    ragdollStateAddr = fsmAddr + 0x9d8;
+                    std::memcpy(
+                        &nativeIndefiniteCount,
+                        reinterpret_cast<const uint8_t*>(ragdollStateAddr) + 0x2f0,
+                        sizeof(nativeIndefiniteCount));
+                    std::memcpy(
+                        &nativePreventExit,
+                        reinterpret_cast<const uint8_t*>(ragdollStateAddr) + 0x2f8,
+                        sizeof(nativePreventExit));
+                    std::memcpy(
+                        &standUpActionPtr,
+                        reinterpret_cast<const uint8_t*>(ragdollStateAddr) + 0x58,
+                        sizeof(standUpActionPtr));
+                }
+            }
+        },
+        nullptr);
+
+    const float clampedDelta = std::clamp(deltaSeconds, 0.0f, 0.25f);
+    if (!authorityRagdolled && localIsStandingUp)
+    {
+        state.remoteRagdollStandingUpSeconds += clampedDelta;
+        state.remoteRagdollMismatchSeconds = 0.0f;
+    }
+    else if (!authorityRagdolled && (localIsRagdolled || inRagdollFsm))
+    {
+        state.remoteRagdollMismatchSeconds += clampedDelta;
+        state.remoteRagdollStandingUpSeconds = 0.0f;
+    }
+    else
+    {
+        state.remoteRagdollMismatchSeconds = 0.0f;
+        state.remoteRagdollStandingUpSeconds = 0.0f;
+    }
+
+    CoopEnemyRagdollPolicy::RemoteRagdollSyncInput ragdollInput = {};
+    ragdollInput.authorityRagdolled = authorityRagdolled;
+    ragdollInput.localIsRagdolled = !localIsStandingUp && (localIsRagdolled || inRagdollFsm);
+    ragdollInput.localIsStandingUp = localIsStandingUp;
+    ragdollInput.localPhysicsArticulated = localPhysicsArticulated;
+    ragdollInput.trackerApplied = state.remoteAuthorityRagdollApplied;
+    ragdollInput.inNativeRagdollFsmState = inRagdollFsm;
+    ragdollInput.nativeIndefiniteCount = nativeIndefiniteCount;
+    ragdollInput.mismatchSeconds = state.remoteRagdollMismatchSeconds;
+    ragdollInput.standingUpSeconds = state.remoteRagdollStandingUpSeconds;
+    const CoopEnemyRagdollPolicy::RemoteRagdollSyncDecision ragdollDecision =
+        CoopEnemyRagdollPolicy::EvaluateRemoteRagdollSync(ragdollInput);
+
+    state.remoteRagdollRecoverySuppressDrag = ragdollDecision.suppressRootTransformDrag;
+
+    if (ragdollDecision.shouldPushIndefinite)
+    {
+        bool nativeResult = false;
+        m_applyingRemoteAuthorityRagdoll = true;
+        const bool invoked = TryGuardedCall(
+            "remote enemy apply authority PushIndefiniteRagdoll",
+            [&npc]() { return npc.PushIndefiniteRagdoll(); },
+            nativeResult,
+            nullptr);
+        m_applyingRemoteAuthorityRagdoll = false;
+        if (invoked && nativeResult)
+        {
+            state.remoteAuthorityRagdollApplied = true;
+            ++m_remoteEnemyAuthorityRagdollApplies;
+            m_lastRemoteEnemyRagdollEvent =
+                "applied_authority_enemy_ragdoll net=" + std::to_string(state.netId) +
+                " entity=" + std::to_string(entity.GetId());
+        }
+        else
+        {
+            ++m_remoteEnemyAuthorityRagdollFailures;
+            m_lastRemoteEnemyRagdollEvent =
+                "failed_authority_enemy_ragdoll_apply net=" + std::to_string(state.netId) +
+                " entity=" + std::to_string(entity.GetId());
+        }
+        AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
+        return;
+    }
+
+    if (ragdollDecision.shouldPopIndefinite ||
+        ragdollDecision.shouldZeroCorruptIndefiniteCount ||
+        ragdollDecision.shouldZeroTimedRagdollInterval ||
+        ragdollDecision.shouldForceStandUpFallback ||
+        ragdollDecision.shouldRestoreAlivePhysicsProfile)
+    {
+        if (ragdollDecision.shouldZeroCorruptIndefiniteCount && ragdollStateAddr != 0)
+        {
+            TryGuardedVoidCall(
+                "remote enemy zero corrupt ragdoll refcount",
+                [ragdollStateAddr]()
+                {
+                    const uint64_t zero = 0;
+                    std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x2f0, &zero, sizeof(zero));
+                },
+                nullptr);
+        }
+        else if (ragdollDecision.shouldPopIndefinite)
+        {
+            bool nativeResult = false;
+            TryGuardedCall(
+                "remote enemy clear authority PopIndefiniteRagdoll",
+                [&npc]() { return npc.PopIndefiniteRagdoll(); },
+                nativeResult,
+                nullptr);
+        }
+
+        if (ragdollDecision.shouldZeroTimedRagdollInterval && ragdollStateAddr != 0)
+        {
+            TryGuardedVoidCall(
+                "remote enemy clear timed ragdoll interval",
+                [ragdollStateAddr]()
+                {
+                    const float zeroInterval[2] = {0.0f, 0.0f};
+                    std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x70, zeroInterval, sizeof(zeroInterval));
+                    // Clear m_bPreventExit (ArkNpcStateRagdoll+0x2f8 checked by CanExit 0x181215040).
+                    const uint8_t zeroExitLock = 0;
+                    std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x2f8, &zeroExitLock, sizeof(zeroExitLock));
+                },
+                nullptr);
+        }
+
+        if (ragdollDecision.shouldZeroRagdollVelocity && localIsRagdolled)
+        {
+            if (IPhysicalEntity* physics = entity.GetPhysics())
+            {
+                TryGuardedVoidCall(
+                    "remote enemy zero stuck ragdoll velocity",
+                    [physics]()
+                    {
+                        pe_action_set_velocity zeroVel;
+                        zeroVel.v = Vec3(ZERO);
+                        zeroVel.w = Vec3(ZERO);
+                        physics->Action(&zeroVel);
+                    },
+                    nullptr);
+            }
+        }
+
+        bool fsmExitOk = false;
+        bool physRestoredOk = false;
+        int32_t fsmStateAfter = fsmStateBefore;
+        if (ragdollDecision.shouldForceStandUpFallback)
+        {
+            if (inRagdollFsm && fsmAddr > 0x10000 && fsmOwnerMatchesNpc && standUpActionPtr > 0x10000)
+            {
+                TryGuardedCall(
+                    "remote enemy ArkNpcFsm TransitionToStanding",
+                    [fsmAddr, ragdollStateAddr]()
+                    {
+                        if (ragdollStateAddr != 0)
+                        {
+                            const uint8_t zeroExitLock = 0;
+                            std::memcpy(reinterpret_cast<uint8_t*>(ragdollStateAddr) + 0x2f8, &zeroExitLock, sizeof(zeroExitLock));
+                        }
+                        return s_funcArkNpcFsmTransitionToStanding(reinterpret_cast<void*>(fsmAddr));
+                    },
+                    fsmExitOk,
+                    nullptr);
+            }
+            TryGuardedVoidCall(
+                "remote enemy force standup fallback",
+                [&npc]()
+                {
+                    npc.EndAnimatedStunned();
+                    npc.StopStun();
+                    npc.MakeConscious();
+                    if (npc.IsInRaiseFromCorpseAnim())
+                        npc.FinishRaiseFromCorpse();
+                },
+                nullptr);
+            state.remoteRagdollMismatchSeconds = 0.0f;
+            state.remoteRagdollStandingUpSeconds = 0.0f;
+        }
+
+        if (ragdollDecision.shouldRestoreAlivePhysicsProfile && !localIsDead && !localIsMimicking)
+        {
+            // Force-exiting ArkNpcStateRagdoll skips ArkNpcAnimActionStandUp::Exit, which
+            // leaves CryPhysics in PE_ARTICULATED. Always restore eAP_Alive (PE_LIVING).
+            SetRemoteEnemyMirrorPhysics(entity, false, "before unragdoll alive physics restore");
+            physRestoredOk = RestoreNpcAlivePhysicsFromRagdoll(entity);
+        }
+
+        if (ragdollDecision.shouldForceStandUpFallback || ragdollDecision.shouldRestoreAlivePhysicsProfile)
+        {
+            bool stillRagdolledAfter = false;
+            TryGuardedCall(
+                "remote enemy IsRagdolled after standup",
+                [&npc]() { return npc.IsRagdolled(); },
+                stillRagdolledAfter,
+                nullptr);
+            bool stillStandingUpAfter = false;
+            TryGuardedCall(
+                "remote enemy IsStandingUp after standup",
+                [&npc]() { return npc.IsStandingUp(); },
+                stillStandingUpAfter,
+                nullptr);
+            bool stillArticulatedAfter = false;
+            if (!localIsDead && !localIsMimicking)
+            {
+                if (IPhysicalEntity* physicsAfter = entity.GetPhysics())
+                    stillArticulatedAfter = (physicsAfter->GetType() == PE_ARTICULATED);
+            }
+            if (fsmAddr > 0x10000)
+            {
+                TryGuardedVoidCall(
+                    "remote enemy inspect fsm after standup",
+                    [fsmAddr, &fsmStateAfter]()
+                    {
+                        std::memcpy(&fsmStateAfter, reinterpret_cast<const uint8_t*>(fsmAddr) + 0x20, sizeof(fsmStateAfter));
+                    },
+                    nullptr);
+            }
+            if (!stillRagdolledAfter && !stillStandingUpAfter && fsmStateAfter != 0x19 && !stillArticulatedAfter)
+                state.remoteRagdollRecoverySuppressDrag = false;
+        }
+
+        const bool meaningfulClear =
+            ragdollDecision.shouldPopIndefinite ||
+            ragdollDecision.shouldZeroCorruptIndefiniteCount ||
+            ragdollDecision.shouldForceStandUpFallback ||
+            ragdollDecision.shouldRestoreAlivePhysicsProfile ||
+            state.remoteAuthorityRagdollApplied;
+        state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
+        if (meaningfulClear)
+        {
+            ++m_remoteEnemyAuthorityRagdollClears;
+            m_lastRemoteEnemyRagdollEvent =
+                "cleared_authority_enemy_ragdoll net=" + std::to_string(state.netId) +
+                " entity=" + std::to_string(entity.GetId()) +
+                " localRagdoll=" + std::to_string(localIsRagdolled ? 1 : 0) +
+                " standingUp=" + std::to_string(localIsStandingUp ? 1 : 0) +
+                " physArtic=" + std::to_string(localPhysicsArticulated ? 1 : 0) +
+                " body=" + std::to_string(fsmStateBefore) + "->" + std::to_string(fsmStateAfter) +
+                " refCount=" + std::to_string(nativeIndefiniteCount) +
+                " lock=" + std::to_string(nativePreventExit) +
+                " ownerOk=" + std::to_string(fsmOwnerMatchesNpc ? 1 : 0) +
+                " standPtr=" + std::to_string(standUpActionPtr > 0x10000 ? 1 : 0) +
+                " fallback=" + std::to_string(ragdollDecision.shouldForceStandUpFallback ? 1 : 0) +
+                " fsmExit=" + std::to_string(fsmExitOk ? 1 : 0) +
+                " physRestore=" + std::to_string(physRestoredOk ? 1 : 0);
+            AppendEnemySyncTrace("ragdoll_sync", m_lastRemoteEnemyRagdollEvent);
+        }
+    }
+    else
+    {
+        state.remoteAuthorityRagdollApplied = ragdollDecision.nextTrackerApplied;
+    }
 }
 
 void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
@@ -10163,13 +10702,36 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
 
         ArkNpc* npc = EntityUtils::GetArkNpc(entity);
         if (!npc || npc->IsDead())
+        {
+            state.remoteWalkMix.Reset();
             continue;
+        }
 
         const CoopEnemyControlPolicy::Decision controlDecision =
             CoopEnemyControlPolicy::Evaluate(BuildLocalEnemyControlPolicyContext(state, *entity));
+        bool isLocallyMimicking = state.localMimicryStateKnown && state.localMimicryActive;
+        if (!isLocallyMimicking)
+            TryGuardedCall("enemy smoothing IsMimicking", [npc]() { return npc->IsMimicking(); }, isLocallyMimicking, nullptr);
+        bool isLocallyRagdolled = false;
+        TryGuardedCall("enemy smoothing IsRagdolled", [npc]() { return npc->IsRagdolled(); }, isLocallyRagdolled, nullptr);
+        bool isLocallyStandingUp = false;
+        TryGuardedCall("enemy smoothing IsStandingUp", [npc]() { return npc->IsStandingUp(); }, isLocallyStandingUp, nullptr);
+        bool isLocallyArticulated = false;
+        if (!isLocallyMimicking)
+        {
+            if (IPhysicalEntity* physics = entity->GetPhysics())
+                isLocallyArticulated = (physics->GetType() == PE_ARTICULATED);
+        }
+        const bool suppressPropPush =
+            controlDecision.remoteDriven &&
+            !controlDecision.localVanillaAuthority &&
+            !isLocallyMimicking &&
+            !isLocallyRagdolled &&
+            !isLocallyStandingUp &&
+            !isLocallyArticulated;
         SetRemoteEnemyMirrorPhysics(
             *entity,
-            controlDecision.blockWorldCollision,
+            suppressPropPush,
             "enemy smoothing authority policy");
         if (!controlDecision.remoteDriven || controlDecision.localVanillaAuthority)
         {
@@ -10179,7 +10741,39 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
             state.remoteLegBlendSpeed = 0.0f;
             state.remoteLegBlendAngle = 0.0f;
             state.remoteLegBlendOwned = false;
+            state.remoteWalkMix.Reset();
+            state.remoteRagdollRecoverySuppressDrag = false;
+            state.remoteRagdollMismatchSeconds = 0.0f;
+            state.remoteRagdollStandingUpSeconds = 0.0f;
             continue;
+        }
+
+        // A disguised Mimic is a native CryPhysics prop. Never run continuous
+        // smoothing, local-facing rotation, or walk-mix on it while it rests
+        // within 2.5m of the authority's disguised position (prevents floating
+        // and rotating tables/chairs).
+        if (isLocallyMimicking)
+        {
+            state.remoteWalkMix.Reset();
+            const Vec3 curMimicPos = entity->GetWorldPos();
+            if ((state.lastPosition - curMimicPos).GetLengthSquared() <= 6.25f)
+                continue;
+        }
+
+        // While a remote-driven enemy is exiting a stuck local explosive ragdoll
+        // back to the authority's standing state, do not drag its root transform
+        // every frame (moving the body prevents CryEngine's ragdoll rest timer
+        // from completing the native stand-up transition). Also catch zombie
+        // PE_ARTICULATED ragdolls immediately between enemy state packets.
+        const bool authorityRagdolledSmooth =
+            (state.remoteLocomotionFlags & CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
+        if (state.remoteRagdollRecoverySuppressDrag ||
+            (!authorityRagdolledSmooth && (isLocallyRagdolled || isLocallyStandingUp || isLocallyArticulated)))
+        {
+            state.remoteWalkMix.Reset();
+            SyncRemoteEnemyRagdollState(state, *entity, *npc, authorityRagdolledSmooth, realTickSeconds);
+            if (state.remoteRagdollRecoverySuppressDrag)
+                continue;
         }
 
         // A local focus menu may dilate unclaimed enemies, but a lease held
@@ -10208,14 +10802,20 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
         const bool requestedSmoothRotation =
             controlDecision.blockTurn && !applyReadOnlyLocalFacingMix;
         if (!requestedSmoothPosition && !requestedSmoothRotation)
+        {
+            state.remoteWalkMix.Reset();
             continue;
+        }
         // This is the sole continuous transform writer. Do not suppress a
         // render tick merely because the previous frame was less than 8 ms
         // ago; that reduced 120+ FPS motion to an every-other-frame staircase.
         const bool smoothPosition = requestedSmoothPosition;
         const bool smoothRotation = requestedSmoothRotation;
         if (!smoothPosition && !smoothRotation && !applyReadOnlyLocalFacingMix)
+        {
+            state.remoteWalkMix.Reset();
             continue;
+        }
 
         Vec3 currentPosition = entity->GetWorldPos();
         Quat currentRotation = entity->GetWorldRotation();
@@ -10224,20 +10824,16 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
         Vec3 appliedPosition = currentPosition;
         Quat appliedRotation = currentRotation;
         RemoteEnemyTransformSmoothingResult smooth;
-        if (!ComputeRemoteEnemyTransformSmoothing(
-                state,
-                currentPosition,
-                currentRotation,
-                smoothPosition,
-                smoothRotation,
-                tickSeconds,
-                appliedPosition,
-                appliedRotation,
-                smooth))
-        {
-            if (!applyReadOnlyLocalFacingMix)
-                continue;
-        }
+        const bool hasTransformStep = ComputeRemoteEnemyTransformSmoothing(
+            state,
+            currentPosition,
+            currentRotation,
+            smoothPosition,
+            smoothRotation,
+            tickSeconds,
+            appliedPosition,
+            appliedRotation,
+            smooth);
 
         bool localFacingMixed = false;
         if (applyReadOnlyLocalFacingMix)
@@ -10287,83 +10883,71 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
             CoopProtocol::kEnemyLocomotionFlagGlooed |
             CoopProtocol::kEnemyLocomotionFlagStunned |
             CoopProtocol::kEnemyLocomotionFlagCowering |
-            CoopProtocol::kEnemyLocomotionFlagHitReacting;
+            CoopProtocol::kEnemyLocomotionFlagHitReacting |
+            CoopProtocol::kEnemyLocomotionFlagRagdolled;
         const bool localTargetLegBlendMode =
             controlDecision.mode ==
                 CoopEnemyControlPolicy::EnemyControlMode::LocalTargetRemoteOwner;
         const uint32_t authorityContinuousMotion =
             state.remoteVisualMotionFlags &
             CoopEnemyControlPolicy::ContinuousMovementFlags();
+        const uint32_t effectiveRemoteMannequinFlagsForWalkMix =
+            (authorityContinuousMotion != 0 &&
+                (state.remoteLocomotionFlags & CoopProtocol::kEnemyLocomotionFlagLunging) == 0)
+            ? (state.remoteMannequinFlags & ~CoopProtocol::kEnemyLocomotionFlagLunging)
+            : state.remoteMannequinFlags;
+        const bool blockedByBodyLockOrBurst =
+            ((state.remoteLocomotionFlags | effectiveRemoteMannequinFlagsForWalkMix) & legBlendBlockingFlags) != 0;
+
+        // Drive the lower-body walk mix state for BOTH RemoteObserver and
+        // LocalTargetRemoteOwner so CActionMovement::EvaluateMovementState and
+        // CAnimatedCharacter::UpdateMotionParameters match real displacement
+        // relative to the entity's actual facing (walk/strafe/backpedal when
+        // moving, clean idle when stopped).
+        {
+            const Vec3 visibleDelta = smooth.moved
+                ? (appliedPosition - currentPosition)
+                : Vec3(0.0f, 0.0f, 0.0f);
+            const Vec3 rightAxis = appliedRotation.GetColumn0();
+            const Vec3 forwardAxis = appliedRotation.GetColumn1();
+            CoopEnemyWalkMixPolicy::RemoteWalkMixInput walkInput;
+            walkInput.deltaX = visibleDelta.x;
+            walkInput.deltaY = visibleDelta.y;
+            walkInput.tickSeconds = smooth.tickSeconds > 0.0f ? smooth.tickSeconds : tickSeconds;
+            walkInput.rightX = rightAxis.x;
+            walkInput.rightY = rightAxis.y;
+            walkInput.forwardX = forwardAxis.x;
+            walkInput.forwardY = forwardAxis.y;
+            walkInput.authorityContinuousMotion = authorityContinuousMotion != 0;
+            walkInput.blockedByBodyLockOrBurst = blockedByBodyLockOrBurst;
+            walkInput.hardSnap = smooth.hardPosition || smooth.burst;
+            walkInput.isDead = false;
+            CoopEnemyWalkMixPolicy::UpdateRemoteWalkMix(state.remoteWalkMix, walkInput);
+        }
+
+        if (!hasTransformStep && !localFacingMixed)
+            continue;
+
         const bool mixAuthorityLegMotion =
             localTargetLegBlendMode &&
-            authorityContinuousMotion != 0 &&
-            ((state.remoteLocomotionFlags | state.remoteMannequinFlags) &
-                legBlendBlockingFlags) == 0;
+            state.remoteWalkMix.walkActive &&
+            !blockedByBodyLockOrBurst;
         if (mixAuthorityLegMotion)
         {
-            // This does not queue an action, create a movement desire, move the
-            // entity, or replace the local combat pose. It only drives the two
-            // locomotion dimensions of the currently playing native blendspace,
-            // so authority displacement reaches the legs while local targeting,
-            // facing and upper-body attacks remain Vanilla.
-            const Vec3 visibleDelta = appliedPosition - currentPosition;
-            const float visibleSpeed = visibleDelta.GetLength() /
-                std::max(smooth.tickSeconds, 0.001f);
-            float targetLegSpeed = visibleSpeed >= kEnemyRemoteLegBlendStartSpeed
-                ? std::min(visibleSpeed, kEnemyRemoteLegBlendMaxSpeed)
-                : 0.0f;
-            if (targetLegSpeed <= 0.0f &&
-                state.remoteLegBlendSpeed <= kEnemyRemoteLegBlendStopSpeed)
-            {
-                state.remoteLegBlendSpeed = 0.0f;
-            }
-            else
-            {
-                const float response = targetLegSpeed > state.remoteLegBlendSpeed
-                    ? kEnemyRemoteLegBlendRiseResponse
-                    : kEnemyRemoteLegBlendFallResponse;
-                const float alpha = std::clamp(
-                    1.0f - std::exp(-response * smooth.tickSeconds),
-                    0.0f,
-                    1.0f);
-                state.remoteLegBlendSpeed +=
-                    (targetLegSpeed - state.remoteLegBlendSpeed) * alpha;
-                if (targetLegSpeed <= 0.0f &&
-                    state.remoteLegBlendSpeed <= kEnemyRemoteLegBlendStopSpeed)
-                {
-                    state.remoteLegBlendSpeed = 0.0f;
-                }
-            }
-
-            if (visibleSpeed >= kEnemyRemoteLegBlendStartSpeed)
-            {
-                Vec3 travelDirection = visibleDelta;
-                travelDirection.z = 0.0f;
-                if (travelDirection.GetLengthSquared() > 0.000001f)
-                {
-                    travelDirection.Normalize();
-                    Vec3 forward = appliedRotation.GetColumn1();
-                    Vec3 right = appliedRotation.GetColumn0();
-                    forward.z = 0.0f;
-                    right.z = 0.0f;
-                    if (forward.GetLengthSquared() > 0.000001f &&
-                        right.GetLengthSquared() > 0.000001f)
-                    {
-                        forward.Normalize();
-                        right.Normalize();
-                        state.remoteLegBlendAngle = std::atan2(
-                            travelDirection.Dot(right),
-                            travelDirection.Dot(forward));
-                    }
-                }
-            }
+            // Keep TrySetEnemyLegMotionParams aligned with CAnimatedCharacter's
+            // native atan2(-localVelX, localVelY) TravelAngle convention.
+            const float walkTick = smooth.tickSeconds > 0.0f ? smooth.tickSeconds : tickSeconds;
+            state.remoteLegBlendSpeed = state.remoteWalkMix.smoothedSpeed;
+            state.remoteLegBlendAngle = std::atan2(
+                -state.remoteWalkMix.localVelX,
+                state.remoteWalkMix.localVelY);
 
             std::string motionParamFailure;
             const bool motionParamsApplied = TrySetEnemyLegMotionParams(
                 *entity,
                 state.remoteLegBlendSpeed,
                 state.remoteLegBlendAngle,
-                smooth.tickSeconds,
+                walkTick,
                 &motionParamFailure);
             if (motionParamsApplied)
             {
@@ -10386,8 +10970,9 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
                     "remote authority lower_body motion"
                     " net=" + std::to_string(state.netId) +
                         " entity=" + std::to_string(state.entityId) +
-                        " visualSpeed=" + std::to_string(visibleSpeed) +
-                        " blendSpeed=" + std::to_string(state.remoteLegBlendSpeed) +
+                        " walkSpeed=" + std::to_string(state.remoteWalkMix.smoothedSpeed) +
+                        " localX=" + std::to_string(state.remoteWalkMix.localVelX) +
+                        " localY=" + std::to_string(state.remoteWalkMix.localVelY) +
                         " travelAngle=" + std::to_string(state.remoteLegBlendAngle) +
                         " applied=" + std::to_string(motionParamsApplied ? 1 : 0) +
                         (motionParamFailure.empty()
@@ -10399,17 +10984,13 @@ void ModMain::TickRemoteEnemySmoothing(float frameTime, float realFrameTime)
         }
         else if (state.remoteLegBlendOwned)
         {
-            // Relinquish only the two parameters we owned. This is especially
-            // important when a full-body dash, morph or hit reaction starts:
-            // an old nonzero TravelSpeed must not leak into that authored
-            // action. LocalOwner is never reached here because this loop exits
-            // above before touching native authority animation.
+            const float walkTick = smooth.tickSeconds > 0.0f ? smooth.tickSeconds : tickSeconds;
             std::string motionParamFailure;
             const bool motionParamsReset = TrySetEnemyLegMotionParams(
                 *entity,
                 0.0f,
                 0.0f,
-                smooth.tickSeconds,
+                walkTick,
                 &motionParamFailure);
             state.remoteLegBlendSpeed = 0.0f;
             state.remoteLegBlendAngle = 0.0f;
@@ -10570,12 +11151,75 @@ void ModMain::TickClientEnemyAuthorityClaims(float frameTime)
             !state.remoteLocomotionAuthority;
         state.localAttentionClaimed = localOwnsLease &&
             localAttentionLevel > CoopEnemyAuthorityPolicy::kUnknownAttention;
+        state.localSnapshotSilenceSeconds += tickSeconds;
         const bool levelChanged =
             state.lastAdvertisedAttentionLevel != localAttentionLevel;
         const bool heartbeatDue =
             state.localAttentionAdvertisementSeconds >= kEnemyAttentionCandidateHeartbeatSeconds;
         if (!levelChanged && !heartbeatDue)
         {
+            // When this Client holds the active per-enemy lease, stream pose,
+            // locomotion, and ragdoll edges to the Host at full active cadence
+            // instead of waiting for the 1 Hz attention-candidate heartbeat.
+            if (localOwnsLease && localAttentionLevel > CoopEnemyAuthorityPolicy::kUnknownAttention)
+            {
+                CoopProtocol::TestMimicStatePacket ownerPacket = {};
+                if (BuildEnemyStatePacket(state, ownerPacket))
+                {
+                    ownerPacket.sourceFlags |=
+                        CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot |
+                        CoopProtocol::kEnemyStateSourceFlagAuthorityHasAttention;
+                    ownerPacket.authorityOwnerAccountToken = localAccountToken;
+                    ownerPacket.authorityEpoch = std::max<uint32_t>(1, state.authorityEpoch);
+                    ownerPacket.authorityAttentionLevel = localAttentionLevel;
+                    ownerPacket.targetAccountToken = localAccountToken;
+
+                    const bool ragdollChanged =
+                        !state.hasLastTransmittedStatePacket ||
+                        ((ownerPacket.locomotionFlags ^ state.lastTransmittedStatePacket.locomotionFlags) &
+                            CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
+                    if (ragdollChanged)
+                    {
+                        if (SendClientEnemyAuthorityStateNow(
+                                state,
+                                CoopProtocol::kEnemyStateSourceFlagAuthorityClaim |
+                                    CoopProtocol::kEnemyStateSourceFlagAuthoritySnapshot,
+                                "client enemy ragdoll edge send failed"))
+                        {
+                            state.lastAdvertisedAttentionLevel = localAttentionLevel;
+                            state.lastAdvertisedAttentionAuthorityEpoch = state.authorityEpoch;
+                            state.hasAdvertisedAttentionAuthorityEpoch = true;
+                            state.localAttentionAdvertisementSeconds = 0.0f;
+                        }
+                    }
+                    else
+                    {
+                        const bool changedSnapshot =
+                            EnemyStatePacketMateriallyDiffers(ownerPacket, state.lastTransmittedStatePacket);
+                        const bool changeCadenceReady =
+                            state.localSnapshotSilenceSeconds >=
+                            EnemyStateMinimumTransmitInterval(ownerPacket, 0.0f);
+                        if (state.localBurstMannequinSendPending || (changedSnapshot && changeCadenceReady))
+                        {
+                            uint32_t hostAddress = m_remoteAddress;
+                            uint16_t hostPort = m_remotePort;
+                            if (ResolveSessionHostEndpoint(hostAddress, hostPort) &&
+                                SendTestMimicStateTo(
+                                    ownerPacket,
+                                    hostAddress,
+                                    hostPort,
+                                    "client enemy owner locomotion send failed"))
+                            {
+                                ++m_enemyAuthoritySnapshotsSent;
+                                state.localBurstMannequinSendPending = false;
+                                state.lastTransmittedStatePacket = ownerPacket;
+                                state.hasLastTransmittedStatePacket = true;
+                                state.localSnapshotSilenceSeconds = 0.0f;
+                            }
+                        }
+                    }
+                }
+            }
             state.clientClaimDecision = localAttentionLevel > 0 ? 5 : 9;
             continue;
         }
@@ -12409,8 +13053,13 @@ void ModMain::TickLocalEnemyAreaAuthoritySync(float frameTime)
                 hasRemotePlayerPosition
                     ? (packetPosition - remotePlayerPosition).GetLengthSquared()
                     : std::numeric_limits<float>::max());
+            const bool ragdollChanged =
+                state.hasLastTransmittedStatePacket &&
+                ((packet.locomotionFlags ^ state.lastTransmittedStatePacket.locomotionFlags) &
+                    CoopProtocol::kEnemyLocomotionFlagRagdolled) != 0;
             const bool forceSnapshot =
                 !state.hasLastTransmittedStatePacket ||
+                ragdollChanged ||
                 state.localBurstMannequinSendPending ||
                 state.localSnapshotSilenceSeconds >= EnemyStateHeartbeatSeconds(interestDistanceSq) ||
                 (packet.flags & (CoopProtocol::kTestMimicStateFlagHitCommit |
@@ -12725,4 +13374,202 @@ void ModMain::ResetProxyHealthBaseline()
     m_proxyHealthAvailable = false;
     m_lastProxyHealth = 0.0f;
     m_lastProxyMaxHealth = 0.0f;
+}
+
+void ModMain::QueueLocalEnemyShiftEventForHook(
+    ArkNpc* npc,
+    int shiftType,
+    uint16_t abilityKind)
+{
+    if (!npc ||
+        m_applyingRemoteEnemyAbilityFxEvent ||
+        !gEnv ||
+        !gEnv->pEntitySystem ||
+        !IsSessionGameplayReady())
+    {
+        return;
+    }
+
+    EntityId npcEntityId = INVALID_ENTITYID;
+    std::string guardReason;
+    if (!TryGuardedCall(
+            "enemy shift event GetEntityId",
+            [npc]() { return npc->GetEntityId(); },
+            npcEntityId,
+            &guardReason) ||
+        npcEntityId == INVALID_ENTITYID)
+    {
+        return;
+    }
+
+    IEntity* npcEntity = gEnv->pEntitySystem->GetEntity(npcEntityId);
+    if (!npcEntity || !IsEnemyRuntimeControlCandidate(*npcEntity))
+        return;
+
+    EnemyAuthorityState& state = EnsureEnemyAuthorityState(*npcEntity);
+    const CoopEnemyControlPolicy::Decision controlDecision =
+        CoopEnemyControlPolicy::Evaluate(BuildLocalEnemyControlPolicyContext(state, *npcEntity));
+    if (!controlDecision.localVanillaAuthority)
+        return;
+
+    CoopSerialSequence::Advance(state.localShiftEventSequence);
+    const char* reason =
+        abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftTelegraph
+            ? "native phantom shift telegraph"
+            : (abilityKind == CoopProtocol::kEnemyAbilityFxPhantomShiftBegin
+                ? "native phantom shift begin"
+                : "native phantom shift end");
+    QueueLocalEnemyAbilityFxEventForHook(
+        state,
+        *npcEntity,
+        abilityKind,
+        static_cast<int>(shiftType),
+        CoopProtocol::kInvalidMannequinOrdinal,
+        state.localShiftEventSequence,
+        npcEntity->GetWorldPos(),
+        npcEntity->GetWorldRotation().GetColumn1(),
+        reason,
+        0,
+        CoopProtocol::kEnemyAbilityFxFlagWorldEvent,
+        0);
+}
+
+int ModMain::EvaluateRemoteEnemyMovementActionState(EntityId entityId, int origState)
+{
+    if (entityId == INVALID_ENTITYID ||
+        m_networkMode == CoopNetworkMode::Off ||
+        !gEnv ||
+        !gEnv->pEntitySystem ||
+        !IsEnemyReplicationGameplayReady())
+    {
+        return origState;
+    }
+
+    const auto netIt = m_enemyNetIdsByEntity.find(entityId);
+    if (netIt == m_enemyNetIdsByEntity.end())
+        return origState;
+    EnemyAuthorityState* state = FindEnemyAuthorityByNetId(netIt->second);
+    if (!state)
+        return origState;
+
+    IEntity* entity = gEnv->pEntitySystem->GetEntity(entityId);
+    if (!entity || !IsEnemyRuntimeControlCandidate(*entity))
+        return origState;
+
+    const CoopEnemyControlPolicy::Decision controlDecision =
+        CoopEnemyControlPolicy::Evaluate(BuildLocalEnemyControlPolicyContext(*state, *entity));
+    if (!controlDecision.remoteDriven || controlDecision.localVanillaAuthority)
+        return origState;
+
+    ArkNpc* npc = EntityUtils::GetArkNpc(entity);
+    bool isDead = false;
+    if (npc)
+    {
+        TryGuardedCall(
+            "enemy walk mix IsDead",
+            [npc]() { return npc->IsDead(); },
+            isDead,
+            nullptr);
+    }
+
+    const uint32_t blockingFlags =
+        CoopProtocol::kEnemyLocomotionFlagDashing |
+        CoopProtocol::kEnemyLocomotionFlagShifting |
+        CoopProtocol::kEnemyLocomotionFlagMorphing |
+        CoopProtocol::kEnemyLocomotionFlagLunging |
+        CoopProtocol::kEnemyLocomotionFlagGlooed |
+        CoopProtocol::kEnemyLocomotionFlagStunned |
+        CoopProtocol::kEnemyLocomotionFlagCowering |
+        CoopProtocol::kEnemyLocomotionFlagHitReacting |
+        CoopProtocol::kEnemyLocomotionFlagRagdolled;
+    const bool blocked =
+        state->remoteRagdollRecoverySuppressDrag ||
+        ((state->remoteLocomotionFlags | state->remoteMannequinFlags) & blockingFlags) != 0;
+
+    const int resolved = CoopEnemyWalkMixPolicy::ResolveMovementActionState(
+        origState,
+        state->remoteWalkMix.walkActive,
+        blocked,
+        isDead);
+
+    if (resolved == CoopEnemyWalkMixPolicy::kMovementStateMove &&
+        origState != CoopEnemyWalkMixPolicy::kMovementStateMove)
+    {
+        ++m_enemyWalkMixMoveOverrides;
+    }
+    else if (resolved == CoopEnemyWalkMixPolicy::kMovementStateIdle &&
+             origState == CoopEnemyWalkMixPolicy::kMovementStateMove)
+    {
+        ++m_enemyWalkMixIdleOverrides;
+    }
+
+    return resolved;
+}
+
+bool ModMain::TryPrepareRemoteEnemyMotionParams(
+    IEntity* entity,
+    float frameTime,
+    float& outLocalDx,
+    float& outLocalDy)
+{
+    if (!entity ||
+        m_networkMode == CoopNetworkMode::Off ||
+        !IsEnemyReplicationGameplayReady())
+    {
+        return false;
+    }
+
+    const EntityId entityId = entity->GetId();
+    if (entityId == INVALID_ENTITYID)
+        return false;
+
+    const auto netIt = m_enemyNetIdsByEntity.find(entityId);
+    if (netIt == m_enemyNetIdsByEntity.end())
+        return false;
+    EnemyAuthorityState* state = FindEnemyAuthorityByNetId(netIt->second);
+    if (!state || !state->remoteWalkMix.walkActive)
+        return false;
+
+    if (!IsEnemyRuntimeControlCandidate(*entity))
+        return false;
+
+    const CoopEnemyControlPolicy::Decision controlDecision =
+        CoopEnemyControlPolicy::Evaluate(BuildLocalEnemyControlPolicyContext(*state, *entity));
+    if (!controlDecision.remoteDriven || controlDecision.localVanillaAuthority)
+        return false;
+
+    const uint32_t blockingFlags =
+        CoopProtocol::kEnemyLocomotionFlagDashing |
+        CoopProtocol::kEnemyLocomotionFlagShifting |
+        CoopProtocol::kEnemyLocomotionFlagMorphing |
+        CoopProtocol::kEnemyLocomotionFlagLunging |
+        CoopProtocol::kEnemyLocomotionFlagGlooed |
+        CoopProtocol::kEnemyLocomotionFlagStunned |
+        CoopProtocol::kEnemyLocomotionFlagCowering |
+        CoopProtocol::kEnemyLocomotionFlagHitReacting |
+        CoopProtocol::kEnemyLocomotionFlagRagdolled;
+    if (state->remoteRagdollRecoverySuppressDrag ||
+        ((state->remoteLocomotionFlags | state->remoteMannequinFlags) & blockingFlags) != 0)
+    {
+        return false;
+    }
+
+    ArkNpc* npc = EntityUtils::GetArkNpc(entity);
+    bool isDead = false;
+    if (npc &&
+        TryGuardedCall(
+            "enemy walk mix motion params IsDead",
+            [npc]() { return npc->IsDead(); },
+            isDead,
+            nullptr) &&
+        isDead)
+    {
+        return false;
+    }
+
+    const float clampedDt = std::clamp(frameTime, 0.001f, 0.1f);
+    outLocalDx = state->remoteWalkMix.localVelX * clampedDt;
+    outLocalDy = state->remoteWalkMix.localVelY * clampedDt;
+    ++m_enemyWalkMixMotionParamOverrides;
+    return true;
 }

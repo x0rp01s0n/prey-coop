@@ -24,6 +24,7 @@ def function(signature):
 
 fixture = r"""
 #include "CoopAreaObjectJournal.h"
+#include "CoopSaveLevelStatePolicy.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -61,7 +62,7 @@ struct ModMain
     std::string m_activeClientCoopSaveSlotDirectory, m_activeClientCoopLevelStateDirectory;
     uint32_t m_activeClientCoopSaveTransferId = 0;
     bool m_clientCoopArkTempBridgeActive = false, m_clientCoopArkTempBridgeNeedsCleanup = false;
-    std::string m_clientCoopArkTempBridgePath, m_lastClientLevelStateBridgeEvent;
+    std::string m_clientCoopArkTempBridgePath, m_clientTransitionSavedLevelStem, m_lastClientLevelStateBridgeEvent;
     unsigned m_clientLevelStateBridgeFailures = 0, m_clientLevelStateBridgeSeeds = 0;
     bool m_arkLevelTransitionLoadActive = false, m_localInventoryDirty = false;
     std::string m_localInventoryDirtySaveKey;
@@ -108,6 +109,7 @@ for signature in (
 fixture += region("constexpr const char* kCoopClientLevelStateBridgeMarker", "bool DirectoryHasRegularFiles(")
 for signature in (
     "bool CopyRegularFilesFlat(",
+    "uint32_t PruneCoopLevelStateSideFiles(",
     "bool ExtractCoopSavePackageToSlot(",
     "void ModMain::ActivateClientCoopSaveSlot(",
     "bool ModMain::SeedClientCoopLevelStateFromSaveSlot(",

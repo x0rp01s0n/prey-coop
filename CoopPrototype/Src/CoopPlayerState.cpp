@@ -1,4 +1,5 @@
 #include "ModMain.h"
+#include "CoopPlayerOrientationPolicy.h"
 #include "CoopRuntimeLog.h"
 #include "CoopRuntimeGuards.h"
 #include "CoopPtrHygiene.h"
@@ -90,19 +91,24 @@ constexpr float kDamageTimeBucketSeconds = 0.5f;
 
 Quat MakeUprightTeleportBodyRotation(const Quat& rotation)
 {
-    Vec3 forward = rotation.GetColumn1();
-    forward.z = 0.0f;
-    if (!std::isfinite(forward.GetLengthSquared()) || forward.GetLengthSquared() < 0.000001f)
-        return Quat::CreateIdentity();
-    return Quat::CreateRotationZ(std::atan2(-forward.x, forward.y));
+    const CoopPlayerOrientationPolicy::QuatLike upright =
+        CoopPlayerOrientationPolicy::MakeUprightPlayerBodyQuat(
+            CoopPlayerOrientationPolicy::QuatLike{rotation.w, rotation.v.x, rotation.v.y, rotation.v.z});
+    return Quat(upright.w, upright.x, upright.y, upright.z);
 }
 
 Quat MakeRollFreeViewRotation(const Quat& rotation)
 {
-    const Vec3 forward = rotation.GetColumn1();
-    if (!std::isfinite(forward.GetLengthSquared()) || forward.GetLengthSquared() < 0.000001f)
-        return Quat::CreateIdentity();
-    return Quat::CreateRotationVDir(forward.GetNormalized());
+    const CoopPlayerOrientationPolicy::QuatLike clean =
+        CoopPlayerOrientationPolicy::MakeRollFreeViewQuat(
+            CoopPlayerOrientationPolicy::QuatLike{rotation.w, rotation.v.x, rotation.v.y, rotation.v.z});
+    return Quat(clean.w, clean.x, clean.y, clean.z);
+}
+
+bool HasUnwantedCameraRollQuat(const Quat& rotation)
+{
+    return CoopPlayerOrientationPolicy::HasUnwantedCameraRoll(
+        CoopPlayerOrientationPolicy::QuatLike{rotation.w, rotation.v.x, rotation.v.y, rotation.v.z});
 }
 
 void LogCoop(std::string_view msg)
@@ -476,7 +482,7 @@ bool IsLocalAttentionClearSafeGameplay(std::string& reason)
 
 bool ModMain::ShouldSuppressArkPlayerDamage(float damage)
 {
-    if (!m_downedModeEnabled || damage <= 0.0f || !IsSessionGameplayReady() || !ArkPlayer::GetInstancePtr())
+    if (!m_downedModeEnabled || damage <= 0.0f || !HasConnectedWorldSession() || !ArkPlayer::GetInstancePtr())
         return false;
 
     if (m_networkMode == CoopNetworkMode::Off)
@@ -1683,7 +1689,7 @@ bool ModMain::ShouldSuppressArkPlayerAction(const CCryName& action, int activati
     if (!m_downedModeEnabled || !m_lockLocalInputWhileDowned || !m_localPlayerDowned)
         return false;
 
-    if (m_networkMode == CoopNetworkMode::Off || !IsSessionGameplayReady())
+    if (m_networkMode == CoopNetworkMode::Off || !HasConnectedWorldSession())
         return false;
 
     const std::string actionName = ToLowerAscii(action.c_str());
@@ -1701,13 +1707,51 @@ bool ModMain::ShouldSuppressArkPlayerAction(const CCryName& action, int activati
     return true;
 }
 
-void ModMain::SendRemoteReviveCommand()
+void ModMain::SendRemoteReviveCommand(uint64_t targetAccountToken)
 {
-    SetRemotePlayerDowned(false);
-    m_remoteReviveSuppressDownedPoseSeconds = kPostReviveDownedGraceSeconds;
+    uint64_t resolvedTargetToken = targetAccountToken != 0 ? targetAccountToken : m_activeRemotePeerToken;
+    RemotePeerSession* targetPeer = nullptr;
+    if (resolvedTargetToken != 0)
+    {
+        auto it = m_remotePeers.find(resolvedTargetToken);
+        if (it != m_remotePeers.end())
+            targetPeer = &it->second;
+    }
+    if (!targetPeer && !m_remotePeers.empty())
+    {
+        for (auto& entry : m_remotePeers)
+        {
+            if (entry.second.downed)
+            {
+                resolvedTargetToken = entry.first;
+                targetPeer = &entry.second;
+                break;
+            }
+        }
+    }
+
+    if (targetPeer)
+    {
+        targetPeer->downed = false;
+        targetPeer->reviveSuppressDownedPoseSeconds = kPostReviveDownedGraceSeconds;
+        if (targetPeer->proxyEntityId != INVALID_ENTITYID)
+            UnregisterProxyReviveInteraction(targetPeer->proxyEntityId);
+    }
+    if (resolvedTargetToken == 0 || resolvedTargetToken == m_activeRemotePeerToken)
+    {
+        SetRemotePlayerDowned(false);
+        m_remoteReviveSuppressDownedPoseSeconds = kPostReviveDownedGraceSeconds;
+    }
+    else
+    {
+        RefreshHostTeamWipeState("remote player revived");
+    }
+
+    m_remoteReviveHoldState.Reset();
     m_remoteReviveHoldSeconds = 0.0f;
     m_remoteReviveHoldProgress = 0.0f;
     m_remoteRevivePromptActive = false;
+    m_remoteReviveHeartbeatAccumulator = 0.0f;
 
     if (!m_hasRemoteEndpoint || !IsGameReady())
     {
@@ -1715,7 +1759,6 @@ void ModMain::SendRemoteReviveCommand()
         return;
     }
 
-    IEntity* proxyEntity = GetProxyEntity();
     IEntity* playerEntity = ArkPlayer::GetInstance().GetEntity();
     if (!playerEntity)
     {
@@ -1723,8 +1766,14 @@ void ModMain::SendRemoteReviveCommand()
         return;
     }
 
-    const Vec3 position = proxyEntity ? proxyEntity->GetWorldPos() : playerEntity->GetWorldPos();
-    const Quat rotation = proxyEntity ? proxyEntity->GetWorldRotation() : playerEntity->GetWorldRotation();
+    IEntity* targetProxyEntity = nullptr;
+    if (targetPeer && targetPeer->proxyEntityId != INVALID_ENTITYID && gEnv && gEnv->pEntitySystem)
+        targetProxyEntity = gEnv->pEntitySystem->GetEntity(targetPeer->proxyEntityId);
+    if (!targetProxyEntity)
+        targetProxyEntity = GetProxyEntity();
+
+    const Vec3 position = targetProxyEntity ? targetProxyEntity->GetWorldPos() : playerEntity->GetWorldPos();
+    const Quat rotation = targetProxyEntity ? targetProxyEntity->GetWorldRotation() : playerEntity->GetWorldRotation();
     CoopProtocol::PlayerStatusPacket packet = {};
     if (!BuildPlayerStatusPacket(
         packet,
@@ -1733,17 +1782,26 @@ void ModMain::SendRemoteReviveCommand()
         position,
         rotation,
         m_reviveHealth,
-        m_reviveHealth))
+        m_reviveHealth,
+        resolvedTargetToken))
     {
         m_networkStatus = "remote revive build failed";
         return;
     }
 
-    const bool reliableSent = SendPlayerStatusTo(packet, m_remoteAddress, m_remotePort, "remote revive reliable send failed");
+    uint32_t destAddress = m_remoteAddress;
+    uint16_t destPort = m_remotePort;
+    if (m_networkMode == CoopNetworkMode::Host && targetPeer && targetPeer->address != 0 && targetPeer->port != 0)
+    {
+        destAddress = targetPeer->address;
+        destPort = targetPeer->port;
+    }
+
+    const bool reliableSent = SendPlayerStatusTo(packet, destAddress, destPort, "remote revive reliable send failed");
     int directSent = 0;
     for (int i = 0; i < kRemoteReviveDirectBurstCount; ++i)
     {
-        if (SendPacketTo(&packet, sizeof(packet), m_remoteAddress, m_remotePort, "remote revive direct send failed"))
+        if (SendPacketTo(&packet, sizeof(packet), destAddress, destPort, "remote revive direct send failed"))
             ++directSent;
     }
 
@@ -1751,6 +1809,7 @@ void ModMain::SendRemoteReviveCommand()
     {
         m_networkStatus =
             "sent remote revive command seq " + std::to_string(packet.sequence) +
+            " target " + std::to_string(resolvedTargetToken) +
             " reliable " + std::to_string(reliableSent ? 1 : 0) +
             " direct " + std::to_string(directSent);
     }
@@ -1758,6 +1817,47 @@ void ModMain::SendRemoteReviveCommand()
     {
         m_networkStatus = "remote revive send failed";
     }
+}
+
+void ModMain::SendRemoteReviveProgress(uint64_t targetAccountToken, float progress)
+{
+    if (!m_hasRemoteEndpoint || !IsGameReady() || !ArkPlayer::GetInstancePtr())
+        return;
+
+    IEntity* playerEntity = ArkPlayer::GetInstance().GetEntity();
+    if (!playerEntity)
+        return;
+
+    const uint64_t resolvedTargetToken = targetAccountToken != 0 ? targetAccountToken : m_activeRemotePeerToken;
+    uint32_t destAddress = m_remoteAddress;
+    uint16_t destPort = m_remotePort;
+    if (m_networkMode == CoopNetworkMode::Host && resolvedTargetToken != 0)
+    {
+        const auto peerIt = m_remotePeers.find(resolvedTargetToken);
+        if (peerIt != m_remotePeers.end() && peerIt->second.address != 0 && peerIt->second.port != 0)
+        {
+            destAddress = peerIt->second.address;
+            destPort = peerIt->second.port;
+        }
+    }
+
+    const float clampedProgress = std::clamp(std::isfinite(progress) ? progress : 0.0f, 0.0f, 1.0f);
+    CoopProtocol::PlayerStatusPacket packet = {};
+    if (!BuildPlayerStatusPacket(
+        packet,
+        CoopProtocol::kPlayerStatusFlagReviveInProgress | CoopProtocol::kPlayerStatusFlagTargetLocalPlayer,
+        static_cast<uint32_t>(std::lround(clampedProgress * 100.0f)),
+        playerEntity->GetWorldPos(),
+        playerEntity->GetWorldRotation(),
+        clampedProgress,
+        1.0f,
+        resolvedTargetToken))
+    {
+        return;
+    }
+
+    // Lightweight unreliable UDP heartbeat so hold-progress never clogs the reliable queue.
+    SendPacketTo(&packet, sizeof(packet), destAddress, destPort, "remote revive progress send failed");
 }
 
 bool ModMain::SetLocalPlayerHealthSafe(float health, const char* reason)
@@ -1839,7 +1939,16 @@ void ModMain::ApplyLocalDownedStance(ArkPlayer& player)
 
 void ModMain::ApplyLocalDownedControls(float frameTime)
 {
-    (void)frameTime;
+    const float delta = std::max(0.0f, std::isfinite(frameTime) ? frameTime : 0.0f);
+    if (m_localBeingRevivedRemainingSeconds > 0.0f)
+    {
+        m_localBeingRevivedRemainingSeconds = std::max(0.0f, m_localBeingRevivedRemainingSeconds - delta);
+        if (m_localBeingRevivedRemainingSeconds <= 0.0f)
+        {
+            m_localBeingRevivedProgress = 0.0f;
+            m_localBeingRevivedByToken = 0;
+        }
+    }
 
     if (!m_localPlayerDowned || !ArkPlayer::GetInstancePtr())
     {
@@ -1848,6 +1957,10 @@ void ModMain::ApplyLocalDownedControls(float frameTime)
     }
 
     ArkPlayer& player = ArkPlayer::GetInstance();
+    const CoopRevivePolicy::LocalDownedControlDecision controlDecision =
+        CoopRevivePolicy::EvaluateLocalDownedControlState(
+            m_localPlayerDowned,
+            m_localBeingRevivedRemainingSeconds > 0.0f);
 
     if (m_lockLocalInputWhileDowned)
     {
@@ -1889,34 +2002,109 @@ void ModMain::ApplyLocalDownedControls(float frameTime)
         }
     }
 
+    // #10b: Hide base-game world interaction prompts while locally downed.
+    if (controlDecision.shouldDisableInteractionPrompt && !m_localDownedInteractionPromptDisabled)
+    {
+        std::string promptReason;
+        if (TryGuardedVoidCall(
+                "downed disable interaction prompt",
+                [&player]()
+                {
+                    player.m_interaction.StopHoldToUseInteract();
+                    player.m_interaction.StopSpecialUseInteract();
+                    player.m_interaction.DisableInteractionPrompt(true);
+                },
+                &promptReason))
+        {
+            m_localDownedInteractionPromptDisabled = true;
+        }
+    }
+
+    // #10: Lock downed player crawl movement while a teammate is actively reviving
+    // them so they cannot accidentally crawl out of revive range mid-hold.
+    if (controlDecision.shouldRestrictMovement && !m_localDownedReviveMovementLocked)
+    {
+        std::string moveReason;
+        if (TryGuardedVoidCall(
+                "downed lock movement during revive",
+                [&player]() { player.m_movementFSM.RestrictMovement(true); },
+                &moveReason))
+        {
+            m_localDownedReviveMovementLocked = true;
+        }
+    }
+    else if (!controlDecision.shouldRestrictMovement && m_localDownedReviveMovementLocked)
+    {
+        std::string moveReason;
+        TryGuardedVoidCall(
+            "downed unlock movement after revive pause",
+            [&player]() { player.m_movementFSM.RestrictMovement(false); },
+            &moveReason);
+        m_localDownedReviveMovementLocked = false;
+    }
+
     ApplyLocalDownedStance(player);
 }
 
 void ModMain::ReleaseLocalDownedControls()
 {
-    if (!m_localDownedInputDisabled && !m_localDownedWeaponDisabled)
+    m_localBeingRevivedRemainingSeconds = 0.0f;
+    m_localBeingRevivedProgress = 0.0f;
+    m_localBeingRevivedByToken = 0;
+
+    if (!m_localDownedInputDisabled &&
+        !m_localDownedWeaponDisabled &&
+        !m_localDownedInteractionPromptDisabled &&
+        !m_localDownedReviveMovementLocked)
+    {
         return;
+    }
 
     if (!ArkPlayer::GetInstancePtr())
     {
         m_localDownedInputDisabled = false;
         m_localDownedWeaponDisabled = false;
         m_localDownedSavedPsiPowers = false;
+        m_localDownedInteractionPromptDisabled = false;
+        m_localDownedReviveMovementLocked = false;
         return;
     }
 
     try
     {
         ArkPlayer& player = ArkPlayer::GetInstance();
-        player.m_input.m_bSprintInhibited = false;
-        player.m_input.m_bJumpInhibited = false;
-        player.m_weaponComponent.m_bCanEquip = true;
-        ArkPsiPowerComponent& psiPowerComponent = player.GetPsiPowerComponent();
-        psiPowerComponent.m_bTargetedPowersDisabled = false;
-        if (m_localDownedSavedPsiPowers)
+        if (m_localDownedInputDisabled || m_localDownedWeaponDisabled)
         {
-            psiPowerComponent.m_selectedPower = static_cast<EArkPsiPowers>(m_localDownedSavedSelectedPower);
-            psiPowerComponent.m_equippedPower = static_cast<EArkPsiPowers>(m_localDownedSavedEquippedPower);
+            player.m_input.m_bSprintInhibited = false;
+            player.m_input.m_bJumpInhibited = false;
+            player.m_weaponComponent.m_bCanEquip = true;
+            ArkPsiPowerComponent& psiPowerComponent = player.GetPsiPowerComponent();
+            psiPowerComponent.m_bTargetedPowersDisabled = false;
+            if (m_localDownedSavedPsiPowers)
+            {
+                psiPowerComponent.m_selectedPower = static_cast<EArkPsiPowers>(m_localDownedSavedSelectedPower);
+                psiPowerComponent.m_equippedPower = static_cast<EArkPsiPowers>(m_localDownedSavedEquippedPower);
+            }
+        }
+        if (m_localDownedInteractionPromptDisabled)
+        {
+            std::string promptReason;
+            TryGuardedVoidCall(
+                "downed restore interaction prompt",
+                [&player]()
+                {
+                    if (player.m_interaction.m_disableInteractionPromptCount > 0)
+                        player.m_interaction.DisableInteractionPrompt(false);
+                },
+                &promptReason);
+        }
+        if (m_localDownedReviveMovementLocked)
+        {
+            std::string moveReason;
+            TryGuardedVoidCall(
+                "downed restore movement after revive",
+                [&player]() { player.m_movementFSM.RestrictMovement(false); },
+                &moveReason);
         }
     }
     catch (...)
@@ -1928,6 +2116,8 @@ void ModMain::ReleaseLocalDownedControls()
     m_localDownedInputDisabled = false;
     m_localDownedWeaponDisabled = false;
     m_localDownedSavedPsiPowers = false;
+    m_localDownedInteractionPromptDisabled = false;
+    m_localDownedReviveMovementLocked = false;
 }
 
 void ModMain::ApplyLocalPlayerDownedAttentionState(ArkPlayer& player)
@@ -2148,11 +2338,11 @@ void ModMain::SetRemotePlayerDowned(bool downed)
             std::string detail;
             StartRemoteProxyPoseHold(
                 "downed_pose",
-                "combat_forceresist_front_out_empty",
-                0.25f,
+                "Relaxed_Ragdoll_Recovery_Front",
+                0.50f,
                 0,
                 0,
-                0.01f,
+                0.02f,
                 detail);
         }
         else
@@ -2173,7 +2363,12 @@ bool ModMain::AreAllConnectedRemotePlayersDowned() const
     for (const auto& entry : m_remotePeers)
     {
         const RemotePeerSession& peer = entry.second;
-        if (!peer.sessionReady || peer.accountToken == 0)
+        const bool peerInWorldSession =
+            peer.sessionReady ||
+            (peer.worldEpoch != 0 &&
+                peer.worldEpoch == m_localWorldEpoch &&
+                (peer.sessionFlags & CoopProtocol::kSessionFlagWorldReady) != 0);
+        if (!peerInWorldSession || peer.accountToken == 0)
             continue;
 
         const bool peerDowned = entry.first == m_activeRemotePeerToken
@@ -2240,87 +2435,155 @@ void ModMain::TriggerPendingHostTeamWipeDeath()
 
 void ModMain::TickRemoteReviveInteraction(float frameTime)
 {
-    const float delta = std::max(0.0f, frameTime);
+    const float delta = std::max(0.0f, std::isfinite(frameTime) ? frameTime : 0.0f);
     if (m_remoteReviveSuppressDownedPoseSeconds > 0.0f)
         m_remoteReviveSuppressDownedPoseSeconds = std::max(0.0f, m_remoteReviveSuppressDownedPoseSeconds - delta);
     if (m_localReviveSuppressDownedStatusSeconds > 0.0f)
         m_localReviveSuppressDownedStatusSeconds = std::max(0.0f, m_localReviveSuppressDownedStatusSeconds - delta);
+    for (auto& entry : m_remotePeers)
+    {
+        if (entry.second.reviveSuppressDownedPoseSeconds > 0.0f)
+        {
+            entry.second.reviveSuppressDownedPoseSeconds =
+                std::max(0.0f, entry.second.reviveSuppressDownedPoseSeconds - delta);
+        }
+    }
 
-    m_remoteRevivePromptActive = false;
-    m_remoteReviveDistance = 0.0f;
     m_remoteReviveNativeCompleteThisFrame = false;
 
-    if (!m_downedModeEnabled ||
-        !m_remotePlayerDowned ||
-        m_localPlayerDowned ||
-        !IsSessionGameplayReady() ||
-        !IsGameReady())
+    const bool canReviveLocally =
+        m_downedModeEnabled &&
+        !m_localPlayerDowned &&
+        IsSessionGameplayReady() &&
+        IsGameReady() &&
+        ArkPlayer::GetInstancePtr() != nullptr;
+
+    IEntity* playerEntity = canReviveLocally ? ArkPlayer::GetInstance().GetEntity() : nullptr;
+    std::vector<CoopRevivePolicy::RevivePeerCandidate> candidates;
+    if (canReviveLocally && playerEntity && gEnv && gEnv->pEntitySystem)
     {
-        m_remoteReviveHoldSeconds = 0.0f;
-        m_remoteReviveHoldProgress = 0.0f;
-        return;
+        if (!m_remotePeers.empty())
+        {
+            candidates.reserve(m_remotePeers.size());
+            for (const auto& entry : m_remotePeers)
+            {
+                const RemotePeerSession& peer = entry.second;
+                const bool peerDowned = entry.first == m_activeRemotePeerToken
+                    ? (m_remotePlayerDowned || peer.downed)
+                    : peer.downed;
+                if (!peerDowned || peer.proxyEntityId == INVALID_ENTITYID)
+                    continue;
+                if (peer.reviveSuppressDownedPoseSeconds > 0.0f)
+                    continue;
+                IEntity* proxyEntity = gEnv->pEntitySystem->GetEntity(peer.proxyEntityId);
+                if (!proxyEntity)
+                    continue;
+                Vec3 proxyPos(ZERO);
+                if (!TryGuardedCall("revive candidate GetWorldPos", [proxyEntity]() { return proxyEntity->GetWorldPos(); }, proxyPos, nullptr))
+                    continue;
+                CoopRevivePolicy::RevivePeerCandidate cand;
+                cand.accountToken = entry.first;
+                cand.proxyEntityId = static_cast<uint32_t>(peer.proxyEntityId);
+                cand.downed = true;
+                cand.sameLevel = peer.levelName.empty() || IsKnownSameLevel(m_localLevelName, peer.levelName);
+                cand.pos = { proxyPos.x, proxyPos.y, proxyPos.z };
+                candidates.push_back(cand);
+            }
+        }
+        else if (m_remotePlayerDowned)
+        {
+            if (IEntity* proxyEntity = GetProxyEntity())
+            {
+                Vec3 proxyPos(ZERO);
+                if (TryGuardedCall("revive fallback GetWorldPos", [proxyEntity]() { return proxyEntity->GetWorldPos(); }, proxyPos, nullptr))
+                {
+                    CoopRevivePolicy::RevivePeerCandidate cand;
+                    cand.accountToken = m_activeRemotePeerToken != 0 ? m_activeRemotePeerToken : 1ULL;
+                    cand.proxyEntityId = static_cast<uint32_t>(proxyEntity->GetId());
+                    cand.downed = true;
+                    cand.sameLevel = true;
+                    cand.pos = { proxyPos.x, proxyPos.y, proxyPos.z };
+                    candidates.push_back(cand);
+                }
+            }
+        }
     }
 
-    IEntity* proxyEntity = GetProxyEntity();
-    IEntity* playerEntity = ArkPlayer::GetInstance().GetEntity();
-    if (!proxyEntity || !playerEntity)
+    Vec3 reviverPos(ZERO);
+    Vec3 viewForward(0.0f, 1.0f, 0.0f);
+    bool useHeld = false;
+    if (canReviveLocally && playerEntity)
     {
-        m_remoteReviveHoldSeconds = 0.0f;
-        m_remoteReviveHoldProgress = 0.0f;
-        return;
+        ArkPlayer& player = ArkPlayer::GetInstance();
+        reviverPos = playerEntity->GetWorldPos();
+        Quat viewRot = playerEntity->GetWorldRotation();
+        TryGuardedCall("revive GetViewRotation", [&player]() { return player.GetViewRotation(); }, viewRot, nullptr);
+        viewForward = viewRot.GetColumn1();
+        useHeld =
+            m_debugForceReviveUseHeld ||
+            player.m_input.m_bUseHeld ||
+            player.m_input.m_bTriggeredUse ||
+            player.m_input.m_bTriggeredHoldUse;
     }
 
-    const Vec3 toProxy = proxyEntity->GetWorldPos() - playerEntity->GetWorldPos();
-    const float distanceSquared = toProxy.GetLengthSquared();
-    m_remoteReviveDistance = std::sqrt(std::max(0.0f, distanceSquared));
-    const bool inRange = distanceSquared <= kRemoteReviveDistanceMeters * kRemoteReviveDistanceMeters;
+    const bool wasHolding = m_remoteReviveHoldState.holding;
+    const CoopRevivePolicy::ReviveStepResult step = CoopRevivePolicy::StepReviveHold(
+        m_remoteReviveHoldState,
+        candidates,
+        canReviveLocally && playerEntity != nullptr,
+        useHeld,
+        { reviverPos.x, reviverPos.y, reviverPos.z },
+        { viewForward.x, viewForward.y, viewForward.z },
+        delta);
 
-    Vec3 flatToProxy = toProxy;
-    flatToProxy.z = 0.0f;
-    Vec3 flatForward = playerEntity->GetWorldRotation() * Vec3(0.0f, 1.0f, 0.0f);
-    flatForward.z = 0.0f;
+    m_remoteRevivePromptActive = m_remoteReviveHoldState.promptActive;
+    m_remoteReviveHoldSeconds = m_remoteReviveHoldState.holdSeconds;
+    m_remoteReviveHoldProgress = m_remoteReviveHoldState.holdProgress;
+    m_remoteReviveDistance = m_remoteReviveHoldState.targetDistance;
 
-    bool facingProxy = true;
-    const float flatToProxyLenSq = flatToProxy.GetLengthSquared();
-    const float flatForwardLenSq = flatForward.GetLengthSquared();
-    if (flatToProxyLenSq > 0.0001f && flatForwardLenSq > 0.0001f)
+    if (step.reviveJustCancelled && step.cancelledTargetToken != 0)
     {
-        const float denom = std::sqrt(flatToProxyLenSq * flatForwardLenSq);
-        facingProxy = denom > 0.0001f && (flatForward.Dot(flatToProxy) / denom) >= kRemoteReviveFacingDot;
+        m_remoteReviveHeartbeatAccumulator = 0.0f;
+        SendRemoteReviveProgress(step.cancelledTargetToken, 0.0f);
     }
 
-    m_remoteRevivePromptActive = inRange && facingProxy;
-    if (!m_remoteRevivePromptActive)
+    if (step.completedThisFrame)
     {
-        m_remoteReviveHoldSeconds = 0.0f;
-        m_remoteReviveHoldProgress = 0.0f;
-        return;
-    }
-
-    ArkPlayer& player = ArkPlayer::GetInstance();
-    if (m_useNativeReviveInteraction && m_proxyReviveInteractionRegistered)
-        RefreshNativeRemoteRevivePrompt(player, kRemoteReviveHoldSeconds);
-
-    const bool useHeld = player.m_input.m_bUseHeld || player.m_input.m_bTriggeredUse || player.m_input.m_bTriggeredHoldUse;
-    if (!useHeld)
-    {
-        m_remoteReviveHoldSeconds = 0.0f;
-        m_remoteReviveHoldProgress = 0.0f;
-        return;
-    }
-
-    m_remoteReviveHoldSeconds += std::max(0.0f, frameTime);
-    m_remoteReviveHoldProgress = std::min(1.0f, m_remoteReviveHoldSeconds / kRemoteReviveHoldSeconds);
-    player.m_input.m_bTriggeredUse = false;
-    player.m_input.m_bTriggeredHoldUse = false;
-    player.m_input.m_bTriggeredSpecialUse = false;
-
-    if (m_remoteReviveHoldProgress >= 1.0f)
-    {
-        m_remoteReviveHoldSeconds = 0.0f;
-        m_remoteReviveHoldProgress = 0.0f;
-        SendRemoteReviveCommand();
+        m_remoteReviveHeartbeatAccumulator = 0.0f;
+        SendRemoteReviveCommand(step.completedTargetToken);
         m_networkStatus = "hold F revived remote player";
+        return;
+    }
+
+    if (m_remoteReviveHoldState.promptActive && canReviveLocally)
+    {
+        ArkPlayer& player = ArkPlayer::GetInstance();
+        if (m_useNativeReviveInteraction && m_proxyReviveInteractionRegistered)
+            RefreshNativeRemoteRevivePrompt(player, kRemoteReviveHoldSeconds);
+
+        if (m_remoteReviveHoldState.holding)
+        {
+            player.m_input.m_bTriggeredUse = false;
+            player.m_input.m_bTriggeredHoldUse = false;
+            player.m_input.m_bTriggeredSpecialUse = false;
+
+            m_remoteReviveHeartbeatAccumulator += delta;
+            if (!wasHolding || m_remoteReviveHeartbeatAccumulator >= CoopRevivePolicy::kReviveInProgressHeartbeatSeconds)
+            {
+                m_remoteReviveHeartbeatAccumulator = 0.0f;
+                SendRemoteReviveProgress(
+                    m_remoteReviveHoldState.targetToken,
+                    std::max(0.01f, m_remoteReviveHoldState.holdProgress));
+            }
+        }
+        else
+        {
+            m_remoteReviveHeartbeatAccumulator = 0.0f;
+        }
+    }
+    else
+    {
+        m_remoteReviveHeartbeatAccumulator = 0.0f;
     }
 }
 
@@ -2547,6 +2810,20 @@ bool ModMain::SendLocalPlayerStatus(uint32_t flags, uint32_t reason, const Vec3*
     if (!BuildPlayerStatusPacket(packet, flags, reason, position, rotation, health, maxHealth))
         return false;
 
+    if (m_networkMode == CoopNetworkMode::Host && !m_remotePeers.empty())
+    {
+        bool anySent = false;
+        for (const auto& entry : m_remotePeers)
+        {
+            const RemotePeerSession& peer = entry.second;
+            if (peer.address == 0 || peer.port == 0)
+                continue;
+            if (SendPlayerStatusTo(packet, peer.address, peer.port, "player status send failed"))
+                anySent = true;
+        }
+        return anySent;
+    }
+
     if (m_hasRemoteEndpoint)
         return SendPlayerStatusTo(packet, m_remoteAddress, m_remotePort, "player status send failed");
 
@@ -2591,7 +2868,139 @@ void ModMain::SetLocalPlayerViewRotationAfterTeleport(const Quat& rotation)
     ArkPlayer& player = ArkPlayer::GetInstance();
     bool zeroG = false;
     TryGuardedCall("teleport view IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr);
-    player.SetViewRotation(zeroG ? rotation : MakeRollFreeViewRotation(rotation));
+    const Quat appliedView = zeroG ? rotation : MakeRollFreeViewRotation(rotation);
+    player.SetViewRotation(appliedView);
+    if (!zeroG)
+    {
+        if (IEntity* playerEntity = player.GetEntity())
+        {
+            Quat afterBodyRot = Quat::CreateIdentity();
+            if (TryGuardedCall("teleport view read body rot", [playerEntity]() { return playerEntity->GetWorldRotation(); }, afterBodyRot, nullptr) &&
+                HasUnwantedCameraRollQuat(afterBodyRot))
+            {
+                const Quat uprightBody = MakeUprightTeleportBodyRotation(afterBodyRot);
+                TryGuardedVoidCall(
+                    "teleport view upright body rot",
+                    [playerEntity, uprightBody]() { playerEntity->SetRotation(uprightBody, 0); },
+                    nullptr);
+            }
+        }
+        TryGuardedVoidCall(
+            "teleport view clear stale camera roll and lean",
+            [&player]()
+            {
+                player.m_movementFSM.m_cameraRoll = 0.0f;
+                player.m_camera.m_leanAmount = 0.0f;
+                player.m_camera.m_transitionTimeRemain = 0.0f;
+                if (player.m_camera.m_mode == ArkPlayerCamera::Mode::animationToPlayerControl)
+                    player.m_camera.m_mode = ArkPlayerCamera::Mode::playerControl;
+            },
+            nullptr);
+    }
+}
+
+void ModMain::NormalizeGroundedLocalPlayerOrientation(const char* reason, bool clearTransientLeanAndRoll)
+{
+    if (!IsGameReady() || m_saveLoadGuardActive || m_localPlayerDowned)
+        return;
+
+    ArkPlayer& player = ArkPlayer::GetInstance();
+    IEntity* playerEntity = player.GetEntity();
+    if (!playerEntity)
+        return;
+
+    bool zeroG = false;
+    int movementStateId = 0;
+    int cameraMode = 0;
+    Quat viewRot = Quat::CreateIdentity();
+    Quat bodyRot = Quat::CreateIdentity();
+    if (!TryGuardedCall("normalize view IsZeroG", [&player]() { return player.IsZeroG(); }, zeroG, nullptr))
+        return;
+    TryGuardedCall(
+        "normalize view movement state",
+        [&player]() { return static_cast<int>(player.m_movementFSM.m_currentStateId); },
+        movementStateId,
+        nullptr);
+    TryGuardedCall(
+        "normalize view camera mode",
+        [&player]() { return static_cast<int>(player.m_camera.m_mode); },
+        cameraMode,
+        nullptr);
+    if (!CoopPlayerOrientationPolicy::ShouldEnforceGroundedRollFreeCamera(
+            zeroG,
+            m_localPlayerDowned,
+            movementStateId,
+            cameraMode))
+    {
+        return;
+    }
+
+    if (clearTransientLeanAndRoll)
+    {
+        TryGuardedVoidCall(
+            "normalize view clear transient roll and lean",
+            [&player]()
+            {
+                player.m_movementFSM.m_cameraRoll = 0.0f;
+                player.m_camera.m_leanAmount = 0.0f;
+                player.m_camera.m_transitionTimeRemain = 0.0f;
+            },
+            nullptr);
+    }
+
+    const bool gotView = TryGuardedCall("normalize view GetViewRotation", [&player]() { return player.GetViewRotation(); }, viewRot, nullptr);
+    const bool gotBody = TryGuardedCall("normalize body GetWorldRotation", [playerEntity]() { return playerEntity->GetWorldRotation(); }, bodyRot, nullptr);
+    if (!gotView && !gotBody)
+        return;
+
+    const bool viewRolled = gotView && HasUnwantedCameraRollQuat(viewRot);
+    const bool bodyRolled = gotBody && HasUnwantedCameraRollQuat(bodyRot);
+    if (!viewRolled && !bodyRolled)
+        return;
+
+    const float beforeViewRightZ = gotView ? viewRot.GetColumn0().z : 0.0f;
+    const float beforeBodyRightZ = gotBody ? bodyRot.GetColumn0().z : 0.0f;
+    float afterViewRightZ = beforeViewRightZ;
+    float afterBodyRightZ = beforeBodyRightZ;
+
+    if (viewRolled)
+    {
+        const Quat cleanView = MakeRollFreeViewRotation(viewRot);
+        afterViewRightZ = cleanView.GetColumn0().z;
+        TryGuardedVoidCall(
+            "normalize view SetViewRotation",
+            [&player, cleanView]()
+            {
+                player.SetViewRotation(cleanView);
+            },
+            nullptr);
+    }
+
+    Quat postBodyRot = bodyRot;
+    if (TryGuardedCall("normalize body re-read GetWorldRotation", [playerEntity]() { return playerEntity->GetWorldRotation(); }, postBodyRot, nullptr) &&
+        HasUnwantedCameraRollQuat(postBodyRot))
+    {
+        const Quat uprightBody = MakeUprightTeleportBodyRotation(postBodyRot);
+        afterBodyRightZ = uprightBody.GetColumn0().z;
+        TryGuardedVoidCall(
+            "normalize body SetRotation",
+            [playerEntity, uprightBody]()
+            {
+                playerEntity->SetRotation(uprightBody, 0);
+            },
+            nullptr);
+    }
+    else
+    {
+        afterBodyRightZ = postBodyRot.GetColumn0().z;
+    }
+
+    LogCoop(
+        "normalized grounded player orientation reason=" +
+        std::string(reason && reason[0] ? reason : "-") +
+        " state=" + std::to_string(movementStateId) +
+        " viewRightZ=" + std::to_string(beforeViewRightZ) + "->" + std::to_string(afterViewRightZ) +
+        " bodyRightZ=" + std::to_string(beforeBodyRightZ) + "->" + std::to_string(afterBodyRightZ));
 }
 
 bool ModMain::TeleportLocalPlayerNearRemote(uint32_t reason)
@@ -2776,11 +3185,11 @@ void ModMain::TickDownedState(float frameTime)
                 std::string detail;
                 StartRemoteProxyPoseHold(
                     "downed_pose",
-                    "combat_forceresist_front_out_empty",
-                    0.25f,
+                    "Relaxed_Ragdoll_Recovery_Front",
+                    0.50f,
                     0,
                     0,
-                    0.01f,
+                    0.02f,
                     detail);
                 m_proxyStandStanceApplied = false;
             }

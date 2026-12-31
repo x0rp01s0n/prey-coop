@@ -36,6 +36,8 @@ void ModMain::ShutdownChat()
 
 bool ModMain::HandleChatWindowMessage(unsigned message, uint64_t wParam, int64_t lParam)
 {
+    if (m_showMultiplayerUi)
+        return false;
     return m_chat && m_chat->HandleNativeWindowMessage(message, wParam, lParam);
 }
 
@@ -67,6 +69,18 @@ std::string ModMain::BuildChatTelemetry() const
 bool ModMain::SendChatTextCommand(const std::string& text)
 {
     return m_chat && m_chat->SendText(text);
+}
+
+std::vector<std::pair<std::string, std::string>> ModMain::GetRecentChatLines(size_t maxLines) const
+{
+    std::vector<std::pair<std::string, std::string>> result;
+    if (!m_chat)
+        return result;
+    const auto lines = m_chat->GetRecentLines(maxLines);
+    result.reserve(lines.size());
+    for (const auto& line : lines)
+        result.emplace_back(line.username, line.text);
+    return result;
 }
 
 void ModMain::ResetChat()

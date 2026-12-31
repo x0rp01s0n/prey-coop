@@ -137,6 +137,31 @@ void CoopAreaObjectJournal::Reset()
     m_entries.clear();
 }
 
+void CoopAreaObjectJournal::ClearLevel(const std::string& levelName)
+{
+    if (levelName.empty())
+        return;
+    for (auto it = m_entries.begin(); it != m_entries.end();)
+    {
+        if (it->second.levelName == levelName)
+            it = m_entries.erase(it);
+        else
+            ++it;
+    }
+}
+
+bool CoopAreaObjectJournal::HasEntriesForLevel(const std::string& levelName) const
+{
+    if (levelName.empty())
+        return false;
+    for (const auto& pair : m_entries)
+    {
+        if (pair.second.levelName == levelName)
+            return true;
+    }
+    return false;
+}
+
 bool CoopAreaObjectJournal::Record(const std::string& levelName, const CoopProtocol::AreaObjectEventPacket& packet)
 {
     // Button presses are commands, not durable object state. Replaying one on

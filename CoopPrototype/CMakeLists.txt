@@ -51,13 +51,32 @@ coop_prepare_chairloader_common(
 )
 
 # Third-party libraries
-# add_subdirectory(ThirdParty/ExampleLibrary)
+add_subdirectory(ThirdParty/coopnet)
+
+# Optional compile-time coop-forwarder configuration (keeps endpoints out of git)
+set(COOPNET_MOD_DISCOVERY_URL "" CACHE STRING "Optional HTTPS endpoints.json URL for coop-forwarder.")
+set(COOPNET_MOD_DHT_PUBKEY_HEX "" CACHE STRING "Optional 64-hex Ed25519 pubkey for coop-forwarder DHT fallback.")
+set(COOPNET_MOD_FALLBACK_HOST "" CACHE STRING "Optional fallback coop-forwarder host/IP.")
+set(COOPNET_MOD_FALLBACK_PORT "27800" CACHE STRING "Optional fallback coop-forwarder UDP port.")
 
 # Project libraries
 add_subdirectory(CommonMod)
 
 # Mods
 add_subdirectory(Src)
+
+if(NOT "${COOPNET_MOD_DISCOVERY_URL}" STREQUAL "")
+	target_compile_definitions(CoopPrototype PRIVATE "COOPNET_MOD_DISCOVERY_URL=\"${COOPNET_MOD_DISCOVERY_URL}\"")
+endif()
+if(NOT "${COOPNET_MOD_DHT_PUBKEY_HEX}" STREQUAL "")
+	target_compile_definitions(CoopPrototype PRIVATE "COOPNET_MOD_DHT_PUBKEY_HEX=\"${COOPNET_MOD_DHT_PUBKEY_HEX}\"")
+endif()
+if(NOT "${COOPNET_MOD_FALLBACK_HOST}" STREQUAL "")
+	target_compile_definitions(CoopPrototype PRIVATE "COOPNET_MOD_FALLBACK_HOST=\"${COOPNET_MOD_FALLBACK_HOST}\"")
+endif()
+if(NOT "${COOPNET_MOD_FALLBACK_PORT}" STREQUAL "")
+	target_compile_definitions(CoopPrototype PRIVATE "COOPNET_MOD_FALLBACK_PORT=${COOPNET_MOD_FALLBACK_PORT}")
+endif()
 
 # Hardware faults must reach the SEH filters used by runtime reads. Keep /EHa
 # and the matching PCH exclusion scoped to the guard implementation only.
